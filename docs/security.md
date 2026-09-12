@@ -1,4 +1,4 @@
-﻿# Security Guide
+# Security Guide
 
 ## Overview
 
@@ -16,8 +16,8 @@ Rust MCP Server implements multiple layers of security to protect against malici
 │  Layer 2: Dangerous Command Blacklist (20 patterns)         │
 │  └── Blocks rm, format, dd, fork bomb, etc.                 │
 ├─────────────────────────────────────────────────────────────┤
-│  Layer 3: Command Injection Detection                       │
-│  └── Detects ; | & ` $ ( ) < > \n \r characters             │
+│  Layer 3: Script Execution Heuristic Detection              │
+│  └── Detects interpreter/script-file wrappers               │
 ├─────────────────────────────────────────────────────────────┤
 │  Layer 4: Two-Step Confirmation                             │
 │  └── User must confirm dangerous operations                 │
@@ -32,7 +32,14 @@ Rust MCP Server implements multiple layers of security to protect against malici
 │  └── Filesystem function interception, blocked open(), path restriction │
 ├─────────────────────────────────────────────────────────────┤
 │  Layer 8: HTTP SSRF Protection                              │
-│  └── Private IP blocking, no redirects, connection limits   │
+│  └── Private IP blocking, per-hop redirect checks, limits   │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 9: Bearer Token Authentication                       │
+│  └── Optional `Authorization: Bearer <token>` on mutating   │
+│      WebUI endpoints                                        │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 10: CORS Restriction                                 │
+│  └── Origins limited to localhost / 127.0.0.1 / ::1         │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -40,9 +47,13 @@ Rust MCP Server implements multiple layers of security to protect against malici
 
 ### 1. Working Directory Restriction
 
-Write operations (Write, Edit, FileOps, Bash, ExecutePython, Archive, Diff) are restricted to a configurable working directory to prevent unauthorized modification of sensitive system files. Read-only tools (Glob, Read, Grep, FileStat, Git, Clipboard, NoteStorage) can access any path on the filesystem.
+Write operations (Write, Edit, Office create/edit, FileOps, Bash, ExecutePython, Archive, Diff, NotebookEdit, and the `Git` tool's write/network actions) are restricted to a configurable working directory to prevent unauthorized modification of sensitive system files. Read-only tools (Glob, Read, Office read, Grep, FileStat, NoteStorage) and the `Git` tool's read actions can access any path on the filesystem.
 
-**Note on `Archive`**: The archive tool validates all source paths, destination paths, and archive paths against the working directory. Extracted files cannot escape the working directory.
+**Note on `Git`**: Read actions are not restricted to the working directory (same as the other read-only tools). Write and network actions are **off by default** and gated by `git_allow_write` / `git_allow_network`; when enabled, write paths (`repo_path`, `paths`, and the repository root discovered from them) must stay inside the working directory, and checkout/merge/reset-hard refuse to write through a pre-existing directory symlink or junction that resolves outside the working tree. Network remotes are https or local paths only, checked with the Web tools' SSRF rules plus the optional `git_allowed_hosts` allow-list, and credentials are never echoed or persisted. Details in Section 14.
+
+**Note on `Archive`**: The archive tool validates all source paths, destination paths, and archive paths against the working directory. Extracted files cannot escape the working directory: entry names go through `safe_extract_path` normalization (backslashes to `/`, leading `/` stripped, drive letters and `..` components rejected), and every existing path component is canonicalized to block symlink escapes. Extraction enforces ZIP bomb protection (max total 1 GB, max entry 100 MB, max 10,000 entries, max compression ratio 100× — the ratio gate applies to zip only; `max_uncompressed`/`max_entries` are configurable), shared by zip, the tar family, single-stream formats, and 7z. Symlinks in archive entries are skipped during both creation and extraction with warning logs. Non-UTF-8 ZIP entry names are decoded with a three-tier strategy (strict UTF-8 → GBK → CP437 fallback) to avoid mojibake for Chinese names. Three 7z design limits are stated as-is: header encryption is best-effort (small archives may keep a plaintext header, so entry names/sizes are readable without a password while contents stay AES-256 encrypted), creation is LZMA2-only, and append is unsupported; 7z extraction writes per-entry temporary files and atomically renames them on success, so a wrong password, corruption, or a limit breach never truncates existing files in the destination.
+
+**Note on `Office`**: Read paths are not restricted to the working directory (same as Read); create and edit paths (including `template_path`, `image_path`, and `merge_paths`) are validated against the working directory. Creation refuses to overwrite an existing file; the `create_from_template` template is subject to a 100 MB file-size gate and a 500 MB uncompressed-content gate. Office files (ZIP containers) are checked for a total uncompressed size of at most 500 MB before reading/editing, which guards against ZIP bombs. XLSX editing is rebuild-based (a lossy boundary): formulas and formatting are not preserved, and files containing formulas are rejected outright instead of being silently damaged.
 
 **Note on `NoteStorage`**: Notes are stored purely in memory and automatically cleared after 30 minutes of inactivity. They are not persisted to disk and cannot survive server restarts. This is designed as a short-term scratchpad for AI reasoning, not long-term storage.
 
@@ -51,6 +62,7 @@ Write operations (Write, Edit, FileOps, Bash, ExecutePython, Archive, Diff) are 
 2. Symbolic links are resolved
 3. Path traversal patterns (`../`) are detected and blocked
 4. Paths outside working directory are rejected for write operations
+5. Relative path arguments of tools (write and read faces) are always resolved against `working_dir`; the process working directory is never consulted
 
 **Configuration:**
 ```bash
@@ -66,8 +78,9 @@ export MCP_WORKING_DIR=/var/mcp-safe
 ```rust
 // Pseudo-code
 fn validate_path(path: &Path, working_dir: &Path) -> bool {
-    let canonical = path.canonicalize()?;
-    canonical.starts_with(working_dir)
+    let normalized = normalize_path(path); // normalize before canonical check
+    let canonical = working_dir.canonicalize()?;
+    canonical.starts_with(normalized)
 }
 ```
 
@@ -106,35 +119,36 @@ The `Bash` tool blocks 20 dangerous command patterns by default.
 ./rust-mcp-server --allow-dangerous-commands 1,3
 ```
 
-### 3. Command Injection Detection
+### 3. Command Review Model (Blacklist + Script Heuristics)
 
-Detects shell metacharacters that could be used for injection attacks.
+The Bash command review relies on two heuristic defense lines — the **dangerous command blacklist (20 patterns)** and the **script execution heuristic chain** — each backed by the **two-step confirmation** mechanism (see Section 4) when hit. Following a user-approved decision (aligned with a weakening of the command-injection defense line), the command injection pattern detection chain has been removed: shell operators, command substitution, and redirection metacharacters no longer trigger confirmation, and commands containing them generally execute directly.
 
-**Detected Characters:**
-```
-;  |  &  `  $  (  )  <  >  \n  \r
-```
+**Executed directly (no confirmation):**
 
-**How it works:**
-- Analyzes command string before execution
-- Excludes characters inside quoted strings (both single and double quotes)
-- Handles backslash escapes inside quotes (e.g., `echo "hello\;world"`)
-- Requires confirmation for commands containing special characters
-- Second identical execution within 5 minutes proceeds
+- Pipes and chains: `|`, `&&`, `||`
+- Command separators: `;`
+- Command substitution: `$()` (in general position), backticks (not at command start)
+- Redirection: `<`, `>`
 
-**Example:**
 ```bash
-# This would trigger confirmation:
-ls -la; rm -rf /
-
-# These would NOT trigger (inside quotes):
-echo "hello; world"
-cat 'file with | in name'
+# These commands execute directly without confirmation:
+cat a | grep b
+echo a && echo b
+echo $(whoami)
 ```
+
+**Still require two-step confirmation:**
+
+1. Dangerous command blacklist (20 patterns): command starts with a blacklist prefix (e.g. `rm -rf /`, `eval $(whoami)`) or matches a pure-substring pattern (e.g. fork bomb)
+2. Script execution heuristic chain: interpreter/script-file wrappers (`sh evil.sh`, `cmd /C evil.bat`, `source file`, `. file`, commands starting with backticks) and evasion forms (bare tabs, wide Unicode whitespace, `$IFS`)
+
+**Known boundary (stated as-is):** The blacklist is mostly anchored by matching the command's **leading prefix** (a few pure-substring patterns, such as the fork bomb, are not position-limited). A dangerous primitive appearing **not in first position** in a command string — e.g. `echo ok; rm -rf /`, `cat a | rm -rf /`, `echo $(rm -rf /)` — is not caught by the blacklist, and the injection-confirmation fallback has been removed along with the detection chain; this exposure is an accepted design trade-off approved by the user. Mitigations remain: every command is recorded in the [AUDIT] audit log; Bash is disabled by default (not enabled by the minimal preset, and included in the default `--disable-tools`); tools can be toggled from the WebUI at any time; enabling `--allow-dangerous-commands` is an explicit administrator action.
+
+**User self-protection advice:** Keep the minimal preset or enable Bash only in trusted environments; be wary of commands containing operators that did not trigger confirmation; review the [AUDIT] audit log regularly.
 
 ### 4. Two-Step Confirmation
 
-Dangerous commands and suspicious patterns require explicit user confirmation through AI assistant.
+Dangerous commands (hits on the 20 blacklist patterns) and script-execution modes (hits on the script heuristic chain) require explicit user confirmation through the AI assistant.
 
 **Process:**
 ```
@@ -152,6 +166,8 @@ Dangerous commands and suspicious patterns require explicit user confirmation th
    └── Command removed from pending
    └── Command executes
 ```
+
+**Note:** The pending command hash includes `shell_path` and `shell_arg` parameters to prevent confirmation bypass via shell substitution.
 
 **Confirmation Response:**
 ```
@@ -174,10 +190,12 @@ All command execution attempts are logged for review.
 ```
 [AUDIT] Execute command attempt: cwd=/path, command=ls -la
 [AUDIT] Dangerous command pending confirmation: id=1, command=rm -rf /
-[AUDIT] Command with injection patterns pending confirmation: command=ls; cat /etc/passwd
-[AUDIT] Command executed after confirmation: command=rm -rf /tmp/old
-[AUDIT] Command executed: exit_code=0, cwd=/path, command=ls -la
-[AUDIT] Command execution failed: error=..., cwd=/path, command=ls -la
+[AUDIT] Script execution command pending confirmation: command=sh evil.sh
+[AUDIT] Dangerous command executed after confirmation: id=1, command=rm -rf /tmp/old
+[AUDIT] Script execution command executed after confirmation: command=sh evil.sh
+[AUDIT] Command executed: exit_code=0, cwd=/path, resolved_cwd=/path, command=ls -la
+[AUDIT] Command started in async mode: id=cmd_abc123, pid=Some(1234), cwd=/path, resolved_cwd=/path, command=sleep 100
+[AUDIT] Saved async full output snapshot: command_id=cmd_abc123, path=<system temp>/rust-mcp-server-output/snapshot-….log
 [AUDIT] Command timed out: timeout=30, cwd=/path, command=sleep 100
 ```
 
@@ -207,11 +225,14 @@ Prevents long-running commands from hanging.
 
 Prevents memory exhaustion from large outputs or files.
 
-- **Command output:** 100KB per output (stdout + stderr), UTF-8 safe truncation
+- **Command output:** truncated per stream by `max_output_chars` (default 50,000 characters), UTF-8 safe truncation; when over the limit the full output is snapshotted to the system temp directory (`%TEMP%/rust-mcp-server-output/`) and the response carries a `[Full output saved]` block plus a delete-after-reading reminder; snapshots auto-expire after 30 minutes
 - **File write:** 100MB maximum content size
-- **Image read:** 50MB maximum file size (metadata-only mode for oversized images)
+- **Media images:** 8MB per-image limit (oversized images return actionable guidance instead of an image part the client would drop); general file read limit 100MB
+- **Web fetch:** 50MB per-response limit (WebFetch); larger responses are rejected
+- **Web article extraction:** text-mode article extraction for HTML bodies has an 8 MB input gate; above it extraction is skipped and the page falls back to whole-page plain-text stripping (a failed extraction falls back the same way)
 - **Python code:** 10,000 characters maximum
 - **Shell command:** 10,000 characters maximum
+- **Markdown inline parser:** Maximum recursion depth of 50 to prevent stack overflow DoS
 
 ### 9. Python Sandbox
 
@@ -220,10 +241,17 @@ The `ExecutePython` tool runs user code in a RustPython interpreter with sandbox
 **Sandbox features:**
 - `builtins.open` and `_io.open` / `_io.FileIO` are replaced with blocked stubs when filesystem access is disabled
 - `os` module filesystem functions (`listdir`, `mkdir`, `remove`, `rename`, `stat`, `walk`, etc.) are replaced with blocked stubs in sandbox mode
-- Network standard library modules (`socket`, `urllib`, `http`, `ssl`) remain fully functional in sandbox mode
 - `subprocess` and `ctypes` are blocked as a security baseline
 - When filesystem access is enabled via WebUI, `open()` and `os` filesystem functions are wrapped to restrict paths to the working directory
-- Execution timeout uses `sys.settrace` to inject a self-terminating check inside the VM
+- Symlinks are resolved via `os.path.realpath` before path prefix validation to prevent symlink escapes
+- Execution timeout is enforced by a Rust watchdog thread that sends `KeyboardInterrupt` after the timeout expires
+
+**Important: Network access is NOT restricted in sandbox mode**
+- Sandbox mode (`allow_fs_access = false`) only restricts filesystem access, not network access. Standard library modules such as `socket`, `urllib`, `http.client`, `ftplib`, and `ssl` remain fully available.
+- ⚠️ **Warning**: When executing Python code in untrusted environments, attackers may still download and execute remote code via `urllib.request.urlopen` even with filesystem access disabled.
+
+**Known limitation: Timeout does not terminate the execution thread**
+- The `ExecutePython` tool returns an error response after timeout but does not forcefully terminate the underlying RustPython execution thread. Repeatedly executing timeout-prone code may lead to thread and memory resource accumulation. It is recommended to limit the use frequency of this tool in untrusted environments.
 
 ### 10. HTTP SSRF Protection
 
@@ -232,38 +260,86 @@ The `WebFetch` tool includes server-side request forgery protections.
 **Protections:**
 - Blocks private IP ranges: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `::1`, `::`, `fc00::/7`, `fe80::/10`
 - Blocks IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`)
+- Blocks IPv4-compatible IPv6 addresses (`::x.x.x.x`)
+- DNS resolution check: domain hosts are resolved to detect private IP resolution attempts
+- Pinned resolution: every resolved address is explicitly bound to the connection, preventing DNS rebinding
 - Blocks `localhost` and `.localhost` domains
-- Disables automatic HTTP redirects
-- Connection timeout: 10 seconds; request timeout: 60 seconds
-- Maximum 10 idle connections per host
+- Redirects are followed manually, one hop at a time: only 301/302/303/307/308, up to 5 hops, with a 120-second budget for the whole chain; every hop is fully re-validated (scheme allowlist plus localhost/private-IP/full-DNS checks) and the request is re-pinned to that hop's resolved addresses before it is sent; a 3xx whose `Location` is missing is not followed and fails as a non-2xx status, while one whose `Location` cannot be resolved fails with a resolution error
+- An https→http downgrade is permitted (matching browser behavior), but the downgraded target must still pass the same validation chain
+- Connection timeout: 10 seconds; request timeout: 30 seconds
+- No per-host idle-connection cap is set; connection reuse follows reqwest's default connection pooling
+
+### 11. Search Backend Credentials (Moonshot API Key)
+
+`WebSearch` uses a configurable backend: `duckduckgo` by default (no credential required, the previous behavior), or `moonshot`, which calls a remote API (`POST {"text_query": …}` with `Authorization: Bearer <key>`) and falls back to DuckDuckGo on any failure — the fallback is disclosed in the output `note`, the `provider` field names the backend that actually served the results, and every fallback logs one warn line. The key and endpoint are handled as follows:
+
+- **Never persisted:** `moonshot_api_key` carries `#[serde(skip_serializing)]` and is explicitly removed before the config is written; a value hand-written into `config.json` is read at startup, but the next persistence write-back strips the key (same behavior as `webui_token`)
+- **Never logged:** the startup log shows `Some([REDACTED])`; a remote failure logs only the backend name, the error category and the HTTP status code (e.g. `unavailable (status; HTTP 500), falling back to 'duckduckgo'`) — **no part of the response body, no request headers, no key**
+- **Never echoed:** the field is not part of the WebUI config read/update sets (`GET`/`PUT /api/v1/config` do not include it) and there is no WebUI input for it
+- **Never in tool output:** remote-failure details stay in the log — a successful fallback returns the DuckDuckGo results with the fallback notice, and only when the fallback also fails does the tool return the DuckDuckGo error classification; no response contains the key
+- **Endpoint validation:** `moonshot_search_url` must be http/https and must not embed credentials (`http://user:pass@host/` is rejected); an invalid provider, or a missing endpoint or key, fails startup (fail-fast, no silent downgrade)
+- **Bounded response:** the remote body is read as a stream and aborted once the accumulated size exceeds 1 MiB, which then triggers the fallback (an endpoint without `Content-Length` is bounded the same way)
+- **Management plane only:** none of the three fields is accepted by `PUT /api/v1/config`; configure them via the CLI, environment variables or `config.json`
+
+Prefer the `MCP_MOONSHOT_API_KEY` environment variable (`--moonshot-api-key` appears in the process command line); `moonshot_search_url` is written to `config.json`, so do not smuggle credentials into its query string.
+
+### 12. Bearer Token Authentication
+
+When `--webui-token` is configured, **most** WebUI endpoints require an `Authorization: Bearer <token>` header (case-insensitive prefix). This protects runtime configuration changes (enabling dangerous tools, applying presets, updating config) from unauthorized access.
+
+The following endpoints remain unauthenticated:
+- `GET /api/v1/tools`
+- `GET /api/v1/status`
+- `GET /api/v1/tool-presets`
+- `GET /api/v1/python-fs-access`
+- `GET /api/v1/events`
+
+All other endpoints—including sensitive `GET` endpoints such as `/api/v1/config`, `/api/v1/system-metrics`, `/api/v1/tool/{name}/stats`, and `/api/v1/version`—require a valid token.
+
+### 13. CORS Restriction
+
+The WebUI CORS layer is restricted to `localhost`, `127.0.0.1`, and `::1` origins (both `http` and `https`). The fallback to `AllowOrigin::any()` was removed entirely to prevent cross-origin attacks from untrusted domains.
+
+### 14. Git Write/Network Actions
+
+`Git` read actions keep the read-tool rule (no working-directory restriction). Write and network actions are **opt-in**: both are disabled by default, and until the matching gate is on every call returns guidance naming the three switches (`--git-allow-write` / `MCP_GIT_ALLOW_WRITE` / `config.json "git_allow_write"`, and the `--git-allow-network` / `MCP_GIT_ALLOW_NETWORK` / `"git_allow_network"` equivalents). Writes and network transfers always run on the built-in libgit2 engine.
+
+**Paths:** write `repo_path`/`paths` (and the repository root discovered from them) must stay inside the working directory; so must `fetch`/`pull`/`push` local endpoints and the clone destination. Clone sources may be any local path (read-only); a clone from outside the working directory is allowed, but later operations against that `origin` are rejected with guidance. Checkout/merge/reset-hard refuse to write through a pre-existing directory symlink or junction that resolves outside the working tree (Windows reparse points included), which covers write-through-tree attacks from repository content.
+
+**Remotes:** only `https://` or local paths are accepted (`http://`, `ssh://` and `git://` are rejected). Every https URL is checked with the same SSRF rules as the Web tools (scheme allow-list plus loopback/private/link-local rejection) and, when `git_allowed_hosts` is configured, must match that host allow-list — check order: scheme → SSRF → allow-list. The SSRF check is a static pre-flight: DNS resolution and redirects performed inside the transfer library cannot be intercepted (unlike WebFetch, which re-validates every hop).
+
+**Credentials:** `auth {username, password}` (password = token/PAT) is used for https remotes only — it is never echoed in results or errors, never persisted to `config.json`, and no credential helper is invoked. URL userinfo is redacted to `scheme://[REDACTED]@host` in every result and error, including automatically generated merge-commit messages. Prefer a least-privilege PAT: the MCP request body is logged by the client, which the server cannot control.
+
+**Behaviour differences:** libgit2 does not execute client-side hooks, external diff/merge drivers, or LFS smudge/clean filters, so no repository-configured command is run by the engine (a clipped LFS repository yields pointer files). The engine sets `GIT_CONFIG_NOSYSTEM=1`, so system-level git config is not read; the variable is process-wide and is inherited by child processes started later through `Bash`, which therefore also lose system-level git config visibility. `merge`/`pull` conflicts keep `MERGE_HEAD` until `commit` or `merge sub_action=continue` (or `sub_action=abort`); a conflicted `stash pop` keeps the stash entry.
 
 ## Tool Classification
 
 ### Safe Tools
-These tools are generally safe (read-only or non-destructive). The `minimal` preset enables 9 of them by default. Read-only file tools are not restricted to the working directory:
+These tools are generally safe (read-only or non-destructive). The `minimal` preset enables 8 of them by default. Read-only file tools are not restricted to the working directory:
 - `Glob` - Directory listing (no working directory restriction)
-- `Read` - File reading (no working directory restriction)
+- `Read` - File reading (no working directory restriction; media mode includes the 8MB single-image gate and format normalization)
 - `Grep` - File content search (no working directory restriction)
-- `WebFetch` - URL content fetching (with SSRF protection)
+- `WebFetch` - URL content fetching (with SSRF protection; redirects are followed manually with per-hop re-validation and re-pinning)
 - `FileStat` - File/directory metadata and path existence check (no working directory restriction)
-- `Git` - Git repository read-only operations (no working directory restriction)
+- `Git` - Git repository operations: read actions are unrestricted (same as the other read-only tools); write and network actions are opt-in (`git_allow_write`/`git_allow_network`, both default false), restricted to the working directory, and see Section 14
 - `SystemInfo` - Comprehensive system information (OS, CPU, memory, disks, network interfaces, temperature); on legacy Windows versions prior to Windows 10, disk, network, and temperature data are omitted
 - `ExecutePython` - Python code execution. All standard library modules are available. Filesystem access is toggleable via WebUI.
-- `Clipboard` - Read/write system clipboard content (text or image)
 - `Diff` - Compare text, files, or directories (read-only, file/dir modes restricted to working directory)
 - `NoteStorage` - In-memory temporary scratchpad for AI short-term memory (auto-clears after 30min)
 - `Task` - Create, list, update, and delete tasks with title, description, priority, and tags
-- `WebSearch` - Search the web using configurable search engine (uses external network, results may vary)
-- `WebFetch` - Fetch and parse content from a URL (fetches external content, data may be untrusted)
-- `AskUser` - Prompt the user for input or confirmation
+- `WebSearch` - Search the web through a configurable backend (DuckDuckGo by default, or a Moonshot-compatible remote API that falls back to DuckDuckGo on any failure; credential handling is described in Section 11; uses external network, results may vary)
+- `AskUser` - Prompt the user for input or confirmation; **disabled by default** and requires client MCP elicitation support (clients that do not declare `elicitation.form` fail immediately)
+- `Monitor` - Poll async Bash command status (wait/stream/signal); no filesystem access
 
-### Dangerous Tools (6)
-These tools require caution and are disabled by default:
+### Dangerous Tools (8)
+These tools require caution. All but `Git` are disabled by default; `Git` keeps its read actions enabled and keeps its write and network actions opt-in (`git_allow_write` / `git_allow_network`):
 - `Write` - File writing (can overwrite data, restricted to working directory, 100MB limit)
-- `FileOps` - Copy, move, delete, or rename files (restricted to working directory)
+- `FileOps` - Copy, move, delete, or rename files and directories (restricted to working directory)
 - `Edit` - Multi-mode file editing (can modify files, restricted to working directory)
-- `Bash` - Shell command execution (with injection detection, two-step confirmation, and custom shell path support)
-- `Archive` - ZIP archive creation/extraction (restricted to working directory)
+- `Office` - Create/read/edit Office documents (read paths are unrestricted; create/edit paths are restricted; creation refuses to overwrite; 500MB uncompressed gate; XLSX editing is rebuild-based and does not preserve formulas or formatting)
+- `Git` - Git repository operations (read actions unrestricted; write and network actions off by default and gated, write paths restricted to the working directory, https remotes pass the SSRF check plus the optional `git_allowed_hosts` allow-list, credentials never echoed — see Section 14)
+- `Bash` - Shell command execution (with dangerous command blacklist, script-execution heuristic checks, two-step confirmation, and custom shell path support)
+- `Archive` - Archive creation/extraction/listing/append (restricted to working directory; see the Archive security note above for the format matrix and protections)
 - `NotebookEdit` - Read, write, and edit Jupyter .ipynb notebook files (restricted to working directory)
 
 ## Best Practices
@@ -286,7 +362,7 @@ These tools require caution and are disabled by default:
    # Use a more restrictive preset or none
    ./rust-mcp-server --preset none
    ```
-    - The `minimal` preset enables only safe, read-only tools (9 tools)
+    - The `minimal` preset enables only safe, read-only tools (8 tools)
     - Only switch to higher presets (`coding`, `data_analysis`, `system_admin`, `research`, `full_power`) as needed
    - Enable `Bash` only in trusted environments
 
@@ -371,6 +447,13 @@ Please report security vulnerabilities privately before public disclosure:
 2. Include detailed reproduction steps
 3. Provide impact assessment
 4. Allow reasonable time for fix before disclosure
+
+## Third-Party Components and Licenses
+
+This repository includes content derived from third-party projects. The copyright and license notices are recorded in `THIRD_PARTY_NOTICES.md` at the repository root:
+
+- **Kimi Code 0.41.0** (MIT License, Copyright (c) 2026 Moonshot AI) — source `packages/agent-core/src/tools/builtin/web/`; covers the search error-classification prefixes in `src/mcp/tools/web_search.rs` (verbatim identical to the upstream `classifySearchError`), the passthrough design idea in `src/mcp/tools/web_fetch.rs`, and the adapted wording of the web tool descriptions.
+- `THIRD_PARTY_NOTICES.md` retains the copyright notice and the full MIT license text with all copies and substantial portions of the software, as the MIT license requires.
 
 ## References
 

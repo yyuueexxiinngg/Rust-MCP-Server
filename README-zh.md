@@ -34,22 +34,23 @@ Rust MCP Server 是一个使用 Rust 构建的高性能 [模型上下文协议 (
 ## 功能特性
 
 ### 核心功能
-- **21 个内置工具**: 文件操作、办公文档支持（.docx、.pptx、.xlsx、.pdf、.ipynb）、通过 pdfium-render 实现 PDF 页面转图片渲染（预置 PDFium 库，构建时自动下载）、HTTP 请求、Git 操作、Python 代码执行、剪贴板、归档、差异比较、便签存储、任务管理、网页搜索、笔记本编辑、命令监控等
+- **21 个内置工具**: 文件操作、由独立 `Office` 工具提供的办公文档支持（.docx、.pptx、.xlsx、.pdf、.ipynb）、通过 pdfium-render 实现 PDF 页面转图片渲染（预置 PDFium 库，构建时自动下载）、HTTP 请求、由内置 libgit2 引擎驱动的完整 Git 操作（读/写/网络，无需系统 git）、Python 代码执行、归档、差异比较、便签存储、任务管理、网页搜索、笔记本编辑、命令监控等
 - **工具预设**: 6 种内置预设（minimal、coding、data_analysis、system_admin、research、full_power），一键切换工具配置
 - **系统提示**: 通过 `--system-prompt` 或 WebUI 自定义追加到 MCP `initialize` 响应的 instructions
 - **WebUI 控制面板**: Cyberpunk AI Command Center 主题，玻璃态 HUD、动态背景、终端日志流、3D 卡片悬浮效果
 - **实时更新**: 基于 SSE 的实时状态更新
 - **系统指标监控**: 实时 CPU、内存、负载监控（HUD + `/api/system-metrics` 端点）
-- **多传输支持**: HTTP（默认，JSON 响应）和 SSE（流式响应）传输
+- **Streamable HTTP 传输**: 唯一的传输方式；stateless + JSON 响应；旧版 SSE 传输已于 0.5.0 移除
 - **并发控制**: 可配置的最大并发工具调用数
 - **国际化支持**: 支持英文和中文
 
 ### 安全特性
-- **工作目录限制**: 危险操作被限制在配置的目录内
+- **工作目录限制**: 写入/编辑/删除类工具严格限制在配置的工作目录内；读取工具可访问任意路径（有意设计，便于系统级代码分析）
 - **危险命令黑名单**: 20 个可配置的危险命令模式
-- **命令注入检测**: 自动检测可疑字符
-- **两步确认**: 危险命令需要用户确认
+- **脚本执行启发检测**: 识别脚本文件包装与规避形态
+- **两步确认**: 危险命令与脚本类命令需要用户确认
 - **审计日志**: 所有命令执行都被记录
+- **注入模式检测已移除**: shell 运算符（`;`、`|`、`&`、命令替换、重定向）不再触发确认——用户批准的取舍
 
 ### 可用工具
 
@@ -59,7 +60,7 @@ Rust MCP Server 是一个使用 Rust 构建的高性能 [模型上下文协议 (
 | 工具 | 描述 | 危险 |
 |------|------|------|
 | `Glob` | 列出目录内容，支持增强过滤（最大深度10）。多模式 glob/regex 匹配、排除模式、文件大小/时间过滤。 | 否 |
-| `Read` | 读取文件，支持模式系统：`auto`/`text`/`media` 用于通用文件，`doc_text`/`doc_with_images`/`doc_images` 用于 DOC/DOCX，`ppt_text`/`ppt_images` 用于 PPT/PPTX（LibreOffice 不可用时纯 Rust 原生回退），`pdf_text`/`pdf_images` 用于 PDF。图片模式返回 Base64 编码的图片内容，供视觉模型直接使用（如 llama.cpp）。支持 image_dpi、image_format。建议先用 FileStat 查看统计信息。 | 否 |
+| `Read` | 读取文本文件或图片，模式：`auto`/`text`/`media`。媒体模式返回 Base64 编码的图片内容，供视觉模型直接使用（如 llama.cpp）：BMP/TIFF/ICO 可解码时自动转为 PNG（SVG/AVIF/HEIC 返回转换指引），单图超过 8MB 前置拒绝并给出指引，meta 含 `delivered_format`/`converted_from`/`hint`。办公文档（DOCX/PPTX/XLSX/PDF/IPYNB）由 `Office` 工具处理。 | 否 |
 | `Grep` | 在文件中搜索模式，支持增强过滤。正则、整词、多行、办公文档搜索。 | 否 |
 | `FileStat` | 获取文件/目录元数据。mode="exist" 用于轻量级存在性检查。完整模式对办公文件（DOCX/PPTX/PDF/XLSX）返回 `document_stats`（页面/幻灯片/工作表数量、嵌入图片数量、文本字符数）。 | 否 |
 
@@ -68,23 +69,22 @@ Rust MCP Server 是一个使用 Rust 构建的高性能 [模型上下文协议 (
 
 | 工具 | 描述 | 安全检查 |
 |------|------|----------|
-| `Edit` | 多模式编辑：string_replace、line_replace、insert、delete、patch。复杂 Office 模式：office_insert、office_replace、office_delete、office_insert_image、office_format、office_insert_table。PDF 模式：pdf_delete_page、pdf_insert_image、pdf_insert_text、pdf_replace_text。支持 .doc/.docx/.ppt/.pptx/.xls/.xlsx。 | 工作目录检查 |
-| `Write` | 写入文件内容。支持创建 .docx（office_markdown）、.xlsx（office_csv）、.pdf（office_markdown）、.ipynb 文件。 | 工作目录检查 |
-| `FileOps` | 复制、移动、删除或重命名文件。dry_run 预览、conflict_resolution。 | 工作目录检查 |
+| `Edit` | 多模式文本编辑：string_replace、line_replace、insert、delete、patch（行号 1-based）。Office 文档编辑（DOCX/PPTX/XLSX/PDF）由 `Office` 工具处理。 | 工作目录检查 |
+| `Write` | 写入文本文件（mode：new/overwrite/append）。创建 Office 文档（DOCX/PPTX/XLSX/PDF/IPYNB）由 `Office` 工具处理；向 office 扩展名写入文本会被拒绝并给出迁移指引。 | 工作目录检查 |
+| `FileOps` | 复制、移动、删除或重命名文件和目录。dry_run 预览、conflict_resolution。 | 工作目录检查 |
 
 #### 系统与网络工具
 | 工具 | 描述 | 默认状态 |
 |------|------|----------|
 | `Bash` | 执行 shell 命令，支持 working_dir、stdin、async_mode。使用 Monitor 监控异步命令。 | 禁用 |
 | `SystemInfo` | 获取系统信息，支持 sections 参数（含进程列表）。 | 禁用 |
-| `Git` | 运行 git 命令（status、diff、log、branch、show），支持 path 和 max_count。 | 启用 |
+| `Git` | 运行 git 命令（status、diff、log、show、branch、tag、blame、init、add、commit、config、checkout、merge、reset、stash、remote、clone、fetch、pull、push），由内置 libgit2 引擎驱动——无需安装系统 git（`engine=auto|libgit2|system`）。读操作默认启用；写与网络操作需显式开启（`--git-allow-write` / `--git-allow-network`；远端仅 https 或本地路径，过 SSRF 校验，可选 `git_allowed_hosts` 白名单）。 | 启用（读） |
 | `ExecutePython` | 执行 Python 代码。所有 Python 标准库模块均可使用。文件系统访问可通过 WebUI 切换。 | 启用 |
 
 #### 实用工具
 | 工具 | 描述 |
 |------|------|
-| `Clipboard` | 读写系统剪贴板（文本和图片） |
-| `Archive` | 创建、解压、列出、追加 ZIP 归档，支持 deflate/zstd 压缩和 AES-256 密码加密 |
+| `Archive` | 创建、解压、列出或追加归档：ZIP（deflate/zstd/bzip2 + AES-256）、tar 家族（tar/tar.gz/tgz/tar.zst/tar.xz/tar.bz2）、单文件流（gz/xz/bz2/zst）、7z（LZMA2 创建 + AES-256，不支持追加）；非 UTF-8 ZIP 名按「UTF-8 → GBK → CP437」解码 |
 | `Diff` | 比较文本、文件或目录差异，支持 ignore_blank_lines 和多种输出格式 |
 | `NoteStorage` | AI 短期内存便签本，支持 export/import（30 分钟无操作自动清空） |
 
@@ -92,13 +92,14 @@ Rust MCP Server 是一个使用 Rust 构建的高性能 [模型上下文协议 (
 | 工具 | 描述 | 默认状态 |
 |------|------|----------|
 | `Task` | 统一任务管理（通过 operation 参数支持 create/list/get/update/delete） | 禁用 |
-| `WebSearch` | 使用可配置的搜索引擎搜索网页，支持 region/language 过滤 | 启用 |
-| `WebFetch` | 抓取 URL 内容，支持 extract_mode（text/html/markdown） | 启用 |
-| `AskUser` | 向用户提问或请求确认，支持 timeout 和 default_value | 启用 |
+| `WebSearch` | 经可配置的后端搜索网页——`duckduckgo`（默认；region/language 过滤仅对该后端生效）或 `moonshot`（远端 API，任何失败自动回退 DuckDuckGo）；结果为短摘要并附引用提醒，响应标明实际服务的后端，错误按 timeout/network/authentication/other 分类 | 启用 |
+| `WebFetch` | 抓取公开 http/https URL，支持 extract_mode（text/html/markdown）；`text/plain`/`text/markdown` 原样返回，其余页面返回正文抽取结果（无正文或超过 8 MB 时回退整页纯文本）；重定向（301/302/303/307/308）最多跟随 5 跳，每跳重新校验并重新固定解析地址（私有/回环/非 http(s) 地址仍拒绝） | 启用 |
+| `AskUser` | 向用户提问或请求确认，支持 timeout 和 default_value；依赖客户端 MCP elicitation 能力 | 禁用 |
 
 #### 办公文档与监控工具
 | 工具 | 描述 | 默认状态 |
 |------|------|----------|
+| `Office` | 创建、读取和编辑 Office 文档（DOCX/PPTX/XLSX/PDF/IPYNB），共 22 个 operation；DOCX 结构化内容与深度格式化、PPTX 元素与包级页面编辑（增页/重排/备注/删除）、`read_mode=outline` 结构索引、DOCX 合并；读取路径不受限，创建/编辑路径受限，创建拒绝覆盖既有文件 | 禁用 |
 | `NotebookEdit` | 读取、写入和编辑 Jupyter .ipynb 笔记本文件 | 启用 |
 | `Monitor` | 监控长时间运行的 Bash 命令（stream、wait、signal） | 启用 |
 
@@ -126,6 +127,8 @@ cd Rust-MCP-Server
 # 或使用 cargo 手动构建
 cargo build --release
 ```
+
+> **注意**：ARM64 构建（Apple Silicon / ARM64 Linux）已完全支持。`build.rs` 会自动下载适合当前架构的 PDFium 二进制文件，并执行 SHA256 校验，同时内置原生 Rust `.tgz` 解压回退机制。
 
 ### 资源依赖
 
@@ -184,9 +187,6 @@ cargo +nightly build -Z build-std=std,panic_abort --target x86_64-win7-windows-m
 # 使用自定义 WebUI 端口启动
 ./rust-mcp-server --webui-port 8080
 
-# 使用 SSE 传输启动
-./rust-mcp-server --mcp-transport sse --mcp-port 9000
-
 # 启用危险命令（按 ID）
 ./rust-mcp-server --allow-dangerous-commands 1,2
 
@@ -201,6 +201,8 @@ cargo +nightly build -Z build-std=std,panic_abort --target x86_64-win7-windows-m
 http://127.0.0.1:2233
 ```
 
+> **浏览器要求：** WebUI 需要支持 ES2020 的现代浏览器（Chrome 79+ / Edge 79+）。Windows 7 上请使用新版 Chromium 系浏览器；低版本浏览器（如 IE11）打开时仅显示升级提示。
+
 ## 配置
 
 ### 命令行选项
@@ -209,7 +211,6 @@ http://127.0.0.1:2233
 |------|----------|--------|------|
 | `--webui-host` | `MCP_WEBUI_HOST` | `127.0.0.1` | WebUI 监听地址 |
 | `--webui-port` | `MCP_WEBUI_PORT` | `2233` | WebUI 监听端口 |
-| `--mcp-transport` | `MCP_TRANSPORT` | `http` | 传输类型: `http` 或 `sse` |
 | `--mcp-host` | `MCP_HOST` | `127.0.0.1` | MCP 服务地址 |
 | `--mcp-port` | `MCP_PORT` | `3344` | MCP 服务端口 |
 | `--max-concurrency` | `MCP_MAX_CONCURRENCY` | `10` | 最大并发调用数 |
@@ -222,13 +223,28 @@ http://127.0.0.1:2233
 | `--disable-webui` | - | - | 禁用 WebUI 面板 |
 | `--allowed-hosts` | `MCP_ALLOWED_HOSTS` | - | 自定义允许的 Host 头（逗号分隔） |
 | `--disable-allowed-hosts` | `MCP_DISABLE_ALLOWED_HOSTS` | - | 禁用 DNS 重绑定保护（不推荐公网使用） |
+| `--webui-token` | `MCP_WEBUI_TOKEN` | - | 用于保护 mutating WebUI 端点的 Bearer Token |
+| `--custom-shell-enabled` | `MCP_CUSTOM_SHELL_ENABLED` | - | 允许 `Bash` 工具使用自定义 `shell_path` / `shell_arg` |
+| `--web-search-provider` | `MCP_WEB_SEARCH_PROVIDER` | `duckduckgo` | Web 搜索后端：`duckduckgo`（默认，无需 Key）或 `moonshot`（远端 API，失败自动回落到 DuckDuckGo） |
+| `--moonshot-search-url` | `MCP_MOONSHOT_SEARCH_URL` | - | Moonshot 兼容搜索端点的完整 URL（POST `{"text_query": ...}` + Bearer 认证） |
+| `--moonshot-api-key` | `MCP_MOONSHOT_API_KEY` | - | Moonshot API Key（敏感：不写入 `config.json`、不记录日志、不回显） |
+
+**配置持久化：**
+服务器从多个来源加载配置，优先级如下（从高到低）：
+
+1. **CLI 参数** — 显式传入的 flags 始终具有最高优先级
+2. **`config.json`**（可执行文件目录下）— 若存在则加载，但仅当文件中显式存在某字段时才覆盖低优先级来源
+3. **环境变量** — 当 CLI 和 config.json 均未提供该字段时使用
+4. **内置默认值** — 最低优先级
+
+通过 WebUI 或 API 进行的运行时更改会立即持久化到 `config.json`。
 
 **工具预设：**
 服务器默认以 `minimal` 预设启动。使用 `--preset <name>` 选择其他预设，或 `--preset none` 跳过自动应用。
-- **minimal**（9 个工具）：安全只读工具 + 沙箱 Python
-- **coding**（20 个工具）：开发相关，包含文件编辑、任务管理和命令执行
+- **minimal**（8 个工具）：安全只读工具 + 沙箱 Python
+- **coding**（19 个工具）：开发相关，包含文件编辑、任务管理和命令执行
 - **data_analysis**（15 个工具）：数据分析，包含 Python、差异比较、归档和网络工具
-- **system_admin**（20 个工具）：系统管理，包含系统信息、进程、命令和文件操作
+- **system_admin**（18 个工具）：系统管理，包含系统信息、进程、命令和文件操作
 - **research**（10 个工具）：研究与文档处理，包含网页搜索、网页抓取和文件读取
 - **full_power**（21 个工具）：启用全部工具
 
@@ -268,16 +284,29 @@ http://127.0.0.1:2233
 `Bash` 工具实现了多层安全防护：
 
 1. **工作目录限制**: 命令只能在配置的工作目录内操作
-2. **危险命令检测**: 阻止已知的危险命令（见上表）
-3. **注入模式检测**: 检测 shell 元字符（`;`, `|`, `&`, `` ` ``, `$` 等）
-4. **两步确认**: 可疑命令需要用户通过重复调用确认
+2. **危险命令黑名单**: 阻止已知的危险命令（见上表）
+3. **脚本执行启发链**: 识别解释器/脚本文件包装（如 `sh evil.sh`、`cmd /C evil.bat`、`source file`、`. file`、反引号开头命令）与规避形态（裸 TAB、宽 Unicode 空白、`$IFS`）
+4. **两步确认**: 命中黑名单或启发链的命令需要用户通过重复调用确认
 5. **审计日志**: 所有命令都记录时间戳和结果
+
+命令注入模式检测（shell 元字符如 `;`、`|`、`&`、反引号、`$`）已**按设计移除**——含这些运算符的命令通常直接执行、不触发确认。另外，黑名单大多按命令**起始前缀**锚定匹配（少数纯子串模式如 fork 炸弹不受起始位置限制），**非首位**的危险原语（如 `echo ok; rm -rf /`）不会被黑名单拦截；缓解恒存：每条命令均经 [AUDIT] 审计日志留痕、Bash 默认为禁用、WebUI 可随时启停工具。
+
+### WebUI 认证
+
+配置 `--webui-token` 后，**大多数** WebUI 端点需要 `Authorization: Bearer <token>` 请求头（Bearer 前缀大小写不敏感）。以下端点无需认证即可访问：
+- `GET /api/tools` — 列出所有工具
+- `GET /api/status` — 工具状态别名（已废弃，请使用 `/api/v1/tools`）
+- `GET /api/tool-presets` — 列出预设
+- `GET /api/python-fs-access` — 查看 Python 文件系统访问状态
+- `GET /api/v1/events` — SSE 实时流
+
+其余端点（包括大多数 `GET` 端点，如 `/api/config`、`/api/system-metrics`、`/api/tool/{name}/stats`、`/api/version`，以及所有 mutating 端点）均需要有效的 Bearer Token。
 
 ### 文件操作安全
 
-只读文件工具（`Glob`、`Read`、`Grep`、`FileStat`、`Git`）不受工作目录限制，可访问任意路径。
+读取工具（`Glob`、`Read`、`Grep`、`FileStat`、`Office read`）以及 `Git` 的读操作可以访问工作目录之外的文件路径，这是有意设计，便于系统级代码分析。`Git` 的写/网络操作限制在工作目录内且默认关闭；写入/编辑/删除类工具仍严格限制在工作目录内。
 
-写操作类工具（`Write`、`Edit`、`FileOps`）以及 `Bash`、`ExecutePython` 被限制在配置的工作目录内：
+写操作类工具（`Write`、`Edit`、`FileOps`、`Git` 写/网络）以及 `Bash`、`ExecutePython` 被限制在配置的工作目录内：
 - 路径遍历攻击（`../etc/passwd`）被阻止
 - 符号链接逃逸被阻止
 - 工作目录外的绝对路径被拒绝
@@ -333,7 +362,7 @@ Rust-MCP-Server/
 
 ```bash
 # 1. 启动 MCP 服务器
-./rust-mcp-server --mcp-transport http --mcp-port 8080
+./rust-mcp-server --mcp-port 8080
 
 # 2. 启动 llama-server
 llama-server -m your-model.gguf

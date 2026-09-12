@@ -3,23 +3,45 @@ use rmcp::model::CallToolResult;
 use rmcp::schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
+/// Tracks live Python execution threads. Each thread increments the counter on
+/// entry and decrements it via a `Drop` guard on exit, so the count only stays
+/// elevated for threads that were detached after a timeout and never terminate.
+static STUCK_PYTHON_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Maximum number of stuck Python execution threads before new executions are refused.
+const MAX_STUCK_PYTHON_THREADS: usize = 3;
+
+/// Increments `STUCK_PYTHON_THREADS` on creation and decrements it on drop.
+struct PythonThreadGuard;
+
+impl PythonThreadGuard {
+    fn new() -> Self {
+        STUCK_PYTHON_THREADS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PythonThreadGuard {
+    fn drop(&mut self) {
+        STUCK_PYTHON_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExecutePythonParams {
     /// Python code to execute. Assign the desired return value to __result.
-    #[schemars(description = "Python code to execute. Assign the desired return value to __result. All Python standard library modules are available.")]
+    #[schemars(
+        description = "Python code to execute. Assign the desired return value to __result. All Python standard library modules are available."
+    )]
     pub code: String,
     /// Execution timeout in milliseconds (default: 5000, max: 30000)
     #[schemars(description = "Execution timeout in milliseconds (default: 5000, max: 30000)")]
     pub timeout_ms: Option<u64>,
-    /// Reserved for future package management. Not currently used. This parameter is accepted but has no effect.
-    #[schemars(description = "Reserved for future package management. Not currently used. This parameter is accepted but has no effect.")]
-    #[allow(dead_code)]
-    pub packages: Option<Vec<String>>,
 }
 
 pub async fn execute_python(
@@ -33,26 +55,68 @@ pub async fn execute_python(
     }
     let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(5000).clamp(1000, 30000));
 
+    // Refuse new executions while too many previously timed-out threads are still
+    // stuck (e.g. user code that catches KeyboardInterrupt and loops forever).
+    // Each leaked thread holds an 8MB stack, so wait up to 10s for a stuck thread
+    // to finish before giving up.
+    if STUCK_PYTHON_THREADS.load(Ordering::SeqCst) >= MAX_STUCK_PYTHON_THREADS {
+        let gate_start = Instant::now();
+        while gate_start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if STUCK_PYTHON_THREADS.load(Ordering::SeqCst) < MAX_STUCK_PYTHON_THREADS {
+                break;
+            }
+        }
+        let stuck = STUCK_PYTHON_THREADS.load(Ordering::SeqCst);
+        if stuck >= MAX_STUCK_PYTHON_THREADS {
+            warn!(
+                "Refusing new Python execution: too many stuck threads ({})",
+                stuck
+            );
+            return Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
+                "Too many stuck Python execution threads ({} >= {}). A previous execution may be looping with KeyboardInterrupt caught. Please retry later.",
+                stuck, MAX_STUCK_PYTHON_THREADS
+            ))]));
+        }
+    }
+
     let code = params.code;
-    let working_dir_str = working_dir.to_string_lossy().to_string();
+    let working_dir_str = strip_extended_length_prefix(&working_dir.to_string_lossy());
 
     let (tx, rx) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let cancelled_thread = cancelled.clone();
     let (sig_tx, sig_rx) = rustpython_vm::signal::user_signal_channel();
-    let start = Instant::now();
+
+    // Spawn watchdog thread that sends KeyboardInterrupt after timeout
+    let watchdog_cancelled = cancelled.clone();
+    let watchdog_sig_tx = sig_tx.clone();
+    let _watchdog = std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        watchdog_cancelled.store(true, Ordering::Relaxed);
+        let _ = watchdog_sig_tx.send(Box::new(|vm| {
+            Err(vm.new_exception_empty(vm.ctx.exceptions.keyboard_interrupt.to_owned()))
+        }));
+    });
+
     let handle = std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let result = run_python_code(&code, &working_dir_str, allow_fs_access, start, timeout, cancelled_thread, sig_rx);
+            let _guard = PythonThreadGuard::new();
+            let result = run_python_code(&code, &working_dir_str, allow_fs_access, sig_rx);
             let _ = tx.send(result);
         })
         .map_err(|e| format!("Failed to spawn Python execution thread: {}", e))?;
 
     let wait_start = Instant::now();
-    let spawn_res = tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || {
-        rx.recv().unwrap_or_else(|_| Err("Python execution thread panicked".to_string()))
-    })).await;
+    let grace = Duration::from_millis(1500);
+    let spawn_res = tokio::time::timeout(
+        timeout + grace,
+        tokio::task::spawn_blocking(move || {
+            rx.recv()
+                .unwrap_or_else(|_| Err("Python execution thread panicked".to_string()))
+        }),
+    )
+    .await;
 
     let result = match spawn_res {
         Ok(Ok(Ok(r))) => {
@@ -61,31 +125,19 @@ pub async fn execute_python(
         }
         Ok(Ok(Err(e))) => {
             let _ = handle.join();
-            return Ok(CallToolResult::error(vec![rmcp::model::Content::text(
-                format!("Python execution error: {}", e)
-            )]));
+            return Ok(CallToolResult::error(vec![
+                rmcp::model::ContentBlock::text(format!("Python execution error: {}", e)),
+            ]));
         }
         Ok(Err(_)) => {
             let _ = handle.join();
-            return Ok(CallToolResult::error(vec![rmcp::model::Content::text(
-                "Python execution thread panicked".to_string(),
-            )]));
+            return Ok(CallToolResult::error(vec![
+                rmcp::model::ContentBlock::text("Python execution thread panicked".to_string()),
+            ]));
         }
         Err(_) => {
-            cancelled.store(true, Ordering::Relaxed);
-            let _ = sig_tx.send(Box::new(|vm| {
-                Err(vm.new_exception_empty(vm.ctx.exceptions.keyboard_interrupt.to_owned()))
-            }));
-            let grace_result = tokio::time::timeout(
-                Duration::from_millis(1500),
-                tokio::task::spawn_blocking(move || {
-                    let _ = handle.join();
-                }),
-            ).await;
-            if grace_result.is_err() {
-                warn!("Python thread did not terminate within 1500ms after interrupt signal; detaching thread to avoid blocking");
-            }
-            return Ok(CallToolResult::error(vec![rmcp::model::Content::text(format!(
+            warn!("Python execution did not terminate within timeout+grace; detaching thread");
+            return Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
                 "Python execution timed out after {}ms. Consider simplifying the code or increasing timeout_ms.",
                 params.timeout_ms.unwrap_or(5000)
             ))]));
@@ -102,25 +154,38 @@ pub async fn execute_python(
         "stderr": stderr,
         "execution_time_ms": elapsed_ms,
     });
-    Ok(CallToolResult::success(vec![rmcp::model::Content::text(
-        json.to_string(),
-    )]))
+    Ok(CallToolResult::success(vec![
+        rmcp::model::ContentBlock::text(json.to_string()),
+    ]))
+}
+
+/// Strip a Windows extended-length prefix (`\\?\` / `\\?\UNC\`) from a path
+/// string. Paths resolved inside the interpreter never carry the prefix, so the
+/// working directory injected into Python must be normalized before the sandbox
+/// compares candidates against it. No-op on other platforms.
+fn strip_extended_length_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 fn run_python_code(
     code: &str,
     working_dir: &str,
     allow_fs_access: bool,
-    start: Instant,
-    timeout: Duration,
-    cancelled: Arc<AtomicBool>,
     sig_rx: rustpython_vm::signal::UserSignalReceiver,
 ) -> Result<(Value, String, String), String> {
     use rustpython_vm as vm;
     use rustpython_vm::convert::ToPyObject;
 
     let interpreter = vm::Interpreter::builder(Default::default())
-        .add_native_modules(&rustpython_stdlib::stdlib_module_defs(vm::Context::genesis()))
+        .add_native_modules(&rustpython_stdlib::stdlib_module_defs(
+            vm::Context::genesis(),
+        ))
         .add_frozen_modules(rustpython_pylib::FROZEN_STDLIB)
         .init_hook(move |vm| {
             vm.set_user_signal_channel(sig_rx);
@@ -129,19 +194,6 @@ fn run_python_code(
 
     interpreter.enter(|vm| {
         let scope = vm.new_scope_with_builtins();
-
-        // Inject timeout checker for trace-based termination
-        let cancelled_check = cancelled.clone();
-        let check_timeout = vm.new_function(
-            "_rust_check_timeout",
-            move |_vm: &rustpython_vm::VirtualMachine| -> bool {
-                start.elapsed() > timeout || cancelled_check.load(Ordering::Relaxed)
-            },
-        );
-        scope
-            .globals
-            .set_item("_rust_check_timeout", check_timeout.to_pyobject(vm), vm)
-            .ok();
 
         if allow_fs_access {
             // Inject working_dir into Python globals so code can reference it
@@ -157,16 +209,60 @@ fn run_python_code(
 import builtins
 import os
 
-_wd = os.path.abspath(__working_dir)
-if not _wd.endswith(os.sep):
-    _wd = _wd + os.sep
+# Windows extended-length prefixes: '\\?\C:\x' -> 'C:\x',
+# '\\?\UNC\server\share' -> '\\server\share'. No-op on other platforms.
+def _strip_ext(p):
+    if isinstance(p, bytes):
+        if p.startswith(b'\\\\?\\UNC\\'):
+            return b'\\\\' + p[8:]
+        if p.startswith(b'\\\\?\\'):
+            return p[4:]
+        return p
+    if p.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + p[8:]
+    if p.startswith('\\\\?\\'):
+        return p[4:]
+    return p
+
+# Comparison-time normalization only: the paths handed to the real filesystem
+# functions are never modified. Paths resolved by the interpreter do not carry
+# the extended-length prefix, while __working_dir may, so both sides are
+# normalized (prefix stripped, case and separators folded) before comparing.
+def _cmp_key(path):
+    return _strip_ext(os.path.normcase(os.fspath(path)))
+
+_wd = os.path.abspath(_strip_ext(__working_dir))
+_wd_key = _strip_ext(os.path.normcase(_wd))
+_wd_prefix = _wd_key if _wd_key.endswith(os.sep) else _wd_key + os.sep
+
+_realpath = os.path.realpath
+
+def _resolve(path):
+    return _realpath(os.path.abspath(_strip_ext(os.fspath(path))))
+
+def _in_working_dir(path):
+    key = _cmp_key(path)
+    return key == _wd_key or key.startswith(_wd_prefix)
+
+def _check(path):
+    rp = _resolve(path)
+    if not _in_working_dir(rp):
+        raise OSError("Access denied: path outside working directory")
+    return rp
+
+# Final re-resolution to close TOCTOU window for symlink swaps:
+# re-resolve the path immediately before the operation and verify again.
+def _final_check(path):
+    final_rp = _resolve(path)
+    if not _in_working_dir(final_rp):
+        raise OSError("Access denied: path outside working directory")
+    return final_rp
 
 _real_open = builtins.open
 def _safe_open(path, *args, **kwargs):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_open(abs_path, *args, **kwargs)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_open(final_rp, *args, **kwargs)
 builtins.open = _safe_open
 
 # Restrict os filesystem functions to working directory
@@ -184,77 +280,66 @@ _real_lstat = os.lstat
 _real_chmod = os.chmod
 
 def _safe_listdir(path='.'):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_listdir(path)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_listdir(final_rp)
 
 def _safe_mkdir(path, mode=0o777, exist_ok=False):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_mkdir(path, mode)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_mkdir(final_rp, mode)
 
 def _safe_makedirs(name, mode=0o777, exist_ok=False):
-    abs_path = os.path.abspath(name)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_makedirs(name, mode, exist_ok)
+    rp = _check(name)
+    final_rp = _final_check(name)
+    return _real_makedirs(final_rp, mode, exist_ok)
 
 def _safe_remove(path):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_remove(path)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_remove(final_rp)
 
 def _safe_rename(src, dst):
-    abs_src = os.path.abspath(src)
-    abs_dst = os.path.abspath(dst)
-    if not abs_src.startswith(_wd) or not abs_dst.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_rename(src, dst)
+    rp_src = _check(src)
+    rp_dst = _check(dst)
+    final_src = _final_check(src)
+    final_dst = _final_check(dst)
+    return _real_rename(final_src, final_dst)
 
 def _safe_rmdir(path):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_rmdir(path)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_rmdir(final_rp)
 
 def _safe_unlink(path):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_unlink(path)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_unlink(final_rp)
 
 def _safe_walk(top, topdown=True, onerror=None, followlinks=False):
-    abs_top = os.path.abspath(top)
-    if not abs_top.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_walk(top, topdown, onerror, followlinks)
+    rp_top = _check(top)
+    final_top = _final_check(top)
+    return _real_walk(final_top, topdown, onerror, followlinks)
 
 def _safe_scandir(path='.'):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_scandir(path)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_scandir(final_rp)
 
 def _safe_stat(path):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_stat(path)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_stat(final_rp)
 
 def _safe_lstat(path):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_lstat(path)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_lstat(final_rp)
 
 def _safe_chmod(path, mode):
-    abs_path = os.path.abspath(path)
-    if not abs_path.startswith(_wd):
-        raise OSError("Access denied: path outside working directory")
-    return _real_chmod(path, mode)
+    rp = _check(path)
+    final_rp = _final_check(path)
+    return _real_chmod(final_rp, mode)
 
 os.listdir = _safe_listdir
 os.mkdir = _safe_mkdir
@@ -277,7 +362,10 @@ os.chmod = _safe_chmod
                         return Err(format!("Safe filesystem initialization error: {}", buf));
                     }
                 }
-                Err(e) => return Err(format!("Safe filesystem compilation error: {:?}", e)),
+                Err(e) => {
+                    warn!("Safe filesystem compilation error: {:?}", e);
+                    return Err("Safe filesystem compilation failed. See server logs for details.".to_string());
+                }
             }
         } else {
             // Sandbox: only block filesystem operations. Keep os module available for other stdlib
@@ -303,10 +391,18 @@ def _blocked_fs(*args, **kwargs):
 builtins.open = _blocked_fs
 
 # Replace filesystem functions in os module while keeping os available for other stdlib modules
-for _func_name in ('open', 'listdir', 'mkdir', 'makedirs', 'remove', 'rename', 
+for _func_name in ('open', 'listdir', 'mkdir', 'makedirs', 'remove', 'rename',
                    'rmdir', 'unlink', 'walk', 'scandir', 'stat', 'lstat',
-                   'chmod', 'chown', 'link', 'symlink', 'readlink', 
+                   'chmod', 'chown', 'link', 'symlink', 'readlink',
                    'mkfifo', 'mknod', 'truncate', 'utime'):
+    if hasattr(os, _func_name):
+        setattr(os, _func_name, _blocked_fs)
+
+# Block os-level subprocess and execution primitives
+for _func_name in ('system', 'popen', 'execv', 'execve', 'execvp', 'execvpe',
+                   'execl', 'execle', 'execlp', 'spawnv', 'spawnve', 'spawnvp',
+                   'spawnvpe', 'spawnl', 'spawnle', 'spawnlp', 'startfile',
+                   'fork', 'forkpty'):
     if hasattr(os, _func_name):
         setattr(os, _func_name, _blocked_fs)
 
@@ -328,28 +424,11 @@ sys.meta_path.insert(0, _SandboxFinder())
                         return Err(format!("Sandbox initialization error: {}", buf));
                     }
                 }
-                Err(e) => return Err(format!("Sandbox compilation error: {:?}", e)),
-            }
-        }
-
-        // Inject trace for timeout-based termination
-        let trace_code = r#"
-import sys
-def _rust_timeout_tracer(frame, event, arg):
-    if _rust_check_timeout():
-        raise SystemExit("Execution timed out")
-    return _rust_timeout_tracer
-sys.settrace(_rust_timeout_tracer)
-"#;
-        match vm.compile(trace_code, vm::compiler::Mode::Exec, "<trace>".to_owned()) {
-            Ok(obj) => {
-                if let Err(e) = vm.run_code_obj(obj, scope.clone()) {
-                    let mut buf = String::new();
-                    let _ = vm.write_exception(&mut buf, &e);
-                    return Err(format!("Trace initialization error: {}", buf));
+                Err(e) => {
+                    warn!("Sandbox compilation error: {:?}", e);
+                    return Err("Sandbox compilation failed. See server logs for details.".to_string());
                 }
             }
-            Err(e) => return Err(format!("Trace compilation error: {:?}", e)),
         }
 
         // 1. Redirect stdout/stderr to io.StringIO for capture
@@ -357,7 +436,10 @@ sys.settrace(_rust_timeout_tracer)
         let setup_obj = match vm.compile(setup_code, vm::compiler::Mode::Exec, "<setup>".to_owned())
         {
             Ok(c) => c,
-            Err(e) => return Err(format!("{:?}", e)),
+            Err(e) => {
+                warn!("Setup compilation error: {:?}", e);
+                return Err("Internal setup compilation failed. See server logs for details.".to_string());
+            }
         };
         if let Err(e) = vm.run_code_obj(setup_obj, scope.clone()) {
             let mut buf = String::new();
@@ -368,7 +450,10 @@ sys.settrace(_rust_timeout_tracer)
         // 2. Compile and execute user code
         let code_obj = match vm.compile(code, vm::compiler::Mode::Exec, "<embedded>".to_owned()) {
             Ok(c) => c,
-            Err(e) => return Err(format!("{:?}", e)),
+            Err(e) => {
+                warn!("User code compilation error: {:?}", e);
+                return Err("Code compilation failed. See server logs for details.".to_string());
+            }
         };
         if let Err(e) = vm.run_code_obj(code_obj, scope.clone()) {
             let mut buf = String::new();
@@ -380,7 +465,10 @@ sys.settrace(_rust_timeout_tracer)
         let capture_code = "__stdout_text = __stdout_capture.getvalue()\n__stderr_text = __stderr_capture.getvalue()";
         let capture_obj = match vm.compile(capture_code, vm::compiler::Mode::Exec, "<capture>".to_owned()) {
             Ok(c) => c,
-            Err(e) => return Err(format!("{:?}", e)),
+            Err(e) => {
+                warn!("Capture compilation error: {:?}", e);
+                return Err("Internal capture compilation failed. See server logs for details.".to_string());
+            }
         };
         if let Err(e) = vm.run_code_obj(capture_obj, scope.clone()) {
             let mut buf = String::new();
@@ -414,26 +502,33 @@ sys.settrace(_rust_timeout_tracer)
                     .find(|s| !s.is_empty() && !s.starts_with('#'))
                     .unwrap_or("");
                 if !last_line.is_empty() {
-                    let expr_code = format!("__result = ({})", last_line);
-                    match vm.compile(&expr_code, vm::compiler::Mode::Exec, "<embedded>".to_owned())
-                    {
-                        Ok(expr_obj) => {
-                            if vm.run_code_obj(expr_obj, scope.clone()).is_ok() {
-                                if let Ok(obj) = scope.globals.get_item("__result", vm) {
-                                    python_obj_to_json(vm, obj, 0)
+                    // Only auto-evaluate if the last line parses as a valid expression
+                    let is_expression = vm.compile(last_line, vm::compiler::Mode::Eval, "<check_expr>".to_owned()).is_ok();
+                    if is_expression {
+                        let expr_code = format!("__result = ({})", last_line);
+                        match vm.compile(&expr_code, vm::compiler::Mode::Exec, "<embedded>".to_owned())
+                        {
+                            Ok(expr_obj) => {
+                                if vm.run_code_obj(expr_obj, scope.clone()).is_ok() {
+                                    if let Ok(obj) = scope.globals.get_item("__result", vm) {
+                                        python_obj_to_json(vm, obj, 0)
+                                    } else {
+                                        stderr.push_str("\nNote: __result was not set. Assign the desired return value to __result.");
+                                        Value::Null
+                                    }
                                 } else {
-                                    stderr.push_str("\nNote: __result was not set. Assign the desired return value to __result.");
+                                    stderr.push_str("\nNote: __result was not set and the last line is not a valid expression. Assign the desired return value to __result.");
                                     Value::Null
                                 }
-                            } else {
+                            }
+                            Err(_) => {
                                 stderr.push_str("\nNote: __result was not set and the last line is not a valid expression. Assign the desired return value to __result.");
                                 Value::Null
                             }
                         }
-                        Err(_) => {
-                            stderr.push_str("\nNote: __result was not set and the last line is not a valid expression. Assign the desired return value to __result.");
-                            Value::Null
-                        }
+                    } else {
+                        stderr.push_str("\nNote: __result was not set. Assign the desired return value to __result.");
+                        Value::Null
                     }
                 } else {
                     stderr.push_str("\nNote: __result was not set. Assign the desired return value to __result.");
@@ -446,9 +541,13 @@ sys.settrace(_rust_timeout_tracer)
     })
 }
 
-fn python_obj_to_json(vm: &rustpython_vm::VirtualMachine, obj: rustpython_vm::PyObjectRef, depth: usize) -> Value {
-    use rustpython_vm::AsObject;
+fn python_obj_to_json(
+    vm: &rustpython_vm::VirtualMachine,
+    obj: rustpython_vm::PyObjectRef,
+    depth: usize,
+) -> Value {
     use rustpython_vm::builtins::{PyBool, PyDict, PyFloat, PyInt, PyList, PyNone, PyStr};
+    use rustpython_vm::AsObject;
 
     const MAX_DEPTH: usize = 50;
     if depth > MAX_DEPTH {
@@ -473,11 +572,7 @@ fn python_obj_to_json(vm: &rustpython_vm::VirtualMachine, obj: rustpython_vm::Py
         if let Ok(v) = s.parse::<i64>() {
             return Value::Number(serde_json::Number::from(v));
         }
-        if let Ok(f) = s.parse::<f64>() {
-            if let Some(n) = serde_json::Number::from_f64(f) {
-                return Value::Number(n);
-            }
-        }
+        // Large integers are returned as strings to avoid f64 precision loss
         return Value::String(s);
     }
 
@@ -537,7 +632,6 @@ mod tests {
         Parameters(ExecutePythonParams {
             code: code.to_string(),
             timeout_ms,
-            packages: None,
         })
     }
 
@@ -587,12 +681,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_execution_error() {
-        let result = execute_python(
-            make_params("1 / 0", None),
-            std::path::Path::new("."),
-            false,
-        )
-        .await;
+        let result =
+            execute_python(make_params("1 / 0", None), std::path::Path::new("."), false).await;
         assert!(result.is_err() || result.unwrap().is_error.unwrap_or(false));
     }
 
@@ -815,5 +905,142 @@ mod tests {
             .clone();
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["result"], ".");
+    }
+
+    #[test]
+    fn test_strip_extended_length_prefix() {
+        assert_eq!(
+            strip_extended_length_prefix(r"\\?\C:\dir\file.txt"),
+            r"C:\dir\file.txt"
+        );
+        assert_eq!(
+            strip_extended_length_prefix(r"\\?\UNC\server\share\file.txt"),
+            r"\\server\share\file.txt"
+        );
+        assert_eq!(
+            strip_extended_length_prefix(r"C:\dir\file.txt"),
+            r"C:\dir\file.txt"
+        );
+        assert_eq!(
+            strip_extended_length_prefix("/tmp/file.txt"),
+            "/tmp/file.txt"
+        );
+    }
+
+    fn py_path_literal(path: &std::path::Path) -> String {
+        path.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'")
+    }
+
+    /// The working directory persisted in config.json is a canonicalized Windows
+    /// path (`\\?\C:\...`), whose prefix the interpreter never produces.
+    #[tokio::test]
+    async fn test_fs_access_allows_open_in_canonicalized_working_dir() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let inside_file = temp_dir.path().join("uf1-inside.txt");
+        std::fs::write(&inside_file, "inside-ok").unwrap();
+        let wd = std::fs::canonicalize(temp_dir.path()).unwrap();
+
+        let code = format!(
+            "__result = open('{}', 'r').read()",
+            py_path_literal(&inside_file)
+        );
+        let result = execute_python(make_params(&code, None), &wd, true)
+            .await
+            .unwrap();
+        let text = result
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .unwrap()
+            .text
+            .clone();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["result"], "inside-ok");
+
+        // A file outside the working directory stays denied.
+        let outside_file = std::env::temp_dir().join("uf1-outside.txt");
+        std::fs::write(&outside_file, "outside").unwrap();
+        let code = format!(
+            "__result = open('{}', 'r').read()",
+            py_path_literal(&outside_file)
+        );
+        let result = execute_python(make_params(&code, None), &wd, true).await;
+        assert!(
+            result.is_err() || result.unwrap().is_error.unwrap_or(false),
+            "path outside the working directory must be denied"
+        );
+        let _ = std::fs::remove_file(&outside_file);
+    }
+
+    /// Exercises the sandbox comparison directly with a `\\?\`-prefixed working
+    /// directory and unprefixed candidates (and vice versa) on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn test_safe_fs_matches_paths_across_extended_length_prefix() {
+        // The interpreter needs the same large stack the production caller gives it.
+        fn run_sandboxed(
+            code: &str,
+            wd: &str,
+        ) -> Result<(serde_json::Value, String, String), String> {
+            let code = code.to_string();
+            let wd = wd.to_string();
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let (_sig_tx, sig_rx) = rustpython_vm::signal::user_signal_channel();
+                    run_python_code(&code, &wd, true, sig_rx)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        }
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let inside_file = temp_dir.path().join("uf1-direct.txt");
+        std::fs::write(&inside_file, "direct-ok").unwrap();
+        let wd = std::fs::canonicalize(temp_dir.path()).unwrap();
+        let wd_str = wd.to_string_lossy().to_string();
+        assert!(wd_str.starts_with(r"\\?\"), "precondition: {}", wd_str);
+
+        let inside_canonical = std::fs::canonicalize(&inside_file).unwrap();
+        let inside_plain = inside_canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "\\\\");
+        let inside_prefixed = inside_canonical.to_string_lossy().replace('\\', "\\\\");
+
+        // Unprefixed candidate against a prefixed working directory: allowed.
+        let code = format!("__result = open('{}', 'r').read()", inside_plain);
+        let (result, _stdout, _stderr) = match run_sandboxed(&code, &wd_str) {
+            Ok(v) => v,
+            Err(e) => panic!("path inside the working directory was denied: {}", e),
+        };
+        assert_eq!(result, serde_json::Value::String("direct-ok".to_string()));
+
+        // Prefixed candidate against a prefixed working directory: still allowed.
+        let code = format!("__result = open('{}', 'r').read()", inside_prefixed);
+        let (result, _stdout, _stderr) = match run_sandboxed(&code, &wd_str) {
+            Ok(v) => v,
+            Err(e) => panic!(
+                "prefixed path inside the working directory was denied: {}",
+                e
+            ),
+        };
+        assert_eq!(result, serde_json::Value::String("direct-ok".to_string()));
+
+        // Prefixed working directory against an outside path: denied.
+        let outside_file = std::env::temp_dir().join("uf1-direct-outside.txt");
+        std::fs::write(&outside_file, "outside").unwrap();
+        let code = format!(
+            "__result = open('{}', 'r').read()",
+            py_path_literal(&outside_file)
+        );
+        match run_sandboxed(&code, &wd_str) {
+            Ok(_) => panic!("path outside the working directory was allowed"),
+            Err(e) => assert!(e.contains("Access denied"), "{}", e),
+        }
+        let _ = std::fs::remove_file(&outside_file);
     }
 }

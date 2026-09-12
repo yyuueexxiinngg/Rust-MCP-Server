@@ -1,4 +1,4 @@
-﻿# 安全指南
+# 安全指南
 
 ## 概述
 
@@ -16,8 +16,8 @@ Rust MCP Server 实现了多层安全机制，在为 AI 助手提供强大功能
 │  第2层：危险命令黑名单（20种模式）                              │
 │  └── 阻止 rm、format、dd、fork 炸弹等                         │
 ├─────────────────────────────────────────────────────────────┤
-│  第3层：命令注入检测                                           │
-│  └── 检测 ; | & ` $ ( ) < > \n \r 等特殊字符                  │
+│  第3层：脚本执行启发检测                                       │
+│  └── 检测解释器/脚本文件包装与规避形态                        │
 ├─────────────────────────────────────────────────────────────┤
 │  第4层：两步确认机制                                           │
 │  └── 用户必须确认危险操作                                      │
@@ -32,7 +32,13 @@ Rust MCP Server 实现了多层安全机制，在为 AI 助手提供强大功能
 │  └── 文件系统函数拦截、阻塞 open()、路径限制                     │
 ├─────────────────────────────────────────────────────────────┤
 │  第8层：HTTP SSRF 防护                                        │
-│  └── 私有 IP 拦截、禁止重定向、连接限制                          │
+│  └── 私有 IP 拦截、重定向逐跳重校验、连接限制                    │
+├─────────────────────────────────────────────────────────────┤
+│  第9层：Bearer Token 认证                                     │
+│  └── mutating WebUI 端点可选 `Authorization: Bearer <token>` │
+├─────────────────────────────────────────────────────────────┤
+│  第10层：CORS 限制                                            │
+│  └── 来源限制为 localhost / 127.0.0.1 / ::1                   │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -40,9 +46,13 @@ Rust MCP Server 实现了多层安全机制，在为 AI 助手提供强大功能
 
 ### 1. 工作目录限制
 
-写操作工具（Write、Edit、FileOps、Bash、ExecutePython、Archive、Diff）被限制在可配置的工作目录内，防止未授权修改敏感系统文件。只读工具（Glob、Read、Grep、FileStat、Git、Clipboard、NoteStorage）可以访问文件系统中的任意路径。
+写操作工具（Write、Edit、Office create/edit、FileOps、Bash、ExecutePython、Archive、Diff、NotebookEdit，以及 `Git` 的写/网络操作）被限制在可配置的工作目录内，防止未授权修改敏感系统文件。只读工具（Glob、Read、Office read、Grep、FileStat、NoteStorage）与 `Git` 的读操作可以访问文件系统中的任意路径。
 
-**`Archive` 安全说明**：归档工具会校验所有源路径、目标路径和归档路径是否在工作目录内。解压出的文件无法逃逸出工作目录。
+**`Git` 安全说明**：读操作不受工作目录限制（与其他只读工具一致）。写与网络操作**默认关闭**，由 `git_allow_write` / `git_allow_network` 门控；开启后写路径（`repo_path`、`paths` 以及由它们发现到的仓库根）必须落在工作目录内，且 checkout/merge/reset-hard 拒绝穿过「已存在且解析到工作树之外」的目录符号链接/联接（含 Windows reparse point）。网络远端仅 https 或本地路径，先过 Web 工具同款 SSRF 校验，再按可选的 `git_allowed_hosts` 白名单过滤；凭据绝不回显、绝不落盘。详见第 14 节。
+
+**`Archive` 安全说明**：归档工具会校验所有源路径、目标路径和归档路径是否在工作目录内。解压出的文件无法逃逸出工作目录：条目名经 `safe_extract_path` 归一化（反斜杠转 `/`、剥去前导 `/`、拒绝盘符与 `..` 组件），并对每个已存在的路径组件做 canonicalize 校验，阻止符号链接逃逸。解压时强制执行 ZIP 炸弹防护（总大小上限 1 GB、单条目上限 100 MB、条目数上限 10,000、压缩比上限 100×——压缩比门仅适用于 zip；`max_uncompressed`/`max_entries` 可调），zip、tar 家族、单文件流与 7z 共用同一组防护参数。创建和解压时跳过归档中的符号链接并记录警告日志。非 UTF-8 的 ZIP 条目名按「UTF-8 严格解码 → GBK → CP437 回退」三级解码，避免中文名 mojibake。7z 的三项设计限制如实声明：头加密为尽力而为（小档案可能保留明文头，条目名/大小无密码可读，内容仍为 AES-256）、创建仅 LZMA2、不支持 append；7z 解压采用条目级临时文件 + 成功后原子改名，错密码/损坏/超限不会截断目标目录既有文件。
+
+**`Office` 安全说明**：读取路径不受工作目录限制（与 Read 一致）；创建与编辑路径（含 `template_path`、`image_path`、`merge_paths`）经工作目录前缀校验。创建操作拒绝覆盖既有文件；`create_from_template` 的模板文件受 100 MB 文件大小门与 500 MB 解压内容门约束。读取/编辑 Office 文件（ZIP 容器）前校验解压总大小不超过 500 MB，防 ZIP 炸弹。XLSX 编辑为重建式（lossy 边界）：不保留公式与格式，含公式时直接拒绝，避免静默丢失。
 
 **`NoteStorage` 安全说明**：便签完全存储在内存中，30 分钟无操作后自动清空。不会持久化到磁盘，也无法在服务器重启后保留。此工具设计为 AI 短期推理的草稿本，而非长期存储。
 
@@ -51,6 +61,7 @@ Rust MCP Server 实现了多层安全机制，在为 AI 助手提供强大功能
 2. 解析符号链接
 3. 检测并阻止路径穿越模式（`../`）
 4. 工作目录外的路径对写操作被拒绝
+5. 工具路径参数（写面与读面）中的相对路径一律以 `working_dir` 为基准解析；进程当前工作目录不参与路径语义
 
 **配置：**
 ```bash
@@ -66,8 +77,9 @@ export MCP_WORKING_DIR=/var/mcp-safe
 ```rust
 // 伪代码
 fn validate_path(path: &Path, working_dir: &Path) -> bool {
-    let canonical = path.canonicalize()?;
-    canonical.starts_with(working_dir)
+    let normalized = normalize_path(path); // 规范化前置校验
+    let canonical = working_dir.canonicalize()?;
+    canonical.starts_with(normalized)
 }
 ```
 
@@ -106,35 +118,36 @@ fn validate_path(path: &Path, working_dir: &Path) -> bool {
 ./rust-mcp-server --allow-dangerous-commands 1,3
 ```
 
-### 3. 命令注入检测
+### 3. 命令审查模型（黑名单 + 脚本启发）
 
-检测可用于注入攻击的 shell 元字符。
+Bash 命令审查采用两条启发式防线——**危险命令黑名单（20 模式）**与**脚本执行启发链**——命中时由**两步确认**机制（见第 4 节）兜底。经用户批准的决策（对齐命令注入防线弱化），命令注入模式检测链已移除：shell 运算符、命令替换与重定向等元字符不再触发确认，含这些符号的命令普遍直接执行。
 
-**检测字符：**
-```
-;  |  &  `  $  (  )  <  >  \n  \r
-```
+**直接执行（无确认）：**
 
-**工作原理：**
-- 执行前分析命令字符串
-- 引号内的字符被排除（单引号和双引号）
-- 正确处理引号内的反斜杠转义（如 `echo "hello\;world"`）
-- 包含特殊字符的命令需要确认
-- 5分钟内第二次相同执行则通过
+- 管道与链式：`|`、`&&`、`||`
+- 命令分隔：`;`
+- 命令替换：`$()`（一般位置）、反引号（非命令首位）
+- 重定向：`<`、`>`
 
-**示例：**
 ```bash
-# 这会触发确认：
-ls -la; rm -rf /
-
-# 这些不会触发（在引号内）：
-echo "hello; world"
-cat 'file with | in name'
+# 以下命令直接执行，不触发确认：
+cat a | grep b
+echo a && echo b
+echo $(whoami)
 ```
+
+**仍触发两步确认：**
+
+1. 危险命令黑名单 20 模式——命令起始位匹配黑名单前缀（如 `rm -rf /`、`eval $(whoami)`）或命中纯子串模式（如 fork 炸弹）
+2. 脚本执行启发链——解释器/脚本文件包装（`sh evil.sh`、`cmd /C evil.bat`、`source file`、`. file`、反引号开头命令）与规避形态（裸 TAB、宽 Unicode 空白、`$IFS`）
+
+**已知边界（如实声明）：** 黑名单大多按命令**起始前缀**锚定匹配（少数纯子串模式如 fork 炸弹不受起始位置限制）。命令串中**非首位**的危险原语——如 `echo ok; rm -rf /`、`cat a | rm -rf /`、`echo $(rm -rf /)`——不会被黑名单拦截，注入确认兜底也已随检测链移除；该暴露为用户批准的设计取舍。缓解恒存：所有命令经 [AUDIT] 审计日志留痕；Bash 默认禁用（minimal 预设不启用、默认 `--disable-tools` 含 Bash）；WebUI 可随时启停工具；`--allow-dangerous-commands` 开启属管理员显式动作。
+
+**用户自护建议：** 保持 minimal 预设或仅在受信任环境启用 Bash；对含运算符但未触发确认的命令保持警觉；定期审查 [AUDIT] 审计日志。
 
 ### 4. 两步确认机制
 
-危险命令和可疑模式需要通过 AI 助手进行明确的用户确认。
+危险命令（黑名单 20 模式命中）与脚本执行模式（脚本启发链命中）需要通过 AI 助手进行明确的用户确认。
 
 **流程：**
 ```
@@ -152,6 +165,8 @@ cat 'file with | in name'
    └── 从待确认列表移除
    └── 命令执行
 ```
+
+**注意：** 待确认命令的哈希计算包含 `shell_path` 和 `shell_arg` 参数，防止通过更换 shell 路径绕过确认。
 
 **确认响应：**
 ```
@@ -174,10 +189,12 @@ Bash 工具以确认执行。
 ```
 [AUDIT] Execute command attempt: cwd=/path, command=ls -la
 [AUDIT] Dangerous command pending confirmation: id=1, command=rm -rf /
-[AUDIT] Command with injection patterns pending confirmation: command=ls; cat /etc/passwd
-[AUDIT] Command executed after confirmation: command=rm -rf /tmp/old
-[AUDIT] Command executed: exit_code=0, cwd=/path, command=ls -la
-[AUDIT] Command execution failed: error=..., cwd=/path, command=ls -la
+[AUDIT] Script execution command pending confirmation: command=sh evil.sh
+[AUDIT] Dangerous command executed after confirmation: id=1, command=rm -rf /tmp/old
+[AUDIT] Script execution command executed after confirmation: command=sh evil.sh
+[AUDIT] Command executed: exit_code=0, cwd=/path, resolved_cwd=/path, command=ls -la
+[AUDIT] Command started in async mode: id=cmd_abc123, pid=Some(1234), cwd=/path, resolved_cwd=/path, command=sleep 100
+[AUDIT] Saved async full output snapshot: command_id=cmd_abc123, path=<system temp>/rust-mcp-server-output/snapshot-….log
 [AUDIT] Command timed out: timeout=30, cwd=/path, command=sleep 100
 ```
 
@@ -207,11 +224,14 @@ RUST_LOG=debug ./rust-mcp-server
 
 防止大输出或文件导致内存耗尽。
 
-- **命令输出：** 每次输出 100KB（stdout + stderr），UTF-8 安全截断
+- **命令输出：** 按 `max_output_chars` 逐流截断（默认 50000 字符），UTF-8 安全截断；超限时全量输出快照落系统临时目录（`%TEMP%/rust-mcp-server-output/`），响应附 `[Full output saved]` 与「阅读后及时删除」提醒，快照 30 分钟后自动清理
 - **文件写入：** 最大内容大小 100MB
-- **图片读取：** 最大文件大小 50MB（超大图片仅返回元数据）
+- **媒体图片：** 单图 8MB 上限（超出返回可操作指引，不发送必然被客户端丢弃的图片块）；通用文件读取上限 100MB
+- **网页抓取：** 单响应 50MB 上限（WebFetch），超出拒绝
+- **网页正文抽取：** text 模式的 HTML 正文抽取设 8 MB 输入门；超过输入门跳过抽取并回退整页纯文本剥离（抽取失败同样回退）
 - **Python 代码：** 最大 10,000 字符
 - **Shell 命令：** 最大 10,000 字符
+- **Markdown 行内解析器：** 最大递归深度 50，防止栈溢出 DoS 攻击
 
 ### 9. Python 沙箱
 
@@ -220,10 +240,17 @@ RUST_LOG=debug ./rust-mcp-server
 **沙箱特性：**
 - 禁用文件系统访问时，`builtins.open` 和 `_io.open` / `_io.FileIO` 被替换为阻塞存根
 - `os` 模块的文件系统函数（`listdir`、`mkdir`、`remove`、`rename`、`stat`、`walk` 等）在沙箱模式下被替换为阻塞存根
-- 网络标准库模块（`socket`、`urllib`、`http`、`ssl`）在沙箱模式下保持完全可用
 - `subprocess` 和 `ctypes` 作为安全基线被阻止
 - 通过 WebUI 启用文件系统访问后，`open()` 和 `os` 文件系统函数被包装为仅限工作目录内路径
-- 执行超时通过 `sys.settrace` 在 VM 内部注入自终止检查
+- 符号链接通过 `os.path.realpath` 解析后再进行路径前缀校验，防止符号链接逃逸
+- 执行超时由 Rust watchdog 线程强制执行，超时后发送 `KeyboardInterrupt`
+
+**重要声明：沙箱模式不限制网络访问**
+- 沙箱模式（`allow_fs_access = false`）仅限制文件系统访问，不限制网络访问。`socket`、`urllib`、`http.client`、`ftplib`、`ssl` 等标准库模块仍然可用。
+- ⚠️ **警告**：在不受信任的环境中执行 Python 代码时，即使关闭了文件系统访问，攻击者仍可能通过 `urllib.request.urlopen` 下载并执行远程代码。
+
+**已知限制：超时不终止执行线程**
+- `ExecutePython` 工具在超时后仅返回错误响应，不会强制终止底层 RustPython 执行线程。重复执行超时代码可能导致线程和内存资源累积。建议在不受信任的环境中限制该工具的使用频率。
 
 ### 10. HTTP SSRF 防护
 
@@ -232,38 +259,86 @@ RUST_LOG=debug ./rust-mcp-server
 **防护措施：**
 - 拦截私有 IP 段：`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`、`::1`、`::`、`fc00::/7`、`fe80::/10`
 - 拦截 IPv4 映射 IPv6 地址（`::ffff:127.0.0.1`）
+- 拦截 IPv4 兼容 IPv6 地址（`::x.x.x.x`）
+- DNS 解析检查：解析域名主机以检测指向私有 IP 的解析尝试
+- 解析结果固定到连接（pinning）：每个已解析地址显式绑定，防止 DNS 重绑定
 - 拦截 `localhost` 和 `.localhost` 域名
-- 禁用自动 HTTP 重定向
-- 连接超时：10 秒；请求超时：60 秒
-- 每主机最大 10 条空闲连接
+- 重定向手动逐跳跟随：仅跟随 301/302/303/307/308，上限 5 跳，整链 120 秒总时限；每一跳都先用完整校验链重新校验目标（scheme 白名单 + localhost/私有 IP/DNS 全量解析），并用该跳解析出的地址重新固定（pinning）后才发出请求；`Location` 缺失的 3xx 不跟随，按非 2xx 状态失败；`Location` 无法解析的 3xx 不跟随，直接返回解析错误
+- 重定向允许由 https 降级到 http（与浏览器行为一致），但降级后的目标仍须通过同一校验链
+- 连接超时：10 秒；请求超时：30 秒
+- 未设置每主机空闲连接上限；连接复用遵循 reqwest 默认连接池配置
+
+### 11. 搜索后端凭据管理（Moonshot API key）
+
+`WebSearch` 的后端可配置：默认 `duckduckgo`（无需凭据，现行为）；设为 `moonshot` 时使用远端 API（`POST {"text_query": …}` + `Authorization: Bearer <key>`），任何失败都自动回退 DuckDuckGo——回退结果在输出的 `note` 中说明，`provider` 字段标明实际服务方，每次回退同时记录一条 warn 日志。密钥与端点按以下方式处理：
+
+- **不落盘：** `moonshot_api_key` 带 `#[serde(skip_serializing)]`，并在配置写盘前被显式移除；手工写入 `config.json` 的值在启动时可被读取，但随后的持久化回写会把该键删除（与 `webui_token` 同行为）
+- **不进日志：** 启动日志中显示为 `Some([REDACTED])`；远端失败只记录「后端名 + 错误分类 + HTTP 状态码」（如 `unavailable (status; HTTP 500), falling back to 'duckduckgo'`），**不记录响应体的任何片段、请求头或密钥**
+- **不回显：** 不进入 WebUI 配置读取/更新字段集（`GET`/`PUT /api/v1/config` 均不含该字段），WebUI 无对应输入框
+- **不进工具输出：** 远端失败的细节只进日志——回退成功时输出 DuckDuckGo 结果与兜底说明，回退也失败时才返回 DuckDuckGo 的错误分类；任何路径的响应都不含密钥
+- **端点校验：** `moonshot_search_url` 必须是 http/https 且不得内嵌凭据（拒绝 `http://user:pass@host/`）；`provider` 非法、缺少端点或密钥时启动即失败（fail-fast，不静默降级）
+- **响应有界：** 远端响应体流式读取、累计超过 1 MiB 立即中断并转入回退（无 `Content-Length` 的远端同样有界）
+- **仅管理面可配：** 三个字段均不进入 `PUT /api/v1/config`，只能通过 CLI、环境变量或 `config.json` 配置
+
+建议优先使用环境变量 `MCP_MOONSHOT_API_KEY`（`--moonshot-api-key` 会出现在进程命令行中）；`moonshot_search_url` 会写入 `config.json`，因此不要在 URL 查询串中夹带凭据。
+
+### 12. Bearer Token 认证
+
+配置 `--webui-token` 后，**大多数** WebUI 端点需要 `Authorization: Bearer <token>` 请求头（Bearer 前缀大小写不敏感）。这可以防止未授权访问运行时配置更改（启用危险工具、应用预设、更新配置）。
+
+以下端点保持无认证：
+- `GET /api/v1/tools`
+- `GET /api/v1/status`
+- `GET /api/v1/tool-presets`
+- `GET /api/v1/python-fs-access`
+- `GET /api/v1/events`
+
+其余端点——包括敏感的 `GET` 端点如 `/api/v1/config`、`/api/v1/system-metrics`、`/api/v1/tool/{name}/stats`、`/api/v1/version`——均需要有效 Token。
+
+### 13. CORS 限制
+
+WebUI CORS 层限制为 `localhost`、`127.0.0.1` 和 `::1` 来源（`http` 和 `https`）。已完全移除 `AllowOrigin::any()` 回退，防止不受信任域名的跨源攻击。
+
+### 14. Git 写/网络操作
+
+`Git` 读操作沿用读类工具规则（不受工作目录限制）。写与网络操作**需显式开启**：两者默认均关闭，未开启时每次调用都返回含三种开启方式的指引（`--git-allow-write` / `MCP_GIT_ALLOW_WRITE` / `config.json "git_allow_write"`，网络侧为 `--git-allow-network` / `MCP_GIT_ALLOW_NETWORK` / `"git_allow_network"`）。写与网络传输一律走内置 libgit2 引擎。
+
+**路径：** 写操作的 `repo_path`/`paths`（以及由它们发现到的仓库根）必须落在工作目录内；`fetch`/`pull`/`push` 的本地对端与 clone 目标同样受限。clone 的源可为任意本地路径（只读）；允许从工作目录外 clone，但此后对该 `origin` 的操作会被拒绝并给出指引。checkout/merge/reset-hard 拒绝穿过「已存在且解析到工作树之外」的目录符号链接/联接（含 Windows reparse point），覆盖由仓库内容驱动的写入穿越面。
+
+**远端：** 仅接受 `https://` 或本地路径（`http://`、`ssh://`、`git://` 一律拒绝）。每个 https URL 都过与 Web 工具同款的 SSRF 规则（scheme 白名单 + 拒绝环回/私网/链路本地），配置 `git_allowed_hosts` 时还须命中该主机白名单——校验顺序：scheme → SSRF → 白名单。SSRF 校验为操作前静态检查：传输库内部的 DNS 解析与重定向无法拦截（与 WebFetch 的逐跳重校验不同）。
+
+**凭据：** `auth {username, password}`（password = token/PAT）仅用于 https 远端——绝不回显于结果或错误、绝不写入 `config.json`，也不调用任何 credential helper。URL userinfo 在所有结果与错误（含自动生成的合并提交消息）中脱敏为 `scheme://[REDACTED]@host`。建议使用最小权限 PAT：MCP 请求体由客户端记录，服务端无法控制。
+
+**行为差异：** libgit2 不执行客户端 hooks、外部 diff/merge driver 与 LFS smudge/clean filter，因此引擎不会执行任何由仓库配置指定的命令（clone 一个 LFS 仓库得到指针文件）。内置引擎设置 `GIT_CONFIG_NOSYSTEM=1`，不读系统级 git 配置；该变量为进程级，此后经 `Bash` 启动的子进程会继承它，同样看不到系统级 git 配置。`merge`/`pull` 冲突保留 `MERGE_HEAD`，直到 `commit` 或 `merge sub_action=continue`（或 `sub_action=abort`）收尾；`stash pop` 冲突保留该 stash 条目。
 
 ## 工具分类
 
 ### 安全工具
-以下工具大多属于只读或非破坏性操作，使用相对安全。`minimal` 预设默认启用其中 9 个。只读文件工具不受工作目录限制：
+以下工具大多属于只读或非破坏性操作，使用相对安全。`minimal` 预设默认启用其中 8 个。只读文件工具不受工作目录限制：
 - `Glob` - 目录列表（不受工作目录限制）
-- `Read` - 文件读取（不受工作目录限制）
+- `Read` - 文件读取（不受工作目录限制；媒体模式含 8MB 单图门与格式归一）
 - `Grep` - 文件内容搜索（不受工作目录限制）
-- `WebFetch` - URL 内容抓取（具备 SSRF 防护）
+- `WebFetch` - URL 内容抓取（具备 SSRF 防护；重定向手动逐跳跟随，每跳全量重校验并重新 pinning）
 - `FileStat` - 文件/目录元数据及路径存在性检查（不受工作目录限制）
-- `Git` - Git 仓库只读操作（不受工作目录限制）
+- `Git` - Git 仓库操作：读操作不受限（与其他只读工具一致）；写与网络操作需显式开启（`git_allow_write`/`git_allow_network`，默认均 false）、限制在工作目录内，详见第 14 节
 - `SystemInfo` - 全面系统信息（操作系统、CPU、内存、磁盘、网络接口、温度）；在低于 Windows 10 的旧版本系统上会自动跳过磁盘、网络和温度数据
 - `ExecutePython` - Python 代码执行。所有 Python 标准库模块均可使用。文件系统访问可通过 WebUI 切换。
-- `Clipboard` - 读写系统剪贴板内容（文本或图片）
 - `Diff` - 比较文本、文件或目录差异（只读操作，文件/目录模式限制在工作目录内）
 - `NoteStorage` - AI 短期内存便签本（30 分钟无操作自动清空）
 - `Task` - 创建、列出、更新和删除任务，包含标题、描述、优先级和标签
-- `WebSearch` - 使用可配置的搜索引擎搜索网页（使用外部网络，结果可能变化）
-- `WebFetch` - 抓取并解析 URL 内容（获取外部内容，数据可能不可信）
-- `AskUser` - 向用户提问或请求确认
+- `WebSearch` - 搜索网页（后端可配置：默认 DuckDuckGo，或 Moonshot 兼容远端 API，远端失败自动回退 DuckDuckGo；凭据处理见第 11 节；使用外部网络，结果可能变化）
+- `AskUser` - 向用户提问或请求确认；**默认禁用**，且依赖客户端 MCP elicitation 能力（未声明 `elicitation.form` 的客户端立即失败）
+- `Monitor` - 轮询异步 Bash 命令状态（wait/stream/signal）；不访问文件系统
 
-### 危险工具（6个）
-这些工具默认禁用，需要谨慎使用：
+### 危险工具（8个）
+这些工具需要谨慎使用。除 `Git` 外均默认禁用；`Git` 保持读操作默认启用，其写与网络操作保持显式开启（`git_allow_write` / `git_allow_network`）：
 - `Write` - 文件写入（可能覆盖数据，限制在工作目录内，100MB 限制）
-- `FileOps` - 复制、移动、删除或重命名文件（限制在工作目录内）
+- `FileOps` - 复制、移动、删除或重命名文件和目录（限制在工作目录内）
 - `Edit` - 多模式文件编辑（可能修改文件，限制在工作目录内）
-- `Bash` - Shell 命令执行（具备注入检测、两步确认和自定义 shell 路径支持）
-- `Archive` - ZIP 归档创建/解压（限制在工作目录内）
+- `Office` - 创建/读取/编辑 Office 文档（读取路径不受工作目录限制；创建/编辑路径受限；创建拒绝覆盖；500MB 解压门；XLSX 编辑为重建式，不保留公式与格式）
+- `Git` - Git 仓库操作（读操作不受限；写与网络操作默认关闭并需门控，写路径限制在工作目录内，https 远端过 SSRF 校验与可选 `git_allowed_hosts` 白名单，凭据绝不回显——详见第 14 节）
+- `Bash` - Shell 命令执行（具备危险命令黑名单、脚本执行启发检查、两步确认和自定义 shell 路径支持）
+- `Archive` - 归档创建/解压/列表/追加（限制在工作目录内；格式矩阵与防护见上文 Archive 安全说明）
 - `NotebookEdit` - 读取、写入和编辑 Jupyter .ipynb 笔记本文件（限制在工作目录内）
 
 ## 最佳实践
@@ -286,7 +361,7 @@ RUST_LOG=debug ./rust-mcp-server
    # 使用更严格的预设或不应用预设
    ./rust-mcp-server --preset none
    ```
-    - `minimal` 预设仅启用安全的只读工具（9 个）
+    - `minimal` 预设仅启用安全的只读工具（8 个）
     - 仅在需要时切换到更高预设（`coding`、`data_analysis`、`system_admin`、`research`、`full_power`）
    - 仅在受信任环境中启用 `Bash`
 
@@ -371,6 +446,13 @@ RUST_LOG=debug ./rust-mcp-server
 2. 包含详细的复现步骤
 3. 提供影响评估
 4. 给予合理的修复时间
+
+## 第三方组件与许可证
+
+本仓库包含源自第三方项目的内容，版权与许可证声明见仓库根 `THIRD_PARTY_NOTICES.md`：
+
+- **Kimi Code 0.41.0**（MIT License，Copyright (c) 2026 Moonshot AI）——来源 `packages/agent-core/src/tools/builtin/web/`；涉及 `src/mcp/tools/web_search.rs` 的搜索错误分类前缀文案（与上游 `classifySearchError` 逐字相同）、`src/mcp/tools/web_fetch.rs` 的 passthrough 设计思路，以及 Web 工具描述文案的改写借鉴。
+- `THIRD_PARTY_NOTICES.md` 按 MIT 许可证要求，随软件的所有副本与实质性部分保留版权声明与许可证全文。
 
 ## 参考
 

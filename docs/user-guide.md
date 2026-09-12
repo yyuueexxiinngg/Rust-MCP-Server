@@ -39,16 +39,16 @@ start http://127.0.0.1:2233  # Windows
 ### Connecting from MCP Client
 
 Configure your MCP client to connect to:
-- **HTTP Transport:** `http://127.0.0.1:3344`
-- **SSE Transport:** `http://127.0.0.1:3344/sse`
+- **HTTP Transport:** `http://127.0.0.1:3344` (streamable HTTP, single endpoint `/mcp`)
+
+> **Note:** The SSE transport was removed in 0.5.0 — only streamable HTTP (stateless + JSON responses) is supported.
 
 Example configuration for Claude Desktop:
 ```json
 {
   "mcpServers": {
     "rust-mcp": {
-      "command": "./rust-mcp-server",
-      "args": ["--mcp-transport", "http"]
+      "command": "./rust-mcp-server"
     }
   }
 }
@@ -61,13 +61,13 @@ Example configuration for Claude Desktop:
 The WebUI provides a Cyberpunk AI Command Center:
 - **HUD Header**: Live system metrics (CPU ring gauge, memory bar, total calls, concurrency)
 - **Tool Grid**: View and manage all tools with 3D tilt hover effects and neon accent borders
-- **Terminal Log Panel**: Bottom panel streaming SSE events with colored log levels (INFO/WARN/ERROR)
+- **Terminal Log Panel**: Bottom panel (collapsed by default) streaming server log lines and SSE events with colored log levels (INFO/WARN/ERROR)
 - **Real-time Updates**: SSE-based live status updates for tool calls, concurrency, and MCP service status
 - **Animated Background**: Canvas-based perspective grid and floating particle network
 
 ### Enabling/Disabling Tools
 
-**Important:** The server starts with the `minimal` preset by default, which enables 9 safe tools including `ExecutePython` (sandboxed, no filesystem access). You can switch presets via the WebUI sidebar or the `--preset` CLI option. Individual tools can still be toggled independently.
+**Important:** The server starts with the `minimal` preset by default, which enables 8 safe tools including `ExecutePython` (sandboxed, no filesystem access). You can switch presets via the WebUI sidebar or the `--preset` CLI option. Individual tools can still be toggled independently. **`Office` and `AskUser` are disabled by default** (included in the default `--disable-tools` list); enable them in the WebUI or use a preset that includes them.
 
 1. Open WebUI at `http://127.0.0.1:2233`
 2. Find the tool card in the grid
@@ -77,10 +77,10 @@ The WebUI provides a Cyberpunk AI Command Center:
 ### Tool Presets
 
 The sidebar provides **Tool Presets** for one-click configuration:
-- **minimal**: Safe read-only tools + sandboxed Python (9 tools, `ExecutePython` fs=false)
-- **coding**: Development-focused tools including file editing, task management, and command execution (20 tools, `ExecutePython` fs=true)
+- **minimal**: Safe read-only tools + sandboxed Python (8 tools, `ExecutePython` fs=false)
+- **coding**: Development-focused tools including file editing, task management, and command execution (19 tools, `ExecutePython` fs=true)
 - **data_analysis**: Data analysis tools including Python, Diff, Archive, and web tools (15 tools, `ExecutePython` fs=true)
-- **system_admin**: System administration tools including system info, process list, command execution (20 tools, `ExecutePython` fs=true)
+- **system_admin**: System administration tools including system info, process list, command execution (18 tools, `ExecutePython` fs=true)
 - **research**: Research & documentation tools including web search, web fetch, and file reading (10 tools, `ExecutePython` fs=false)
 - **full_power**: All 21 tools enabled (`ExecutePython` fs=true)
 
@@ -116,13 +116,18 @@ Click on any tool card to see:
 List directory contents with tree structure or flat list.
 
 **Parameters:**
-- `path` (string): Directory path (default: current directory)
-- `max_depth` (number, optional): Maximum recursion depth (default: 2, max: 5)
+- `path` (string): Directory path (required)
+- `max_depth` (number, optional): Maximum recursion depth (default: 2, max: 10)
 - `include_hidden` (boolean, optional): Include hidden files (default: false)
 - `pattern` (string, optional): Glob pattern to filter entries, e.g. `"*.rs"`
 - `brief` (boolean, optional): Brief mode — only return name, path, is_dir (default: true)
 - `sort_by` (string, optional): Sort by `"name"` (default), `"type"`, `"size"`, `"modified"`
-- `flatten` (boolean, optional): Return flat list instead of nested tree (default: false)
+- `flatten` (boolean, optional): Flat mode — one path per line (default: false; recommended with `output_format: "text"`)
+- `output_format` (string, optional): `"text"` (default, plain text) or `"json"` (legacy JSON structure with entries/children and char_count/line_count stats, compat fallback)
+
+**Output forms (text default):**
+- `flatten: true`: one path per line (directories end with `/`), ending with `[Summary: N files, M dirs, truncated: true|false]`
+- `flatten: false`: two-space indented tree text
 
 **Example:**
 ```json
@@ -131,50 +136,74 @@ List directory contents with tree structure or flat list.
   "max_depth": 2,
   "pattern": "*.rs",
   "brief": true,
-  "sort_by": "name"
+  "sort_by": "name",
+  "flatten": true
+}
+```
+
+```text
+main.rs
+lib.rs
+[Summary: 2 files, 0 dirs, truncated: false]
+```
+
+#### FileOps
+Copy, move, delete, or rename one or more files concurrently (dangerous).
+
+**Parameters:**
+- `operations` (array): List of operations to perform
+  - `action` (string): `"copy"`, `"move"`, `"delete"`, or `"rename"`
+  - `source` (string): Source file path (required for all actions)
+  - `target` (string, optional): Target path (for copy/move) or new name (for rename)
+  - `overwrite` (boolean, optional): Overwrite if destination exists (default: false)
+- `dry_run` (boolean, optional): Preview operations without executing (default: false)
+- `conflict_resolution` (string, optional): `"skip"` (default), `"overwrite"`, or `"rename"`
+
+**Example:**
+```json
+{
+  "operations": [
+    {"action": "copy", "source": "a.txt", "target": "b.txt", "overwrite": true}
+  ],
+  "dry_run": true
 }
 ```
 
 #### Read
-Read files with format auto-detection and mode system. Supports text files, office documents, PDFs, and images.
+Read text files or images with format auto-detection and a mode system.
 
 **Mode System:**
-- `auto` (default): Auto-detect file type and choose appropriate mode
+- `auto` (default): Auto-detect text or image and choose the appropriate mode
 - `text`: Read as plain text with line numbers, highlighting, character offsets
 - `media`: Read image and return base64-encoded image content for vision models (llama.cpp etc.)
-- `doc_text`: Read DOC/DOCX as markdown with headings, tables, and formatting
-- `doc_with_images`: Read DOC/DOCX as markdown with images embedded inline at their positions
-- `doc_images`: Extract images only from DOC/DOCX files
-- `ppt_text`: Read PPT/PPTX text using PresentationReader (extracts ALL shape text)
-- `ppt_images`: Slides as images. Uses LibreOffice (best quality) if installed; otherwise native pure Rust extraction (embedded images + text per slide). Works without any external dependencies.
-- `pdf_text`: Extract text from PDF files
-- `pdf_images`: Render PDF pages as images via PDFium (embedded in binary), returning base64 image content
 
-**Mode Selection Strategy:**
-1. Use **FileStat** first to check document stats (slide_count, image_count, text_char_count)
-2. If `image_count > 0` and you need visuals → use `{pdf,ppt,doc}_images`
-3. If `text_char_count` is large and no images needed → use `{pdf,ppt,doc}_text`
-4. For PPTX without LibreOffice: `ppt_images` still works via native extraction
+**Media mode — three gates:**
+1. **Format normalization**: PNG/JPEG/GIF/WebP are returned as-is; BMP/TIFF/ICO are converted to PNG when decodable (the original format is reported in `meta.converted_from`); SVG does not produce an image block — instead an actionable guidance is returned (use `mode="text"` for the source, or convert to PNG first); AVIF/HEIC behave the same (convert to PNG/JPEG with e.g. ImageMagick and retry).
+2. **Single-image size gate**: images larger than **8 MB** are rejected before reading/decoding, with a text guidance including the actual size and a suggestion (no image block that the client would certainly drop). Decoding is additionally bounded: images whose decoded buffer would exceed 256 MiB are rejected with actionable text guidance.
+3. **meta fields**: the text block accompanying the image contains `delivered_format` (the mime actually delivered), `converted_from` (only when a conversion happened), and `hint` (if the model cannot display images, switch to a vision-capable model or request text output), plus the existing path/filename/mime_type/size_bytes/width/height.
+
+> **Office documents moved out of Read**: DOC/DOCX/PPT/PPTX/XLS/XLSX/PDF/IPYNB are handled by the **Office** tool (`operation="read"`, `read_mode`: `text` | `images` | `with_images`). Read returns a migration guidance for these extensions.
 
 **Parameters:**
 - `path` (string): File path (auto mode)
 - `mode` (string, optional): Reading mode (default: `"auto"`)
-- `files` (array, optional): Batch read mode - list of files to read
+- `paths` (array, optional): Batch read mode - list of files to read
   - `path` (string): File path
-  - `start_line` (number, optional): Start line (0-indexed, default: 0)
-  - `end_line` (number, optional): End line (default: 500)
+  - `start_line` (number, optional): Start line, **1-based** (1 = first line, default: 1); **negative values read from the end of the file** (e.g. `-100` reads the last 100 lines, abs value capped at 500); negative values cannot be combined with `end_line`/`offset_chars`; `0` is invalid
+  - `end_line` (number, optional): End line, **1-based and INCLUSIVE** (the end line is included in the output, default: 500); must be >= `start_line`
   - `offset_chars` (number, optional): Character offset to start reading (alternative to start_line)
   - `max_chars` (number, optional): Maximum characters to return (default: 15000)
-  - `line_numbers` (boolean, optional): Prefix each line with its line number (default: false)
-  - `highlight_line` (number, optional): Highlight a specific line with `>>>` marker (1-based)
-- `image_dpi` (number, optional): DPI for slide/page image rendering (default: 150)
-- `image_format` (string, optional): Image format for rendering: `"png"` (default) or `"jpg"`
+  - `line_numbers` (boolean, optional): Prefix each line with its 1-based line number (default: true)
+  - `highlight_line` (number, optional): Highlight a specific line (1-based, equals the displayed line number) with `>>>` marker
+  - `output_format` (string, optional): Output format: `"text"` (default, plain text with footer hints) or `"json"` (legacy JSON structure, compat fallback); not applicable to media mode
+
+> **Migration note**: `start_line`/`end_line` are now 1-based inclusive. Old calls with `start_line: 0` now get an explicit error (use 1 for the first line; negative values read from the end). The default line set of old `(start_line=0, end_line=500)` equals the new default `(start_line=1, end_line=500)`; `highlight_line` is 1-based too (old 4 == new 5); the `line_numbers` default changed from false to true, and passing `false` restores the old behavior.
 
 **Features:**
-- Auto-detection of text, image, and office document formats
+- Auto-detection of text and image formats
 - Mode-based reading with specialized handlers per format
-- Office documents (.doc/.docx/.ppt/.pptx/.xls/.xlsx/.pdf) supported
 - Image output returns base64-encoded image content for direct vision model consumption via MCP ImageContent
+- Media mode: BMP/TIFF/ICO auto-converted to PNG when decodable, SVG/AVIF/HEIC return conversion guidance, single images over 8 MB rejected with guidance
 - Batch mode: read multiple text files concurrently
 - 15KB character limit per read (configurable via `max_chars`)
 - Automatic truncation with precise continuation hints
@@ -182,59 +211,46 @@ Read files with format auto-detection and mode system. Supports text files, offi
 
 **Example:**
 ```json
-// Read a DOCX file as markdown
+// Read an image (vision model)
 {
-  "path": "document.docx",
-  "mode": "doc_text"
-}
-
-// Read PDF pages as images
-{
-  "path": "document.pdf",
-  "mode": "pdf_images",
-  "image_dpi": 200,
-  "image_format": "png"
+  "path": "photo.bmp",
+  "mode": "media"
 }
 
 // Batch read text files
 {
   "mode": "text",
-  "files": [
+  "paths": [
     {
       "path": "config.json",
-      "start_line": 0,
+      "start_line": 1,
       "end_line": 500,
       "line_numbers": true,
       "highlight_line": 42
     },
     {
       "path": "src/main.rs",
-      "start_line": 0,
+      "start_line": 1,
       "end_line": 100
     }
   ]
 }
 ```
-```
 
 #### Write
-Write content to one or more files concurrently (dangerous). Supports plain text and office document creation.
+Write text content to one or more files concurrently (dangerous).
 
 **Parameters:**
 - `files` (array): List of files to write
   - `path` (string): File path
   - `content` (string): Content to write
   - `mode` (string, optional): "new" | "append" | "overwrite" (default: "new")
-- `file_type` (string, optional): Force file type: `"pdf"` for PDF creation via LibreOffice
-- `office_markdown` (boolean, optional): Treat content as markdown when creating DOCX (supports headings, tables, formatting)
-- `office_csv` (boolean, optional): Treat content as CSV when creating XLSX (multi-sheet support)
 
 **Features:**
-- Create DOCX files with markdown formatting (headings, bold, italic, tables)
-- Create XLSX spreadsheet files from CSV data (multi-sheet)
-- Create PDF files from markdown via LibreOffice
 - Plain text file creation with new/append/overwrite modes
 - Working directory restriction enforced
+- **Office document creation moved out**: creating DOCX/PPTX/XLSX/PDF/IPYNB is handled by the **Office** tool (`operation="create"`). Write now **refuses to write text to office extensions** (.docx/.pptx/.xlsx/.pdf/.ipynb) and returns a migration guidance pointing at Office (this prevents silently writing plain text into an office file and corrupting it).
+- Legacy parameters (`file_type`, `office_markdown`, `office_csv`, `docx_paragraphs`, `xlsx_sheets`, `pptx_slides`, `ipynb_cells`) have been removed; passing them also returns the migration guidance.
 
 **Example:**
 ```json
@@ -259,37 +275,39 @@ Search for keywords in files or directories.
 
 **Parameters:**
 - `path` (string): File or directory path
-- `keyword` (string): Search keyword
+- `pattern` (string): Search keyword or regex
 - `file_pattern` (string, optional): Glob pattern to filter files, e.g. `"*.rs"`
 - `use_regex` (boolean, optional): Use regex matching (default: false)
+- `offset` (number, optional): Pagination offset — matches to skip before applying max_results (default: 0)
 - `max_results` (number, optional): Maximum match results to return (default: 20)
 - `context_lines` (number, optional): Context lines around each match (default: 3)
-- `brief` (boolean, optional): Brief mode — only return file paths and line numbers (default: false)
-- `output_format` (string, optional): `"detailed"` (default), `"compact"`, or `"location"`
+- `output_mode` (string, optional): `"detailed"` (default), `"compact"`, `"location"`, or `"brief"` (file headers only — a `=== file ===` list without line numbers)
+- `case_sensitive` (boolean, optional): Case-sensitive matching (default: **true**; set to `false` for case-insensitive)
+- `output_format` (string, optional): Output format: `"text"` (default, plain text with summary/pagination hints) or `"json"` (legacy JSON structure, compat fallback)
 
 **Features:**
-- Recursive directory search (max depth: 5)
+- Recursive directory search (default depth: 5, max: 10)
 - Returns matching content snippets with surrounding context
 - Regex and literal keyword support
 - Skips binary files and blacklisted directories
 - Warns about deeper directories not searched
-- Compact mode returns only `file:line:matched_text`
-- Location mode returns only `file:line` (minimal token usage)
+- Compact mode returns `=== file ===` headers with `file:line:matched_text` lines only (no context)
+- Location mode returns `=== file ===` headers and a `file: [line1, line2, ...]` number list (minimal token usage)
 
 **Example:**
 ```json
 {
   "path": "/project/src",
-  "keyword": "TODO",
+  "pattern": "TODO",
   "file_pattern": "*.rs",
   "context_lines": 3,
   "max_results": 10,
-  "output_format": "compact"
+  "output_mode": "compact"
 }
 ```
 
 #### Edit
-Multi-mode file editing — string replacement, line-based operations, unified Diff patch, complex office document manipulation, and PDF editing. Supports concurrent batch operations and creating new files.
+Multi-mode text editing — string replacement, line-based operations, and unified Diff patch. Supports batch operations (applied in input order) and creating new files.
 
 **Parameters:**
 - `operations` (array): List of edit operations
@@ -299,69 +317,23 @@ Multi-mode file editing — string replacement, line-based operations, unified D
 **Text Edit Modes:**
 
 `string_replace` mode:
-- `old_string` (string): String to find (exact match, can span multiple lines)
+- `old_string` (string): String to find (exact match, can span multiple lines; take it verbatim from the Read output view, LF line endings)
 - `new_string` (string): Replacement string
 - `occurrence` (number, optional): Which occurrence to replace — `1`=first (default), `2`=second, `0`=replace all
 
 `line_replace` / `insert` / `delete` mode:
-- `start_line` (number): Start line (1-based, inclusive)
-- `end_line` (number): End line (1-based, inclusive). Not used for insert.
+- `start_line` (number): Start line (1-based, inclusive; same as Read)
+- `end_line` (number): End line (1-based, inclusive; same as Read). Not used for insert.
 - `new_string` (string): Content for replacement or insertion
 
 `patch` mode:
 - `patch` (string): Unified Diff patch string
 
-**Complex Office Modes (DOCX):**
-
-`office_insert` mode:
-- `markdown` (string): Markdown content to insert into the document
-
-`office_replace` mode:
-- `find_text` (string): Text to find in the document
-- `markdown` (string): Markdown replacement content
-
-`office_delete` mode:
-- `find_text` (string): Text to find and delete from the document
-
-`office_insert_image` mode:
-- `image_path` (string): Path to image file to insert
-- `location` (string, optional): Where to insert — `"end"` (default) or `"after"` with find_text
-
-`office_format` mode:
-- `find_text` (string): Text to apply formatting to
-- `element_type` (string): Element type to format (e.g., `"paragraph"`, `"table"`)
-- `format_type` (string): Formatting operation type
-
-`office_insert_table` mode:
-- `location` (string, optional): Where to insert — `"end"` (default)
-- `markdown` (string): Markdown table content to insert
-
-**PDF Edit Modes:**
-
-`pdf_delete_page` mode:
-- `page_index` (number): Zero-based page index to delete
-
-`pdf_insert_image` mode:
-- `page_index` (number): Page to insert image on
-- `image_path` (string): Path to image file to insert
-- `location` (string, optional): Where to insert — `"end"` (default)
-
-`pdf_insert_text` mode:
-- `page_index` (number): Page to insert text on
-- `markdown` (string): Text content to insert
-
-`pdf_replace_text` mode:
-- `page_index` (number): Page to replace text on
-- `find_text` (string): Text to find
-- `markdown` (string): Replacement text
-
 **Features:**
 - Text modes: string_replace, line_replace, insert, delete, patch — create new files or edit existing
-- Complex DOCX modes: structured document manipulation via markdown
-- PDF editing via pure Rust lopdf library (no external dependencies)
-- Legacy format support: .doc, .ppt, .xls via LibreOffice auto-conversion
 - All modes return operation summary with preview
-- Multiple operations can be performed concurrently
+- Multiple operations in one call run in input order; each operation sees the results of the previous ones
+- **Office document editing moved out**: editing DOCX/PPTX/XLSX/PDF (insert/replace/delete/format/tables/images/cells/PDF operations) is handled by the **Office** tool; Edit returns a migration guidance (with the suggested operation and file_type) for office extensions. The legacy `office_*` / `pdf_*` modes and the `file_type` parameter have been removed.
 
 **Examples:**
 ```json
@@ -378,7 +350,7 @@ Multi-mode file editing — string replacement, line-based operations, unified D
   ]
 }
 
-// Concurrent batch operations
+// Batch operations (applied in input order)
 {
   "operations": [
     {
@@ -408,42 +380,6 @@ Multi-mode file editing — string replacement, line-based operations, unified D
     }
   ]
 }
-
-// Office document editing
-{
-  "operations": [
-    {
-      "path": "document.docx",
-      "mode": "office_replace",
-      "find_text": "old section",
-      "markdown": "# New Section\n\nUpdated content with **formatting**"
-    },
-    {
-      "path": "document.docx",
-      "mode": "office_insert_table",
-      "location": "end",
-      "markdown": "| Name | Value |\n|------|-------|\n| A    | 1     |"
-    }
-  ]
-}
-
-// PDF editing
-{
-  "operations": [
-    {
-      "path": "document.pdf",
-      "mode": "pdf_replace_text",
-      "page_index": 0,
-      "find_text": "April",
-      "markdown": "May"
-    },
-    {
-      "path": "document.pdf",
-      "mode": "pdf_delete_page",
-      "page_index": 5
-    }
-  ]
-}
 ```
 
 ### System Tools
@@ -453,17 +389,31 @@ Execute shell commands with security checks (dangerous).
 
 **Parameters:**
 - `command` (string): Command to execute
-- `cwd` (string, optional): Working directory (default: current)
+- `cwd` (string, optional): Working directory (default: the server's working directory)
+- `working_dir` (string, optional): Alias for the working directory (overrides `cwd` if both are provided)
 - `timeout` (number, optional): Timeout in seconds (default: 30, max: 300)
 - `env` (object, optional): Environment variables as key-value pairs
+- `stdin` (string, optional): Content to pipe to the command's stdin
+- `max_output_chars` (number, optional): Maximum characters in output before truncation (default: 50000)
+- `async_mode` (boolean, optional): Execute asynchronously and return a `command_id` to poll with the **Monitor** tool (default: false)
 - `shell` (string, optional): Shell interpreter — `"cmd"` (default Windows), `"powershell"`, `"pwsh"`, `"sh"` (default Unix), `"bash"`, `"zsh"`
-- `shell_path` (string, optional): Custom shell executable path (e.g., `C:\Tools\pwh.exe`). Overrides `shell` when provided.
+- `shell_path` (string, optional): Custom shell executable path (e.g., `C:\Tools\pwh.exe`). Overrides `shell` when provided. Requires `--custom-shell-enabled` / `MCP_CUSTOM_SHELL_ENABLED` to be set.
 - `shell_arg` (string, optional): Custom shell argument (e.g., `-Command`, `/C`). Inferred from shell type if not provided.
 
 **Security:**
-- Dangerous commands require two-step confirmation
-- Shell injection patterns detected
-- Output limited to 100KB
+- Dangerous commands (blacklist hit) require two-step confirmation
+- Script execution patterns (heuristic chain hit) require two-step confirmation
+- Output is truncated per stream at `max_output_chars` (default: 50000 characters)
+- On timeout, the entire process group is terminated (Unix: `kill -pgid`; Windows: `taskkill /T`)
+
+**Full output snapshots (sync and async alike):**
+- When output exceeds `max_output_chars`, the full output (`STDOUT:` / `STDERR:` sections) is saved to a snapshot file and a `[Full output saved]` block is appended to the response:
+  - `output_path`: path of the snapshot file
+  - `output_size_bytes`: snapshot size
+  - `next_step`: use Read with `start_line`/`end_line` to page through the full log
+  - `cleanup`: snapshots live in the **system temp directory** (`%TEMP%\rust-mcp-server-output\`) and are auto-deleted after 30 minutes — **delete it yourself once you have read it**
+- With `async_mode=true`, the snapshot is written after the command exits; the Monitor `wait`/`stream` responses carry the same block (nothing is attached while the snapshot does not exist yet)
+- A failed save does not affect the command result (only a warning is logged)
 
 **Example:**
 ```json
@@ -483,8 +433,8 @@ Execute Python code for calculations, data processing, and logic evaluation. **A
 - Network modules (`socket`, `urllib`, `http`, `ssl`) and data processing modules remain fully functional
 - If a filesystem operation is attempted, the error message will indicate that the execution is in sandbox mode
 - `subprocess` and `ctypes` are blocked as a security baseline
-- Assign return value to `__result`; last non-comment line auto-evaluates if `__result` is not set
-- Execution timeout uses trace-based self-termination inside the VM
+- Assign return value to `__result`; last non-comment line auto-evaluates if `__result` is not set (only if the line is a valid expression)
+- Execution timeout is enforced by a Rust watchdog thread that sends `KeyboardInterrupt` after the timeout expires
 
 **Filesystem Mode:**
 - Enable via WebUI "Filesystem" toggle on the `ExecutePython` card
@@ -517,7 +467,7 @@ Execute Python code for calculations, data processing, and logic evaluation. **A
 ```
 
 #### SystemInfo
-Get comprehensive system information including processes via `sections` parameter.
+Get comprehensive system information including processes via `sections` parameter. Empty `sections: []` returns basic info only (no sections). Omit `sections` to get all sections. Identical calls within a 5-second window are served from a TTL cache to reduce resource usage.
 
 **Returns:**
 - OS name, version, detailed version, distribution ID, kernel version, hostname
@@ -536,38 +486,48 @@ All floating-point values are rounded to 2 decimal places.
 
 ### Utility Tools
 
-### Clipboard & Archive Tools
-
-#### Clipboard
-Read or write system clipboard content. Supports text and image operations.
-
-**Parameters:**
-- `operation` (string): `"read_text"`, `"write_text"`, `"read_image"`, or `"clear"`
-- `text` (string, optional): Text to write (required for `write_text`)
-
-**Example:**
-```json
-{"operation": "read_text"}
-{"operation": "write_text", "text": "Hello, World!"}
-{"operation": "clear"}
-```
+### Archive Tools
 
 #### Archive
-Create, extract, list, or append ZIP archives with AES-256 password encryption. All paths are restricted to the working directory.
+Create, extract, list, or append archives. All paths are restricted to the working directory.
+
+**Supported formats:**
+- **zip**: create/extract/list/append; create methods `deflate` (default)/`zstd`/`bzip2`/`none`; read side supports bzip2/lzma/ppmd/deflate64 methods; AES-256 encryption for create/extract (ZipCrypto decryption also supported)
+- **7z**: `list`/`extract`/`create` (create is LZMA2 only, optional AES-256; **append is not supported**)
+- **tar** and **tar.gz/tgz/tar.zst/tar.xz/tar.bz2**: create/extract/list/append
+- **single-file streams gz/xz/bz2/zst**: create/extract/list (list returns single-stream metadata; append and encryption unsupported)
+- **Not supported**: RAR, ISO, CAB, multi-volume archives, tar-family encryption
 
 **Parameters:**
 - `operation` (string): `"create"`, `"extract"`, `"list"`, or `"append"`
-- `archive_path` (string): Path to the ZIP archive
+- `archive_path` (string): Path to the archive file
 - `source_paths` (array, optional): Files/directories to include (for `create`/`append`)
 - `destination` (string, optional): Extract destination (for `extract`, defaults to working directory)
-- `compression_level` (number, optional): 1-9 (default: 6, only for `create`)
-- `password` (string, optional): Password for AES-256 encryption/decryption
+- `compression_level` (number, optional): 1-9 (default: 6; for `create`/`append`, 7z: create only)
+- `password` (string, optional): Password for encryption/decryption — zip: create/append encrypt new entries with AES-256, extract decrypts AES-256 or ZipCrypto; 7z: create encrypts with AES-256, extract/list decrypt header-encrypted archives
+- `format` (string, optional): `auto` (default for extract/list/append), `zip`, `7z`, `tar`, `tar.gz`, `tgz`, `tar.zst`, `tar.xz`, `tar.bz2`, `gz`, `xz`, `bz2`, `zst`; create defaults to zip
+- `include` (array, optional): For extract: only extract entries whose path or file name matches one of these glob patterns (empty = all entries)
+- `exclude` (array, optional): For create: skip files/directories matching any of these glob patterns
+- `max_uncompressed` (number, optional): Override maximum total uncompressed size in bytes (default: 1 GB); for create it is the size budget
+- `max_entries` (number, optional): Override maximum entry count (default: 10000)
+- `compression_method` (string, optional): zip create only: `deflate` (default)/`zstd`/`bzip2`/`none` (LZMA/Deflate64 are decoding-only in the zip crate; PPMd writing is supported upstream but not exposed by this tool)
+- `list_limit` (number, optional): For list: maximum number of entries to return (default: 1000; 0 = unlimited; extra entries are omitted with a truncation notice)
+- `overwrite` (boolean, optional): For extract: overwrite existing files (default: true); false skips existing files and reports the count
+- `timeout_secs` (number, optional): Operation timeout in seconds (default: 600; 0 = no timeout); on timeout the operation is aborted and files may be incomplete
+
+**Security and limitations:**
+- Extraction enforces ZIP bomb protection (defaults: max total 1 GB, max entry 100 MB, max 10,000 entries, max compression ratio 100×), adjustable via `max_uncompressed`/`max_entries`; symlink/hardlink entries are skipped with warnings
+- Path traversal protection: `..`, absolute paths, drive letters, and backslash escapes are rejected; extract destinations are validated component by component
+- **7z limitations (stated as-is)**: create is LZMA2 only; **append is not supported**; header encryption is best-effort — the library writes back a plaintext header when the encrypted+compressed header is not at least 20 bytes smaller than the original, so **small archives may keep a plaintext header** (entry names/sizes readable without a password; contents stay AES-256 encrypted); extraction uses per-entry temp files with an atomic rename on success, so a wrong password or corruption never truncates existing files
+- **GBK / non-UTF-8 ZIP entry names**: decoded as strict UTF-8 first, then GBK, then falling back to CP437 — GBK names from Chinese Windows are listed and extracted correctly
+- **append password consistency**: only the encryption bit is checked (plaintext archive + password / encrypted archive without password are rejected); **the password value is not verified against existing entries** — appending with a wrong password still succeeds and produces an archive whose entries use different passwords
 
 **Example:**
 ```json
 {"operation": "create", "archive_path": "backup.zip", "source_paths": ["src", "Cargo.toml"]}
-{"operation": "extract", "archive_path": "backup.zip", "destination": "./extracted"}
-{"operation": "list", "archive_path": "backup.zip"}
+{"operation": "create", "archive_path": "backup.tar.gz", "format": "tar.gz", "source_paths": ["src"]}
+{"operation": "extract", "archive_path": "backup.7z", "destination": "./extracted", "password": "secret"}
+{"operation": "list", "archive_path": "backup.zip", "list_limit": 100}
 ```
 
 ### Diff & Note Tools
@@ -576,11 +536,11 @@ Create, extract, list, or append ZIP archives with AES-256 password encryption. 
 Compare text, files, or directories with multiple output formats.
 
 **Parameters:**
-- `operation` (string): `"compare_text"`, `"compare_files"`, `"directory_Diff"`, or `"git_Diff_file"`
+- `operation` (string): `"compare_text"`, `"compare_files"`, `"directory_diff"`, or `"git_diff_file"`
 - `old_text` / `new_text` (string, optional): For `compare_text`
-- `old_path` / `new_path` (string, optional): For `compare_files` / `directory_Diff`
-- `file_path` (string, optional): For `git_Diff_file` (compares working copy vs HEAD)
-- `output_format` (string, optional): `"unified"` (default), `"side_by_side"`, `"summary"`, or `"inline"`
+- `old_path` / `new_path` (string, optional): For `compare_files` / `directory_diff`
+- `file_path` (string, optional): For `git_diff_file` (compares the working copy vs HEAD; the repository is discovered from the file's own directory, so it works when the working directory is not a repository and needs no system git)
+- `output_format` (string, optional): `"unified"` (standard `@@` hunks, default), `"inline_unified"` (compact inline), `"side_by_side"`, `"summary"`, or `"inline"`
 - `context_lines` (number, optional): 1-20 (default: 3)
 - `ignore_whitespace` (boolean, optional): Default false
 - `ignore_case` (boolean, optional): Default false
@@ -590,7 +550,7 @@ Compare text, files, or directories with multiple output formats.
 **Example:**
 ```json
 {"operation": "compare_text", "old_text": "foo\nbar", "new_text": "foo\nbaz", "output_format": "unified"}
-{"operation": "git_Diff_file", "file_path": "src/main.rs"}
+{"operation": "git_diff_file", "file_path": "src/main.rs"}
 ```
 
 #### NoteStorage
@@ -651,17 +611,52 @@ Get metadata for files/directories. Use `mode="exist"` for lightweight existence
 ```
 
 #### Git
-Run git commands in a repository with `path` and `max_count` filters.
+Run git commands with or without a system git install. The tool carries a built-in libgit2 engine, so the whole workflow — including the write and network actions below — works on a machine where git is not installed.
 
-**Parameters:**
-- `action` (string): `"status"`, `"diff"`, `"log"`, `"branch"`, or `"show"`
-- `repo_path` (string, optional): Repository path (default: working directory)
-- `path` (string, optional): Filter by file path
-- `max_count` (number, optional): Max log entries
+**Engine (`engine`, read actions):**
+- `auto` (default): use system git when it is installed, otherwise the built-in engine. Read actions the CLI path does not implement (`tag`, `blame`, `remote`) always run on the built-in engine; the probe runs once per process and silently falls back on failure.
+- `libgit2`: force the built-in engine (deterministic output on every machine).
+- `system`: force the git CLI; an action it cannot run returns `Action '<x>' is not supported by the system engine…` instead of "Invalid git action".
+- Write and network actions always run on the built-in engine (an explicit `engine="system"` with a write or network action returns a clear error — it never silently falls back); the `options` passthrough (extra git CLI arguments) requires `engine="system"` and is rejected with a migration message otherwise.
+
+**Actions (20):**
+- Read: `status` (`format`: `default` or `porcelain` — the porcelain form prints `XY<space>PATH` lines and `## clean` for a clean repository, the default form adds branch/upstream ahead-behind plus staged/unstaged/untracked groups), `diff` (`rev` default HEAD↔worktree, `cached` for staged-vs-HEAD, `stat`, `context_lines` default 3 / max 20, `path`, `max_chars`), `log` (`rev`, `max_count` default 50 / max 1000, `format` oneline|medium, `path`; `max_chars` also caps its output), `show` (`rev`, `stat`, `max_chars`), `blame` (`file_path` required, `rev`, `start_line`/`end_line`), `branch` list (`all` default true includes remote-tracking branches), `tag` list, `remote` list.
+- Write (opt-in): `init` (`initial_branch`), `add` (`paths` and/or `all`), `commit` (`message` required, `all`, `author_name`/`author_email`), `branch` create/delete (`name`, `create`, `delete`, `force`, `start_point`), `tag` create/delete (`name`, `delete`; a `message` makes an annotated tag), `config` (get/set; writable keys `user.name`/`user.email`, readable `core.autocrlf`; repository-level), `checkout` (`target`, `create`, `start_point`, `force`), `merge` (`rev`, `sub_action` start|continue|abort, `no_ff`), `reset` (`rev`, `mode` soft|mixed|hard), `stash` (`sub_action` list|push|pop|apply|show|drop, `message`, `index`).
+- Network (opt-in): `clone` (`url`, `dest`, `branch`), `fetch` (`remote`), `pull` (`remote`, `branch`, `ff_only`), `push` (`remote`, `refspecs`, `force`), `remote` add (`name`, `url`).
+
+**Opt-in gates (both default false):**
+- Write actions: enable with `--git-allow-write`, `MCP_GIT_ALLOW_WRITE`, or `"git_allow_write": true` in `config.json`; while disabled they return an error naming those three switches. Read actions are unaffected.
+- Network actions: enable with `--git-allow-network`, `MCP_GIT_ALLOW_NETWORK`, or `"git_allow_network": true`. `remote` counts as a network action when it adds a remote (`sub_action=add` or `url` given) and as a read action when it lists.
+
+**Paths:**
+- Read actions keep the read-tool rule: `repo_path` and `path` filters may point anywhere.
+- Write actions: `repo_path`/`paths` — and the repository root discovered from them — must be inside the working directory.
+- Network actions: `clone` sources may be any local path (read-only); the clone destination, `fetch`/`pull`/`push` local endpoints, and local-path `remote` add URLs must be inside the working directory. Cloning from an outside local path is allowed, but later `fetch`/`pull`/`push` against that `origin` are rejected with guidance.
+
+**Remote rules:**
+- `https://` is allowed; `http://`, `ssh://` and `git://` are rejected with an explanation.
+- Every https URL passes the Web tools' SSRF check (scheme allow-list plus loopback/private/link-local rejection). It is a static pre-flight check — DNS resolution and redirects inside the transfer library cannot be intercepted.
+- `git_allowed_hosts` (`--git-allowed-hosts`, `MCP_GIT_ALLOWED_HOSTS`, comma-separated): when set, the remote host must be on the list; unset = no extra host restriction. Check order: scheme → SSRF → allow-list.
+- Credentials: `auth {username, password}` (password = token/PAT) for https remotes — never echoed, never persisted, and no credential helper is invoked. URL userinfo (`https://user:token@host/...`) is redacted to `scheme://[REDACTED]@host` in every result and error. Prefer a least-privilege PAT: MCP request bodies are logged by the client, which the server cannot control.
+
+**Timeouts and the stuck-task guard:**
+- Defaults: 30 s read / 60 s write / 300 s network; `timeout_secs` overrides (max 3600). A timeout only unblocks the caller — the underlying operation may still be finishing and can hold the repository lock.
+- Write/network calls take a minimal stuck-task guard: at most 3 operations that outlived their timeout may still be running; further write/network calls wait up to 10 s for one to finish and are then refused with guidance.
+
+**Behaviour differences vs the git CLI (stated as-is):**
+- libgit2 does not execute client-side hooks, external diff/merge drivers, or LFS smudge/clean filters (a cloned LFS repository yields pointer files); there is no Git-for-Windows `core.autocrlf` default, so line endings are committed as-is unless configured.
+- Identity comes from repository/global config or the `author_*` parameters; on a machine without a system git, persist it with `config` (`user.name`/`user.email`).
+- The built-in engine sets `GIT_CONFIG_NOSYSTEM=1`, so system-level git config is not read. The variable is process-wide: child processes started afterwards through the `Bash` tool inherit it and also lose system-level git config visibility.
+- Empty repositories: `diff cached=true` on a repository with no commits returns `Repository has no commits yet; create the first commit first.` (the CLI would show index vs an empty tree); `status` reports "no commits yet".
+- `stash` always operates on `stash@{0}`; `index=true` is only valid for `pop`/`apply` (reinstate the index) and is rejected for `push`. A conflicted `pop` keeps the stash entry — resolve, stage, then `drop` it.
+- `merge` conflicts keep MERGE_HEAD: finish with `commit` (its parents are HEAD and MERGE_HEAD) or `merge sub_action=continue`, or roll back with `sub_action=abort`; continue/abort with no merge in progress returns an explicit error. `pull` conflicts follow the same rules.
 
 **Example:**
 ```json
-{"action": "log", "options": ["--oneline", "-n", "10"]}
+{"action": "status", "engine": "libgit2"}
+{"action": "log", "format": "oneline", "max_count": 10}
+{"action": "commit", "message": "fix: typo"}
+{"action": "clone", "url": "https://github.com/user/repo.git", "dest": "repo"}
 ```
 
 ### Task, Web & Interaction Tools
@@ -673,59 +668,63 @@ Unified task management with CRUD operations via `operation` parameter.
 - `operation` (string): `"create"`, `"list"`, `"get"`, `"update"`, or `"delete"`
 
 **create operation:**
-- `title` (string): Task title
-- `description` (string, optional): Task description
+- `title` (string): Task title (max 200 characters)
+- `description` (string, optional): Task description (max 5000 characters)
 - `priority` (string, optional): `"low"`, `"medium"`, `"high"` (default: `"medium"`)
 - `tags` (array of strings, optional): Tags for categorization
 
 **list operation:**
 - `status` (string, optional): Filter by `"pending"`, `"in_progress"`, `"completed"`
-- `priority` (string, optional): Filter by `"low"`, `"medium"`, `"high"`
-- `tags` (array of strings, optional): Filter by tags
+- `priority_filter` (string, optional): Filter by `"low"`, `"medium"`, `"high"`
+- `tag_filter` (string, optional): Filter by a single tag
+- `limit` (number, optional): Maximum number of tasks to return
 
 **get operation:**
 - `id` (number): Task ID to retrieve
 
 **update operation:**
 - `id` (number): Task ID
-- `title` (string, optional): New title
-- `description` (string, optional): New description
-- `status` (string, optional): New status
-- `priority` (string, optional): New priority
-- `tags` (array of strings, optional): New tags
+- `new_title` (string, optional): New title (max 200 chars)
+- `new_description` (string, optional): New description (max 5000 chars)
+- `new_status` (string, optional): New status (`"pending"`, `"in_progress"`, `"completed"`)
+- `new_priority` (string, optional): New priority (`"low"`, `"medium"`, `"high"`)
+- `tags` (array of strings, optional): Full replacement tag list
+- `add_tags` / `remove_tags` (array of strings, optional): Tags to add/remove (merged with the current tags when `tags` is not provided)
 
 **delete operation:**
-- `ids` (array of numbers): Task IDs to delete
+- `id` (number): Task ID to delete (one task per call)
 
 **Examples:**
 ```json
 {"operation": "create", "title": "Implement login page", "priority": "high", "tags": ["frontend", "auth"]}
-{"operation": "list", "status": "pending", "priority": "high"}
+{"operation": "list", "status": "pending", "priority_filter": "high", "limit": 10}
 {"operation": "get", "id": 1}
-{"operation": "update", "id": 1, "status": "completed"}
-{"operation": "delete", "ids": [1, 2, 3]}
+{"operation": "update", "id": 1, "new_status": "completed", "add_tags": ["done"]}
+{"operation": "delete", "id": 1}
 ```
 
 #### WebSearch
-Search the web via DuckDuckGo with optional `region` and `language` filters.
+Search the web through the configured backend: `duckduckgo` by default (no API key), or `moonshot` (remote API, enabled with `--web-search-provider`; **any failure falls back to DuckDuckGo automatically**). Returns JSON results (title/url/snippet, plus optional `date`/`site_name` when the backend provides them) with a **`provider` field naming the backend that actually served the results** (`duckduckgo` when a fallback occurred) — **snippets are short summaries, not full page content**; to read a full page, call WebFetch on the few URLs you actually need. When you rely on a result, cite it inline as a markdown link `[title](url)`. The `region` and `language` filters apply to the **DuckDuckGo backend only**. Transient failures (HTTP 5xx or 429) are attempted up to 3 times in total (2 retries) with exponential backoff (1 s, 2 s); errors carry a classification prefix (`Search timed out:` / `Search failed (network):` / `Search failed (authentication):` / `Search failed:`) while the original message is preserved.
 
 **Parameters:**
-- `query` (string): Search query
-- `max_results` (number, optional): Maximum results (default: 10, max: 20)
-- `region` (string, optional): Region code (e.g., `"us-en"`, `"cn-zh"`)
-- `language` (string, optional): Language code (e.g., `"en"`, `"zh"`)
+- `query` (string): Search query (max 500 chars)
+- `num_results` (number, optional): Number of results (1-20, default: 10)
+- `region` (string, optional): Region code (e.g., `"us-en"`, `"cn-zh"`; DuckDuckGo backend only)
+- `language` (string, optional): Language code (e.g., `"en"`, `"zh"`; DuckDuckGo backend only)
 
 **Example:**
 ```json
-{"query": "Rust MCP server tutorial", "max_results": 5}
+{"query": "Rust MCP server tutorial", "num_results": 5}
 ```
 
+> **Network access & proxy**: WebSearch connects to DuckDuckGo directly by default. Where that connection is blocked or challenged (timeouts, connection resets, anti-bot pages), results can come back empty — the `note` field now adds a warning when an empty page was not confirmed by the backend. The server process honors the standard proxy environment variables (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`, with `NO_PROXY` exceptions) and the Windows system proxy setting; set them for the server process before starting it (proxy configuration is not part of `config.json` or the CLI). Alternatively, switch to the Moonshot backend (`--web-search-provider moonshot` with the endpoint and key options below).
+
 #### WebFetch
-Fetch and parse content from a URL with `extract_mode` (text/html/markdown).
+Fetch content from a public http/https URL with `extract_mode` (text/html/markdown). In `text` mode (default), `text/plain` and `text/markdown` responses are returned **verbatim**; other pages are reduced to their main article text with readability (navigation, sidebars and footers removed), falling back to a whole-page plain-text rendition when no article is found. Redirects (301/302/303/307/308) are followed for up to 5 hops — **every hop is re-validated against the same public-address rules and re-pinned before the request is sent**, so a redirect may downgrade https to http but can **never** reach a private, loopback, or non-http(s) target. Only public http/https addresses are accepted (private/loopback rejected); pages behind a login or requiring JavaScript may return a login page or incomplete content (an empty extraction result reports that the page may require JavaScript); very large pages may be truncated (`max_chars`) or rejected (50 MB limit), and pages above 8 MB skip article extraction (the whole-page fallback then applies). The response reports the final URL as `final_url` when redirects lead to a different address.
 
 **Parameters:**
 - `url` (string): URL to fetch
-- `max_chars` (number, optional): Maximum response characters (default: 15000)
+- `max_chars` (number, optional): Maximum response characters (default: 50000, max: 100000)
 - `extract_mode` (string, optional): `"text"`, `"html"`, or `"markdown"`
 
 **Example:**
@@ -734,43 +733,44 @@ Fetch and parse content from a URL with `extract_mode` (text/html/markdown).
 ```
 
 #### AskUser
-Prompt the user for input or confirmation with `timeout` and `default_value`.
+Prompt the user for input or confirmation via MCP elicitation. **Requires client elicitation support**: clients that do not declare the `elicitation.form` capability fail immediately (the error message distinguishes this case). **Disabled by default** (included in the default `--disable-tools` list and excluded from the minimal preset).
 
 **Parameters:**
-- `message` (string): Message to display to the user
-- `type` (string, optional): `"confirm"` or `"input"` (default: `"confirm"`)
-- `timeout` (number, optional): Timeout in seconds
-- `default_value` (string, optional): Default value for input mode
+- `question` (string): Question to ask the user (max 1000 chars)
+- `options` (array, optional): Optional list of choices (max 10)
+- `timeout_sec` (number, optional): Timeout in seconds (default: 120, max: 600); legacy alias `timeout`
+- `default_value` (string, optional): Default value returned when the user does not respond
 
 **Example:**
 ```json
-{"message": "Do you want to proceed with the installation?", "type": "confirm"}
+{"question": "Proceed with the installation?", "options": ["Yes", "No"], "default_value": "No"}
 ```
 
-### Office & Monitoring Tools
+### Notebook & Monitoring Tools
 
 #### NotebookEdit
-Read, write, and edit Jupyter .ipynb notebook files. Write operations are sandboxed to working directory.
+Read, write, and edit Jupyter .ipynb notebook files. Both read and write operations are sandboxed to the working directory.
 
 **Parameters:**
 - `operation` (string): `"read"`, `"write"`, `"add_cell"`, `"edit_cell"`, or `"delete_cell"`
 - `path` (string): Path to the .ipynb file
+- `output_format` (string, optional): `"text"` (default) or `"json"`
 
 **read operation:** Returns notebook cells and metadata.
 
 **write operation:**
-- `cells` (array): List of cell objects with `cell_type`, `source`, and optional `outputs`
+- `cells` (array): List of cell objects, each with `cell_type` (`"code"`/`"markdown"`/`"raw"`) and `source` (array of strings)
 
 **add_cell operation:**
-- `cell` (object): Cell to add with `cell_type`, `source`
-- `index` (number, optional): Insert position (default: end)
+- `cell_content` (string): Cell source content
+- `cell_type` (string, optional): `"code"` (default), `"markdown"`, or `"raw"`; the cell is appended at the end
 
 **edit_cell operation:**
-- `index` (number): Cell index to edit
-- `source` (string): New cell source
+- `cell_index` (number): Cell index to edit (0-based)
+- `cell_content` (string): New cell source content
 
 **delete_cell operation:**
-- `index` (number): Cell index to delete
+- `cell_index` (number): Cell index to delete (0-based)
 
 **Example:**
 ```json
@@ -778,17 +778,71 @@ Read, write, and edit Jupyter .ipynb notebook files. Write operations are sandbo
 ```
 
 #### Monitor
-Monitor long-running Bash commands started with `async=true`. Operations: stream, wait, signal.
+Monitor long-running Bash commands started with `async=true`. Operations: stream, wait, signal. On Windows a `signal` (`terminate`, `kill`, or `interrupt`) force-terminates the process tree with `taskkill /T /F` — console processes cannot be stopped gracefully, so all three signal names behave the same; the call fails with an error when no process id was recorded or the signal name is unknown, and signalling a command that has already completed reports its final state without sending a signal. Use `wait` to confirm the final state.
 
 **Parameters:**
-- `operation` (string): `"stream"`, `"wait"`, or `"signal"`
-- `id` (string): Command ID from async Bash execution
-- `signal` (string, optional): Signal to send (`"SIGTERM"`, `"SIGKILL"`, `"SIGINT"`)
+- `command_id` (string): Command ID returned by Bash when executed with `async=true` (required)
+- `operation` (string, optional): `"stream"`, `"wait"` (default), or `"signal"`
+- `timeout` (number, optional): Timeout in seconds (default: 60 for wait, 30 for stream)
+- `signal` (string, optional): Signal to send for `signal`: `"terminate"` (default; SIGTERM), `"kill"` (SIGKILL), or `"interrupt"` (SIGINT). On Windows all three force-terminate the process tree (`taskkill /T /F`); unknown values return an error
+- `max_lines` (number, optional): Maximum output lines to return in stream mode (default: 100)
 
 **Example:**
 ```json
-{"operation": "stream", "id": "cmd_abc123"}
+{"operation": "stream", "command_id": "cmd_abc123"}
 ```
+
+> **Full output**: when an async command's output exceeds `max_output_chars`, the `wait`/`stream` responses carry a `[Full output saved]` block after the command exits (with `output_path`, `next_step`, and a `cleanup` reminder); nothing is attached while the snapshot does not exist yet.
+
+### Office Tools
+
+#### Office
+Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB). **Disabled by default** (included in the default `--disable-tools` list alongside AskUser; not included in the minimal/research presets, included in coding/data_analysis/system_admin/full_power).
+
+**Path policy:** `read` is not restricted to the working directory; `create`/`create_from_template` and all edit operations are restricted (each item of `template_path`, `image_path`, `merge_paths`, and image paths inside `blocks`/`elements` is restricted as well).
+
+**Operations (22):**
+- `read`: extract text, images, or a structure listing. `read_mode`: `text` (default) | `outline` (DOCX/PPTX only, structure listing) | `images` (DOCX/PPTX/PDF) | `with_images` (DOCX only, images embedded inline at their original positions); `sheet_name` selects an XLS/XLSX worksheet; `image_dpi` (default 150) and `image_format` (png/jpg) control PDF/PPTX page rendering. Image delivery reports `delivered_format` in the meta; `converted_from` and `hint` are exclusive to Read media mode. The 8 MB gate applies to rendered pages (PDF/PPTX) and to images that go through the format-conversion path.
+  - `outline` (DOCX) prints the heading tree (`#`/`##`… with paragraph indices `[pN]` and style names), the full paragraph list, table indices (`[tN]` with dimensions and first row), image count, paragraph total, and TOC-field detection; `[pN]`/`[tN]` are accepted by `format_options.target_ref.paragraph_index` and by `set_cell`'s `table_index`.
+  - `outline` (PPTX) prints per slide: layout name, shape list (`shape[N]`, the same addressing order as `shape_index`), tables, and a notes summary; paragraph/heading/slide/per-page shape lists are capped at 200 entries with a truncation hint.
+- `create`: build a new document. Content parameters by type — DOCX: `blocks` (structured content: paragraph/heading/list/table/image/page_break/toc/hyperlink/quote/code) or `markdown` (mutually exclusive; providing both is an error); XLSX: `sheets` or `csv` (CSV supports `--- Sheet name ---` separators for multiple sheets); PPTX: `slides` (each slide may set `title`/`content`/`layout`: `centeredTitle`/`titleAndContent`/`twoColumn`/`sectionHeader`/`blank`/`titleOnly`/`titleAndBigContent`, default `titleAndContent`; `elements`: `text_box`/`table`/`chart`/`image`/`shape`/`connector`/`background`; and `notes`; given `elements` are appended on top of title/content); IPYNB: `cells`; PDF: `markdown` (via LibreOffice). `file_type` is required and must match the target extension. **Refuses to overwrite**: an existing target is an error. DOCX headings are written with real Heading 1..9 styles (Word navigation pane/TOC work; read-back shows `#` headings).
+- `create_from_template`: copy a template DOCX to the target, then append `blocks` or `markdown` content (optionally positioned with `find_text`/`location`); the template path is restricted; a failed fill removes the half-written target.
+- `replace_text`: text replacement (document-level for DOCX/PPTX with `occurrence`; whole-sheet rebuild for XLSX). PPTX rewrites the slide XML in place — images/charts/notes/layouts are preserved, `slide_index` takes effect (omitted = all slides, given = one slide), and `preview` reports per-slide replacement counts.
+- `insert` / `replace` / `delete`: edit DOCX/PPTX with `find_text` + `location` (before/after/replace), content from `blocks` or `markdown`; `element_type` selects the element type for `delete` (paragraph/table/image/heading/any). DOCX additionally supports semantic blocks: `location=block_below` (the whole block below a heading) and `location=block_between` (between two anchors, with `end_text`) — the block (paragraphs and tables) is rewritten without touching the rest of the document.
+- `format`: the `format_type` shortcut (DOCX: bold/italic/heading1..6/strikethrough; PPTX: bold/italic/underline/strikethrough/hyperlink) or `format_options` — DOCX targets `text`/`paragraph`/`table`/`document`, PPTX targets `text`/`paragraph`/`background`; `target_ref` addresses a `paragraph_index`/`table_index`/`char_range` (character ranges split runs and keep hyperlinks/images intact). The DOCX table target applies merge/shading/borders/column widths/padding; the document target sets page size/orientation/margins, header/footer (with `{page}`/`{numpages}` fields), and page-number start. PPTX writes whitelisted `rPr`/`pPr` attributes; `background` applies a solid colour or a gradient (explicit colours or one of the six built-in schemes). PPTX `format_type="hyperlink"` sets/removes/lists the page's hyperlinks.
+- `insert_table`: markdown table into DOCX/PPTX; DOCX also accepts `table_options` (style/header/header_fill/border/column_widths/align/cell_padding/merge/vertical_align).
+- `insert_image`: insert an image. DOCX uses `image_width` (inches) or `image_options{width,height,align}` (a single side keeps the original aspect ratio); PPTX uses fixed geometry and ignores `image_width`.
+- `set_cell`: cell text replacement. DOCX uses `table_index`/`row_index`/`col_index`/`cell_text` (0-based, out-of-range reported level by level; the cell is rewritten as a single paragraph keeping the first paragraph's style); XLSX uses `sheet_name` (first sheet if omitted)/`row_index`/`col_index`/`cell_text`.
+- `add_slide` / `move_slide` / `set_notes`: structure editing on an existing PPTX deck. `add_slide` appends or inserts a slide (`slide_index` = insert position, default append) — either generated from `elements`/`layout` or copied from an existing slide (`source_slide_index`; images/charts are carried over with their parts); `move_slide` moves `slide_index` to `to_index`; `set_notes` writes or clears (`notes: ""`) speaker notes. All three are incremental package rewrites: every part they do not touch stays byte-identical (decks carrying notes/charts/custom Overrides included).
+- `set_properties`: write core document properties (`properties`: title/author/subject/keywords/comments land in `core.xml`; `category` lands in `app.xml`) for DOCX/PPTX only; a zip-level single-part rewrite leaves every other part byte-identical; `author` also updates `lastModifiedBy`.
+- `merge_documents`: append the DOCX files in `merge_paths` to an existing target `path` (the target must already exist); `page_breaks` controls a page break before each source (default true). **Styles follow the first (target) document**; images are renumbered (`rIdImageMerge*`), source list numbering is rebased, and external hyperlinks are renumbered; a source containing field codes (TOC/PAGE etc.) is rejected; source bookmarks/comments/section properties are not migrated, and non-basic styles the target does not define fall back to Normal.
+- `delete_slide`: delete a PPTX slide by `slide_index`; the slide part, its `.rels`, content-type Override, `p:sldId` entry, and (unshared) notes are removed in place **without renumbering the remaining slides**; the package is validated before writing — an inconsistent package errors out and nothing is written.
+- `pdf_delete_page` / `pdf_insert_image` / `pdf_insert_text` / `pdf_replace_text` / `pdf_merge`: PDF editing; `page_index` is 0-based; `pdf_merge` merges `merge_paths` in order.
+
+**Limitations (stated as-is):**
+- Content limit: `markdown`/`csv` up to 100 MB per call;
+- ZIP protection: DOCX/PPTX/XLSX (ZIP family) are checked for total uncompressed size (500 MB limit) before opening; the same applies to templates and edit paths;
+- **XLSX `replace_text`/`set_cell` are rebuild-based (lossy)**: only cell values are preserved — formulas and formatting are not; workbooks containing formulas are rejected outright ("XLSX file contains formulas…");
+- Editing legacy `.doc`/`.ppt`/`.xls` is not supported (convert to .docx/.pptx/.xlsx first);
+- **DOCX editing round-trip boundaries (pre-existing, stated as-is)**: every DOCX edit goes through the `docx-rs` read→write model, so parts the model does not represent (`word/theme/theme1.xml`, `people.xml`, …) are dropped from the edited document; styles written by the tool always use explicit fonts/colours and never theme resources. Existing image bytes are now preserved, with two remaining boundaries: (1) when two parts (e.g. a header and the body) reference *different* images under the same relationship id, the ambiguous id is not restored; (2) images inside footnotes, comments, and text boxes are outside the upstream media collector.
+- **PPTX element limits**: generated title/content text is written as plain text boxes (`txBox`, no master placeholders), so outline view and placeholder inheritance are limited; a slide holds at most one `table` element and one `background` element, and a `table` requires the `titleAndContent` layout and replaces the slide's bullet text; charts are creation-time only (21 types; legend fixed right, data labels cannot be enabled); one `text_box` is formatted as a whole (no mixed runs); gradients are linear only;
+- Layout/visual output (layouts, theme, gradient direction, clickable hyperlinks) is not pixel-verified (no Office/LibreOffice on the build machine); on-device verification is left to the user.
+
+**Example:**
+```json
+{"operation": "read", "file_type": "docx", "path": "report.docx", "read_mode": "outline"}
+{"operation": "read", "file_type": "xlsx", "path": "data.xlsx", "sheet_name": "Sheet1"}
+{"operation": "create", "file_type": "docx", "path": "out.docx", "blocks": [{"type": "heading", "level": 1, "text": "Title"}, {"type": "paragraph", "text": "Body"}]}
+{"operation": "create_from_template", "file_type": "docx", "path": "out.docx", "template_path": "tpl.docx", "markdown": "## Appended"}
+{"operation": "replace_text", "file_type": "docx", "path": "report.docx", "old_string": "old text", "new_string": "new text"}
+{"operation": "format", "file_type": "pptx", "path": "deck.pptx", "shape_index": 1, "format_options": {"text": {"bold": true, "size": 20}}}
+{"operation": "add_slide", "file_type": "pptx", "path": "deck.pptx", "layout": "titleAndContent", "elements": [{"type": "text_box", "text": "Highlights", "left": 0.5, "top": 1.5}]}
+{"operation": "merge_documents", "file_type": "docx", "path": "main.docx", "merge_paths": ["part1.docx"], "page_breaks": true}
+{"operation": "set_cell", "file_type": "docx", "path": "report.docx", "table_index": 0, "row_index": 1, "col_index": 2, "cell_text": "reviewed"}
+{"operation": "pdf_merge", "file_type": "pdf", "path": "merged.pdf", "merge_paths": ["a.pdf", "b.pdf"]}
+```
+
+## Configuration
 
 ### Command Line Options
 
@@ -798,7 +852,6 @@ Monitor long-running Bash commands started with `async=true`. Operations: stream
 Options:
       --webui-host <HOST>              WebUI listening address [default: 127.0.0.1]
       --webui-port <PORT>              WebUI listening port [default: 2233]
-      --mcp-transport <TRANSPORT>      MCP transport: http or sse [default: http]
       --mcp-host <HOST>                MCP service listening address [default: 127.0.0.1]
       --mcp-port <PORT>                MCP service listening port [default: 3344]
       --max-concurrency <NUM>          Maximum concurrent tool calls [default: 10]
@@ -811,9 +864,16 @@ Options:
       --allow-dangerous-commands <IDS> Allowed dangerous command IDs (1-20)
       --allowed-hosts <HOSTS>          Custom allowed Host headers for DNS rebinding protection (comma-separated)
       --disable-allowed-hosts          Disable allowed_hosts check (NOT recommended for public deployments)
+      --webui-token <TOKEN>            Bearer token for protecting mutating WebUI endpoints
+      --custom-shell-enabled           Allow Bash tool to use custom shell_path / shell_arg
+      --web-search-provider <PROVIDER> Web search backend: duckduckgo (default, no API key) or moonshot (remote API, falls back to DuckDuckGo on any failure) [default: duckduckgo]
+      --moonshot-search-url <URL>      Full URL of a Moonshot-compatible search endpoint (POST {"text_query": ...} with Bearer auth)
+      --moonshot-api-key <KEY>         Moonshot API key (sensitive: never written to config.json, never logged, never echoed)
   -h, --help                           Print help
   -V, --version                        Print version
 ```
+
+> **Search-backend credential notes**: the three options map to the `MCP_WEB_SEARCH_PROVIDER`, `MCP_MOONSHOT_SEARCH_URL`, and `MCP_MOONSHOT_API_KEY` environment variables — **prefer the environment variables** (`--moonshot-api-key` appears in the process list). `--moonshot-search-url` is persisted to `config.json`, so **do not embed credentials in the URL query string**. `--moonshot-api-key` is never written to `config.json` (a hand-written value is read at startup but removed on the next persistence write, matching `--webui-token`) and never appears in logs or tool output.
 
 ### Environment Variables
 
@@ -825,12 +885,23 @@ export MCP_MAX_CONCURRENCY=20
 export MCP_LOG_LEVEL=debug
 export MCP_DISABLE_TOOLS="Bash,SystemInfo"
 export MCP_ALLOWED_HOSTS="192.168.1.100,example.com"
+export MCP_WEBUI_TOKEN="my-secret-token"
+export MCP_MOONSHOT_API_KEY="my-search-key"
 ./rust-mcp-server
 ```
 
 ### Configuration File
 
-Create `.env` file in project root:
+The server uses a `config.json` file in the executable directory for persistence. Configuration is loaded from multiple sources with the following priority (highest to lowest):
+
+1. **CLI arguments** — explicitly provided flags always take precedence
+2. **`config.json`** — loaded if present, but only fields explicitly present in the file override lower-priority sources
+3. **Environment variables** — used when neither CLI nor config.json provides a value
+4. **Built-in defaults** — lowest priority
+
+- **Runtime changes**: Tool enable/disable, preset application, and config updates via the WebUI or API are persisted to `config.json` immediately.
+
+You can also create a `.env` file in the project root for local development:
 
 ```
 MCP_WEBUI_PORT=8080
@@ -839,13 +910,36 @@ MCP_WORKING_DIR=/safe/path
 MCP_DISABLE_TOOLS=Write,Bash
 ```
 
+### Bearer Token Authentication
+
+To protect runtime configuration changes, start the server with `--webui-token`:
+
+```bash
+./rust-mcp-server --webui-token my-secret-token
+```
+
+When configured, **most** WebUI endpoints require:
+
+```
+Authorization: Bearer my-secret-token
+```
+
+The following endpoints remain open without authentication:
+- `GET /api/v1/tools`
+- `GET /api/v1/status`
+- `GET /api/v1/tool-presets`
+- `GET /api/v1/python-fs-access`
+- `GET /api/v1/events`
+
+All other endpoints—including sensitive `GET` endpoints such as `/api/v1/config`, `/api/v1/system-metrics`, `/api/v1/version`, and all mutating endpoints—require a valid token. This prevents unauthorized users from enabling dangerous tools or changing server configuration.
+
 ## Security Features
 
 ### Working Directory Restriction
 
-Read-only file tools (`Glob`, `Read`, `Grep`, `FileStat`, `Git`) are **not** restricted to the working directory.
+Read-only file tools (`Glob`, `Read`, `Grep`, `FileStat`) and the `Git` tool's read actions, together with the **Office `read` operation**, are **not** restricted to the working directory.
 
-Write operations (`Write`, `Edit`, `FileOps`) and execution tools (`Bash`, `ExecutePython`) are restricted to the configured working directory:
+Write operations (`Write`, `Edit`, `FileOps`, **Office `create`/`create_from_template` and edit operations**, **`Git` write/network actions** — off by default and gated by `git_allow_write`/`git_allow_network`) and execution tools (`Bash`, `ExecutePython`) are restricted to the configured working directory:
 
 ```bash
 ./rust-mcp-server --working-dir /var/mcp-safe
@@ -887,21 +981,20 @@ The `Bash` tool blocks 20 dangerous command patterns by default:
 
 ### Two-Step Confirmation
 
-When a dangerous command or injection pattern is detected:
+When a dangerous command (blacklist hit) or script execution pattern (heuristic chain hit) is detected:
 
 1. First call returns a security warning
 2. Command is stored in pending list (5-minute timeout)
 3. Second identical call executes the command
 4. User must explicitly confirm with AI assistant
 
-### Injection Detection
+### Command Review Model
 
-The following characters trigger confirmation:
-```
-;  |  &  `  $  (  )  <  >
-```
+Bash command review relies on two heuristic defense lines — the **dangerous command blacklist (20 patterns)** and the **script execution heuristic chain** — each backed by two-step confirmation when hit. Following a user-approved decision, the command injection pattern detection chain has been removed: shell operators (`|`, `&&`, `||`, `;`), command substitution (`$()` in general position, backticks not at command start), and redirection (`<`, `>`) no longer trigger confirmation, and commands containing them generally execute directly (e.g. `cat a | grep b`, `echo a && echo b`, `echo $(whoami)`).
 
-Characters inside quoted strings are excluded from detection.
+**Still require two-step confirmation:** ① Dangerous command blacklist (20 patterns) — command starts with a blacklist prefix (e.g. `rm -rf /`, `eval $(whoami)`); ② Script execution heuristic chain — interpreter/script-file wrappers (`sh evil.sh`, `cmd /C evil.bat`, `source file`, `. file`, commands starting with backticks) and evasion forms (bare tabs, wide Unicode whitespace, `$IFS`).
+
+**Known boundary (stated as-is):** The blacklist is mostly anchored by matching the command's **leading prefix** (a few pure-substring patterns, such as the fork bomb, are not position-limited). A dangerous primitive appearing **not in first position** in a command string — e.g. `echo ok; rm -rf /`, `cat a | rm -rf /`, `echo $(rm -rf /)` — is not caught by the blacklist, and the injection-confirmation fallback has been removed along with the detection chain; this exposure is an accepted design trade-off approved by the user. Mitigations remain: every command is recorded in the [AUDIT] audit log; Bash is disabled by default (not enabled by the minimal preset, and included in the default `--disable-tools`); tools can be toggled from the WebUI at any time; enabling `--allow-dangerous-commands` is an explicit administrator action.
 
 ## Troubleshooting
 
@@ -936,17 +1029,14 @@ netstat -ano | findstr :3344
 
 ### MCP Client Can't Connect
 
-**Verify transport mode:**
-```bash
-# Check current transport
-curl http://127.0.0.1:2233/api/config
-```
+**Transport:** streamable HTTP is the only transport (stateless + JSON responses, single endpoint `/mcp`) — there is no transport-mode setting to check.
 
 **Test MCP endpoint:**
 ```bash
-# For HTTP transport
-curl -X POST http://127.0.0.1:3344 \
+# Streamable HTTP (the only transport)
+curl -X POST http://127.0.0.1:3344/mcp \
   -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 

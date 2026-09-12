@@ -3,18 +3,68 @@ use rmcp::model::CallToolResult;
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use sysinfo::{
-    Components, CpuRefreshKind, DiskKind, Disks, MemoryRefreshKind, Networks, RefreshKind,
-    System,
+    Components, CpuRefreshKind, DiskKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System,
 };
+
+static SYSTEM_INFO_CACHE: LazyLock<Mutex<(Option<SystemInfoParams>, String, Instant)>> =
+    LazyLock::new(|| {
+        Mutex::new((
+            None,
+            String::new(),
+            Instant::now() - Duration::from_secs(100),
+        ))
+    });
 
 fn round_two(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+static SENSITIVE_PROCESS_NAMES: &[&str] = &[
+    "1password",
+    "bitwarden",
+    "keepass",
+    "lastpass",
+    "dashlane",
+    "openvpn",
+    "wireguard",
+    "nordvpn",
+    "expressvpn",
+    "protonvpn",
+    "crowdstrike",
+    "sentinelone",
+    "carbonblack",
+    "cylance",
+    "mcafee",
+    "symantec",
+    "kaspersky",
+    "eset",
+    "avast",
+    "avg",
+    "malwarebytes",
+    "ssh-agent",
+    "gpg-agent",
+    "pageant",
+    "putty",
+    "bitcoin",
+    "electrum",
+    "monero",
+    "wallet",
+];
+
+fn is_sensitive_process_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    SENSITIVE_PROCESS_NAMES.iter().any(|s| lower.contains(s))
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Clone, PartialEq, Eq)]
 pub struct SystemInfoParams {
-    #[schemars(description = "Sections to include: system, cpu, memory, disks, network, temperature, processes. Default: all sections enabled. On Windows 7, disk/network/temperature are skipped for compatibility.")]
+    #[schemars(
+        description = "Sections to include: system, cpu, memory, disks, network, temperature, processes. Default: all sections enabled. On Windows 7, disk/network/temperature are skipped for compatibility."
+    )]
     pub sections: Option<Vec<String>>,
     #[schemars(description = "Maximum number of processes to return (default: 50)")]
     pub process_limit: Option<usize>,
@@ -97,14 +147,65 @@ struct ComponentInfo {
     critical_temperature: Option<f64>,
 }
 
+#[cfg(windows)]
+async fn safe_system_init() -> Option<System> {
+    tokio::task::spawn_blocking(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s = System::new_with_specifics(
+                RefreshKind::nothing()
+                    .with_cpu(CpuRefreshKind::everything())
+                    .with_memory(MemoryRefreshKind::everything()),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            s.refresh_cpu_all();
+            s.refresh_memory();
+            s
+        }))
+        .ok()
+    })
+    .await
+    .unwrap_or(None)
+}
+
+#[cfg(not(windows))]
+async fn safe_system_init() -> Option<System> {
+    let mut s = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::everything())
+            .with_memory(MemoryRefreshKind::everything()),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.refresh_cpu_all();
+    s.refresh_memory();
+    Some(s)
+}
+
 pub async fn system_info(params: Parameters<SystemInfoParams>) -> Result<CallToolResult, String> {
     let params = params.0;
+    let params_for_cache = params.clone();
+    {
+        if let Ok(cache) = SYSTEM_INFO_CACHE.lock() {
+            if let (Some(ref cached_params), ref cached_json, cached_at) = *cache {
+                if cached_params == &params_for_cache
+                    && cached_at.elapsed() < Duration::from_secs(5)
+                {
+                    return Ok(CallToolResult::success(vec![
+                        rmcp::model::ContentBlock::text(cached_json.clone()),
+                    ]));
+                }
+            }
+        }
+    }
     let sections_raw = params.sections;
-    let sections_lower: Option<Vec<String>> = sections_raw.map(|v| v.iter().map(|s| s.to_lowercase()).collect());
-    let sections_all = sections_lower.as_ref().map(|s| s.is_empty()).unwrap_or(false)
-        || sections_lower.is_none();
+    let sections_lower: Option<Vec<String>> =
+        sections_raw.map(|v| v.iter().map(|s| s.to_lowercase()).collect());
+    let sections_all = sections_lower.is_none();
     let section_enabled = |name: &str| -> bool {
-        sections_all || sections_lower.as_ref().map(|s| s.contains(&name.to_string())).unwrap_or(false)
+        sections_all
+            || sections_lower
+                .as_ref()
+                .map(|s| s.contains(&name.to_string()))
+                .unwrap_or(false)
     };
     let process_limit = params.process_limit.unwrap_or(50);
     let process_sort = params.process_sort.unwrap_or_else(|| "cpu".to_string());
@@ -117,16 +218,16 @@ pub async fn system_info(params: Parameters<SystemInfoParams>) -> Result<CallToo
     #[cfg(not(windows))]
     let is_modern_windows = true;
 
-    let mut system = System::new_with_specifics(
-        RefreshKind::nothing()
-            .with_cpu(CpuRefreshKind::everything())
-            .with_memory(MemoryRefreshKind::everything()),
-    );
-
-    // Wait a bit for CPU usage measurement
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    system.refresh_cpu_all();
-    system.refresh_memory();
+    let system = match safe_system_init().await {
+        Some(s) => s,
+        None => {
+            return Ok(CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text(
+                    "System information collection failed on this platform.".to_string(),
+                ),
+            ]));
+        }
+    };
 
     // CPU info
     let cpu_usage_percent = round_two(system.global_cpu_usage() as f64);
@@ -192,7 +293,11 @@ pub async fn system_info(params: Parameters<SystemInfoParams>) -> Result<CallToo
                 .map(|disk| {
                     let total = disk.total_space() as f64;
                     let available = disk.available_space() as f64;
-                    let used = if total > available { total - available } else { 0.0 };
+                    let used = if total > available {
+                        total - available
+                    } else {
+                        0.0
+                    };
                     let usage_percent = if total > 0.0 {
                         round_two((used / total) * 100.0)
                     } else {
@@ -215,7 +320,9 @@ pub async fn system_info(params: Parameters<SystemInfoParams>) -> Result<CallToo
                     }
                 })
                 .collect::<Vec<DiskInfo>>()
-        }).await.unwrap_or_else(|e| {
+        })
+        .await
+        .unwrap_or_else(|e| {
             tracing::error!("Failed to collect disk info: {}", e);
             vec![]
         })
@@ -224,7 +331,9 @@ pub async fn system_info(params: Parameters<SystemInfoParams>) -> Result<CallToo
     };
 
     // Network interfaces
-    let network_interfaces: Vec<NetworkInterfaceInfo> = if is_modern_windows && section_enabled("network") {
+    let network_interfaces: Vec<NetworkInterfaceInfo> = if is_modern_windows
+        && section_enabled("network")
+    {
         tokio::task::spawn_blocking(move || {
             let networks = Networks::new_with_refreshed_list();
             networks
@@ -242,7 +351,9 @@ pub async fn system_info(params: Parameters<SystemInfoParams>) -> Result<CallToo
                     }
                 })
                 .collect::<Vec<NetworkInterfaceInfo>>()
-        }).await.unwrap_or_else(|e| {
+        })
+        .await
+        .unwrap_or_else(|e| {
             tracing::error!("Failed to collect network info: {}", e);
             vec![]
         })
@@ -251,39 +362,54 @@ pub async fn system_info(params: Parameters<SystemInfoParams>) -> Result<CallToo
     };
 
     // Hardware components (temperature)
-    let components_info: Vec<ComponentInfo> = if is_modern_windows && (section_enabled("temperature") || section_enabled("components")) {
-        tokio::task::spawn_blocking(move || {
-            let components = Components::new_with_refreshed_list();
-            components
-                .iter()
-                .map(|component| {
-                    let temp = component.temperature();
-                    let max_temp = component.max();
-                    let critical_temp = component.critical();
-                    ComponentInfo {
-                        label: component.label().to_string(),
-                        temperature: temp.and_then(|t| {
-                            if t.is_nan() { None } else { Some(round_two(t as f64)) }
-                        }),
-                        max_temperature: max_temp.and_then(|t| {
-                            if t.is_nan() { None } else { Some(round_two(t as f64)) }
-                        }),
-                        critical_temperature: critical_temp.and_then(|t| {
-                            if t.is_nan() { None } else { Some(round_two(t as f64)) }
-                        }),
-                    }
-                })
-                .collect::<Vec<ComponentInfo>>()
-        }).await.unwrap_or_else(|e| {
-            tracing::error!("Failed to collect component info: {}", e);
+    let components_info: Vec<ComponentInfo> =
+        if is_modern_windows && (section_enabled("temperature") || section_enabled("components")) {
+            tokio::task::spawn_blocking(move || {
+                let components = Components::new_with_refreshed_list();
+                components
+                    .iter()
+                    .map(|component| {
+                        let temp = component.temperature();
+                        let max_temp = component.max();
+                        let critical_temp = component.critical();
+                        ComponentInfo {
+                            label: component.label().to_string(),
+                            temperature: temp.and_then(|t| {
+                                if t.is_nan() {
+                                    None
+                                } else {
+                                    Some(round_two(t as f64))
+                                }
+                            }),
+                            max_temperature: max_temp.and_then(|t| {
+                                if t.is_nan() {
+                                    None
+                                } else {
+                                    Some(round_two(t as f64))
+                                }
+                            }),
+                            critical_temperature: critical_temp.and_then(|t| {
+                                if t.is_nan() {
+                                    None
+                                } else {
+                                    Some(round_two(t as f64))
+                                }
+                            }),
+                        }
+                    })
+                    .collect::<Vec<ComponentInfo>>()
+            })
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!("Failed to collect component info: {}", e);
+                vec![]
+            })
+        } else {
             vec![]
-        })
-    } else {
-        vec![]
-    };
+        };
 
     // Interface IPs from get_if_addrs
-    let interface_ips: Vec<InterfaceIpInfo> = if section_enabled("network") {
+    let interface_ips: Vec<InterfaceIpInfo> = if is_modern_windows && section_enabled("network") {
         match tokio::task::spawn_blocking(get_if_addrs::get_if_addrs).await {
             Ok(Ok(ifaces)) => ifaces
                 .into_iter()
@@ -330,46 +456,70 @@ pub async fn system_info(params: Parameters<SystemInfoParams>) -> Result<CallToo
         processes: None,
     };
 
-    // Build processes if requested
+    let mut info = info;
     if section_enabled("processes") {
-        let mut info = info;
         info.processes = Some(get_process_list(process_limit, &process_sort).await);
-        let json = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
-        return Ok(CallToolResult::success(vec![rmcp::model::Content::text(json)]));
     }
-
     let json = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
-
-    Ok(CallToolResult::success(vec![rmcp::model::Content::text(json)]))
+    if let Ok(mut cache) = SYSTEM_INFO_CACHE.lock() {
+        *cache = (Some(params_for_cache), json.clone(), Instant::now());
+    }
+    Ok(CallToolResult::success(vec![
+        rmcp::model::ContentBlock::text(json),
+    ]))
 }
 
 async fn get_process_list(limit: usize, sort_by: &str) -> Vec<ProcessInfo> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System as Sys};
-    let mut system = Sys::new_with_specifics(
-        RefreshKind::everything().with_processes(ProcessRefreshKind::everything()),
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    let sort_by = sort_by.to_string();
+    tokio::task::spawn_blocking(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut system = Sys::new_with_specifics(
+                RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            system.refresh_processes(ProcessesToUpdate::All, true);
+            system
+        }));
+        match result {
+            Ok(system) => {
+                let mut processes: Vec<ProcessInfo> = system
+                    .processes()
+                    .iter()
+                    .filter(|(_, process)| {
+                        !is_sensitive_process_name(&process.name().to_string_lossy())
+                    })
+                    .map(|(pid, process)| ProcessInfo {
+                        pid: pid.as_u32(),
+                        name: process.name().to_string_lossy().to_string(),
+                        cpu_usage: process.cpu_usage(),
+                        memory_mb: process.memory() / (1024 * 1024),
+                        status: format!("{:?}", process.status()),
+                    })
+                    .collect();
 
-    let mut processes: Vec<ProcessInfo> = system
-        .processes()
-        .iter()
-        .map(|(pid, process)| ProcessInfo {
-            pid: pid.as_u32(),
-            name: process.name().to_string_lossy().to_string(),
-            cpu_usage: process.cpu_usage(),
-            memory_mb: process.memory() / (1024 * 1024),
-            status: format!("{:?}", process.status()),
-        })
-        .collect();
+                match sort_by.as_str() {
+                    "memory" => processes.sort_by_key(|b| std::cmp::Reverse(b.memory_mb)),
+                    "name" => processes.sort_by_key(|a| a.name.to_lowercase()),
+                    _ => processes.sort_by(|a, b| {
+                        b.cpu_usage
+                            .partial_cmp(&a.cpu_usage)
+                            .unwrap_or(Ordering::Equal)
+                    }),
+                }
 
-    match sort_by {
-        "memory" => processes.sort_by_key(|b| std::cmp::Reverse(b.memory_mb)),
-        "name" => processes.sort_by_key(|a| a.name.to_lowercase()),
-        _ => processes.sort_by(|a, b| b.cpu_usage.partial_cmp(&a.cpu_usage).unwrap_or(Ordering::Equal)),
-    }
-
-    processes.into_iter().take(limit).collect()
+                processes.into_iter().take(limit).collect()
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "Process enumeration panicked (possible Windows 7 compatibility issue)"
+                );
+                vec![]
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| vec![])
 }
 
 #[derive(Debug, Serialize)]

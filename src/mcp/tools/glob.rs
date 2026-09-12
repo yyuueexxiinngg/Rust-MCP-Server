@@ -1,7 +1,8 @@
-use crate::utils::enhanced_glob::GlobMatcher;
+use crate::tool_err;
+use crate::utils::enhanced_glob::{glob_match_simple, GlobMatcher};
 use crate::utils::file_utils::{
-    format_datetime, format_file_size, get_text_file_info_sync,
-    glob_match, resolve_path, should_skip_dir, strip_unc_prefix,
+    format_datetime, format_file_size, get_text_file_info_sync, resolve_path, should_skip_dir,
+    strip_unc_prefix,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
@@ -21,7 +22,9 @@ pub struct GlobParams {
     #[schemars(description = "Include hidden files (default: false)")]
     pub include_hidden: Option<bool>,
     /// Simple glob pattern to filter entries, e.g. "*.rs" (use patterns for multiple)
-    #[schemars(description = "Simple glob pattern to filter entries, e.g. '*.rs' (use patterns for multiple)")]
+    #[schemars(
+        description = "Simple glob pattern to filter entries, e.g. '*.rs' (use patterns for multiple)"
+    )]
     pub pattern: Option<String>,
     /// Brief mode: only return name, path, is_dir (default: true)
     #[schemars(description = "Brief mode: only return name, path, is_dir (default: true)")]
@@ -29,12 +32,16 @@ pub struct GlobParams {
     /// Sort by: "name" (default), "type", "size", "modified"
     #[schemars(description = "Sort by: name (default), type, size, modified")]
     pub sort_by: Option<String>,
-    /// Flatten output: return a flat list instead of nested tree (default: false)
-    #[schemars(description = "Flatten output: return a flat list instead of nested tree (default: false)")]
+    /// Flatten output: return a flat list instead of nested tree (default: false).
+    /// Recommended with output_format=text: each entry becomes one line.
+    #[schemars(
+        description = "Flatten output: return a flat list instead of nested tree (default: false). Text form recommended: each entry on its own line"
+    )]
     pub flatten: Option<bool>,
     /// Multiple glob patterns to match (OR logic: entry matches if it matches any pattern)
-    #[schemars(description = "Multiple glob patterns to match (OR logic)")
-]
+    #[schemars(
+        description = "Multiple glob patterns to match (OR logic: entry matches if it matches any pattern)"
+    )]
     pub patterns: Option<Vec<String>>,
     /// Use regex patterns instead of glob (default: false)
     #[schemars(description = "Use regex patterns instead of glob (default: false)")]
@@ -46,7 +53,9 @@ pub struct GlobParams {
     #[schemars(description = "Case-sensitive pattern matching (default: true)")]
     pub case_sensitive: Option<bool>,
     /// Minimum depth (entries with depth < min_depth are skipped, default: 0)
-    #[schemars(description = "Minimum depth (entries with depth < min_depth are skipped, default: 0)")]
+    #[schemars(
+        description = "Minimum depth (entries with depth < min_depth are skipped, default: 0)"
+    )]
     pub min_depth: Option<usize>,
     /// File types to include: "file", "dir", "symlink" (default: all)
     #[schemars(description = "File types to include: file, dir, symlink (default: all)")]
@@ -72,6 +81,19 @@ pub struct GlobParams {
     /// Maximum number of entries to return (default: 500)
     #[schemars(description = "Maximum number of entries to return (default: 500)")]
     pub max_entries: Option<usize>,
+    /// Recurse into directories that do not match filters (default: false).
+    /// When false, directories that fail pattern/type/size/time filters are not traversed,
+    /// which improves performance. Set to true if you need to find matching descendants
+    /// inside non-matching parent directories.
+    #[schemars(
+        description = "Recurse into directories that do not match filters (default: false)"
+    )]
+    pub recurse_unmatched_dirs: Option<bool>,
+    /// Output format: "text" (default) or "json" (legacy pretty-JSON structure, compat fallback)
+    #[schemars(
+        description = "Output format: text (default) renders plain text with footer hints; json returns the legacy pretty-JSON structure (compat fallback)"
+    )]
+    pub output_format: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -175,16 +197,20 @@ fn passes_time_filter(
     after: Option<std::time::SystemTime>,
     before: Option<std::time::SystemTime>,
 ) -> bool {
-    if let Some(m) = modified {
-        if let Some(a) = after {
-            if m <= a {
-                return false;
+    if after.is_some() || before.is_some() {
+        if let Some(m) = modified {
+            if let Some(a) = after {
+                if m <= a {
+                    return false;
+                }
             }
-        }
-        if let Some(b) = before {
-            if m >= b {
-                return false;
+            if let Some(b) = before {
+                if m >= b {
+                    return false;
+                }
             }
+        } else {
+            return false;
         }
     }
     true
@@ -212,17 +238,13 @@ pub async fn dir_list(
     let file_types = params.file_types.unwrap_or_default();
     let min_size = params.min_size;
     let max_size = params.max_size;
-    let modified_after = params
-        .modified_after
-        .as_deref()
-        .and_then(parse_iso8601);
-    let modified_before = params
-        .modified_before
-        .as_deref()
-        .and_then(parse_iso8601);
+    let modified_after = params.modified_after.as_deref().and_then(parse_iso8601);
+    let modified_before = params.modified_before.as_deref().and_then(parse_iso8601);
     let follow_symlinks = params.follow_symlinks.unwrap_or(false);
     let sort_order = params.sort_order.as_deref().unwrap_or("asc").to_lowercase();
     let max_entries = params.max_entries.unwrap_or(500);
+    let recurse_unmatched_dirs = params.recurse_unmatched_dirs.unwrap_or(false);
+    let output_format_json = json_output_requested(params.output_format.as_deref())?;
 
     let glob_matcher = if !patterns.is_empty() || !exclude_patterns.is_empty() {
         Some(
@@ -269,6 +291,7 @@ pub async fn dir_list(
                 modified_before,
                 follow_symlinks,
                 max_entries,
+                recurse_unmatched_dirs,
                 &mut total_files,
                 &mut total_dirs,
                 &mut entries,
@@ -285,7 +308,9 @@ pub async fn dir_list(
                 path: strip_unc_prefix(&canonical_path.to_string_lossy()),
                 is_dir: true,
                 size: None,
-                modified: metadata.and_then(|m| m.modified().ok()).map(format_datetime),
+                modified: metadata
+                    .and_then(|m| m.modified().ok())
+                    .map(format_datetime),
                 children: None,
                 entries: Some(entries),
                 summary: Summary {
@@ -304,6 +329,7 @@ pub async fn dir_list(
                 include_hidden,
                 brief,
                 &sort_by,
+                &sort_order,
                 pattern.as_deref(),
                 glob_matcher.as_ref(),
                 file_types.as_slice(),
@@ -313,6 +339,7 @@ pub async fn dir_list(
                 modified_before,
                 follow_symlinks,
                 max_entries,
+                recurse_unmatched_dirs,
                 &mut total_files,
                 &mut total_dirs,
             )? {
@@ -320,23 +347,29 @@ pub async fn dir_list(
                 None => {
                     // Root directory filtered out by patterns - still return it with empty children
                     let metadata = std::fs::metadata(canonical_path).ok();
-                    (FileEntry {
-                        name: canonical_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| canonical_path.to_string_lossy().to_string()),
-                        path: strip_unc_prefix(&canonical_path.to_string_lossy()),
-                        is_dir: true,
-                        is_symlink: None,
-                        depth: None,
-                        size: None,
-                        modified: metadata.and_then(|m| m.modified().ok()).map(format_datetime),
-                        char_count: None,
-                        line_count: None,
-                        children: Some(vec![]),
-                        raw_size: None,
-                        raw_modified: None,
-                    }, false, false)
+                    (
+                        FileEntry {
+                            name: canonical_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| canonical_path.to_string_lossy().to_string()),
+                            path: strip_unc_prefix(&canonical_path.to_string_lossy()),
+                            is_dir: true,
+                            is_symlink: None,
+                            depth: None,
+                            size: None,
+                            modified: metadata
+                                .and_then(|m| m.modified().ok())
+                                .map(format_datetime),
+                            char_count: None,
+                            line_count: None,
+                            children: Some(vec![]),
+                            raw_size: None,
+                            raw_modified: None,
+                        },
+                        false,
+                        false,
+                    )
                 }
             };
 
@@ -361,10 +394,88 @@ pub async fn dir_list(
     })
     .await
     .map_err(|e| format!("Directory listing task failed: {}", e))?
-    .map_err(|e| format!("Failed to list directory: {}", e))?;
+    .map_err(|e| tool_err!("list directory", e))?;
 
-    let json = serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?;
-    Ok(CallToolResult::success(vec![rmcp::model::Content::text(json)]))
+    if output_format_json {
+        let json = serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?;
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(json),
+        ]))
+    } else {
+        let text = render_glob_text(&response, flatten);
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(text),
+        ]))
+    }
+}
+
+/// Validate `output_format`; returns true when the legacy JSON rendering is requested.
+fn json_output_requested(output_format: Option<&str>) -> Result<bool, String> {
+    match output_format {
+        None => Ok(false),
+        Some(f) if f.eq_ignore_ascii_case("text") => Ok(false),
+        Some(f) if f.eq_ignore_ascii_case("json") => Ok(true),
+        Some(other) => Err(format!(
+            "Invalid output_format '{}': use \"text\" or \"json\"",
+            other
+        )),
+    }
+}
+
+/// Render a directory listing as plain text (the default output form).
+///
+/// `flatten=true` (recommended): one path per line, directories end with '/'
+/// followed by a `[Summary: ...]` footer. `flatten=false`: two-space indented
+/// tree (`name/` for directories, `name (size)` for files whose size is known,
+/// per the JSON `brief` behavior). Statistics (char_count/line_count and the
+/// entries structure) are only exposed via `output_format="json"`; the text
+/// form keeps lines pure and cheap to consume.
+fn render_glob_text(response: &DirListResponse, flatten: bool) -> String {
+    let mut lines = Vec::new();
+    if flatten {
+        if let Some(entries) = &response.entries {
+            for e in entries {
+                let mut line = e.path.clone();
+                if e.is_dir && !line.ends_with('/') {
+                    line.push('/');
+                }
+                lines.push(line);
+            }
+        }
+    } else {
+        let mut tree = response.name.clone();
+        tree.push('/');
+        tree.push('\n');
+        if let Some(children) = &response.children {
+            append_tree_children(children, 1, &mut tree);
+        }
+        tree.pop();
+        lines.push(tree);
+    }
+    lines.push(format!(
+        "[Summary: {} files, {} dirs, truncated: {}]",
+        response.summary.total_files, response.summary.total_dirs, response.summary.truncated
+    ));
+    lines.join("\n")
+}
+
+fn append_tree_children(entries: &[FileEntry], indent: usize, out: &mut String) {
+    for e in entries {
+        out.push_str(&"  ".repeat(indent));
+        out.push_str(&e.name);
+        if e.is_dir {
+            out.push('/');
+            out.push('\n');
+            if let Some(children) = &e.children {
+                append_tree_children(children, indent + 1, out);
+            }
+        } else {
+            if let Some(size) = &e.size {
+                out.push_str(&format!(" ({})", size));
+            }
+            out.push('\n');
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -405,7 +516,7 @@ fn entry_matches_filters(
             return false;
         }
     } else if let Some(pat) = pattern {
-        if !glob_match(pat, name) {
+        if !glob_match_simple(pat, name) {
             return false;
         }
     }
@@ -433,6 +544,7 @@ fn list_directory_flat(
     modified_before: Option<std::time::SystemTime>,
     follow_symlinks: bool,
     max_entries: usize,
+    recurse_unmatched_dirs: bool,
     total_files: &mut usize,
     total_dirs: &mut usize,
     entries: &mut Vec<FileEntry>,
@@ -473,9 +585,9 @@ fn list_directory_flat(
         }
 
         let entry_path = item.path();
-        let rel_path = entry_path.strip_prefix(root_path).unwrap_or_else(|_| {
-            Path::new(entry_path.file_name().unwrap_or_default())
-        });
+        let rel_path = entry_path
+            .strip_prefix(root_path)
+            .unwrap_or_else(|_| Path::new(entry_path.file_name().unwrap_or_default()));
 
         let entry_matched = entry_matches_filters(
             &name_str,
@@ -507,7 +619,7 @@ fn list_directory_flat(
                 metadata.modified().ok().map(format_datetime)
             };
 
-            let (char_count, line_count) = if !is_dir {
+            let (char_count, line_count) = if !is_dir && !brief {
                 get_text_file_info_sync(&entry_path)
                     .map(|info| (Some(info.char_count), Some(info.line_count)))
                     .unwrap_or((None, None))
@@ -531,7 +643,7 @@ fn list_directory_flat(
             });
         }
 
-        if is_dir {
+        if is_dir && (recurse_unmatched_dirs || entry_matched) {
             let (child_truncated, child_depth) = list_directory_flat(
                 root_path,
                 &entry_path,
@@ -550,6 +662,7 @@ fn list_directory_flat(
                 modified_before,
                 follow_symlinks,
                 max_entries,
+                recurse_unmatched_dirs,
                 total_files,
                 total_dirs,
                 entries,
@@ -581,6 +694,7 @@ fn list_directory_recursive(
     include_hidden: bool,
     brief: bool,
     sort_by: &str,
+    sort_order: &str,
     pattern: Option<&str>,
     glob_matcher: Option<&GlobMatcher>,
     file_types: &[String],
@@ -590,6 +704,7 @@ fn list_directory_recursive(
     modified_before: Option<std::time::SystemTime>,
     follow_symlinks: bool,
     max_entries: usize,
+    recurse_unmatched_dirs: bool,
     total_files: &mut usize,
     total_dirs: &mut usize,
 ) -> Result<Option<(FileEntry, bool, bool)>, std::io::Error> {
@@ -618,7 +733,7 @@ fn list_directory_recursive(
         metadata.modified().ok().map(format_datetime)
     };
 
-    let (char_count, line_count) = if !is_dir {
+    let (char_count, line_count) = if !is_dir && !brief {
         get_text_file_info_sync(path)
             .map(|info| (Some(info.char_count), Some(info.line_count)))
             .unwrap_or((None, None))
@@ -691,6 +806,12 @@ fn list_directory_recursive(
                 break;
             }
 
+            // When recurse_unmatched_dirs is false, skip recursing into directories
+            // that themselves do not match the filters.
+            if item_is_dir && !recurse_unmatched_dirs && !child_matched {
+                continue;
+            }
+
             match list_directory_recursive(
                 &item.path(),
                 max_depth,
@@ -699,6 +820,7 @@ fn list_directory_recursive(
                 include_hidden,
                 brief,
                 sort_by,
+                sort_order,
                 pattern,
                 glob_matcher,
                 file_types,
@@ -708,6 +830,7 @@ fn list_directory_recursive(
                 modified_before,
                 follow_symlinks,
                 max_entries,
+                recurse_unmatched_dirs,
                 total_files,
                 total_dirs,
             ) {
@@ -735,7 +858,7 @@ fn list_directory_recursive(
             }
         }
 
-        sort_entries(&mut children, sort_by, "asc", None);
+        sort_entries(&mut children, sort_by, sort_order, None);
 
         let self_matched = entry_matches_filters(
             &entry.name,
@@ -882,7 +1005,7 @@ mod tests {
             max_depth: Some(2),
             include_hidden: Some(false),
             pattern: None,
-            brief: Some(true),
+            brief: Some(false),
             sort_by: None,
             flatten: Some(false),
             patterns: None,
@@ -898,6 +1021,8 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            recurse_unmatched_dirs: None,
+            output_format: Some("json".to_string()),
         };
 
         let result = dir_list(Parameters(params), temp_dir.path()).await;
@@ -907,6 +1032,71 @@ mod tests {
             if let Some(text) = call_result.content.first().and_then(|c| c.as_text()) {
                 assert!(!text.text.contains("\\\\?\\"));
                 assert!(text.text.contains("char_count") || text.text.contains("line_count"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dir_list_text() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir_path = temp_dir.path();
+
+        fs::create_dir(dir_path.join("subdir")).unwrap();
+        fs::write(dir_path.join("file1.txt"), "content1").unwrap();
+        fs::write(dir_path.join("subdir/file2.txt"), "content2\nline2").unwrap();
+
+        // Default output_format="text": tree form (flatten=false), no JSON stats.
+        let params = GlobParams {
+            path: dir_path.to_string_lossy().to_string(),
+            max_depth: Some(2),
+            include_hidden: Some(false),
+            pattern: None,
+            brief: Some(false),
+            sort_by: None,
+            flatten: Some(false),
+            patterns: None,
+            use_regex: None,
+            exclude_patterns: None,
+            case_sensitive: None,
+            min_depth: None,
+            file_types: None,
+            min_size: None,
+            max_size: None,
+            modified_after: None,
+            modified_before: None,
+            follow_symlinks: None,
+            sort_order: None,
+            max_entries: None,
+            recurse_unmatched_dirs: None,
+            output_format: None,
+        };
+
+        let result = dir_list(Parameters(params), temp_dir.path()).await;
+        assert!(result.is_ok());
+
+        if let Ok(ref call_result) = result {
+            if let Some(text) = call_result.content.first().and_then(|c| c.as_text()) {
+                assert!(!text.text.contains("\\\\?\\"));
+                assert!(
+                    text.text.contains("file1.txt"),
+                    "tree should contain file1.txt"
+                );
+                assert!(
+                    text.text.contains("subdir/"),
+                    "tree should render subdir/ with trailing slash"
+                );
+                assert!(
+                    !text.text.contains("char_count"),
+                    "text form must not emit char_count (statistics via output_format=json)"
+                );
+                assert!(
+                    !text.text.contains("line_count"),
+                    "text form must not emit line_count (statistics via output_format=json)"
+                );
+                assert!(
+                    text.text.contains("[Summary: "),
+                    "text form must carry a [Summary: ...] footer"
+                );
             }
         }
     }
@@ -941,6 +1131,8 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            recurse_unmatched_dirs: None,
+            output_format: Some("json".to_string()),
         };
 
         let result = dir_list(Parameters(params), temp_dir.path()).await;
@@ -952,6 +1144,115 @@ mod tests {
                 assert!(!text.text.contains("children"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_dir_list_flatten_text() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir_path = temp_dir.path();
+
+        fs::create_dir(dir_path.join("subdir")).unwrap();
+        fs::write(dir_path.join("file1.txt"), "content1").unwrap();
+        fs::write(dir_path.join("subdir/file2.txt"), "content2").unwrap();
+
+        // Default output_format="text" + flatten=true: one path per line,
+        // directories end with '/', footer carries the summary counts.
+        let params = GlobParams {
+            path: dir_path.to_string_lossy().to_string(),
+            max_depth: Some(2),
+            include_hidden: Some(false),
+            pattern: None,
+            brief: Some(true),
+            sort_by: None,
+            flatten: Some(true),
+            patterns: None,
+            use_regex: None,
+            exclude_patterns: None,
+            case_sensitive: None,
+            min_depth: None,
+            file_types: None,
+            min_size: None,
+            max_size: None,
+            modified_after: None,
+            modified_before: None,
+            follow_symlinks: None,
+            sort_order: None,
+            max_entries: None,
+            recurse_unmatched_dirs: None,
+            output_format: None,
+        };
+
+        let result = dir_list(Parameters(params), temp_dir.path()).await;
+        assert!(result.is_ok());
+
+        if let Ok(ref call_result) = result {
+            if let Some(text) = call_result.content.first().and_then(|c| c.as_text()) {
+                assert!(
+                    text.text.contains("file1.txt"),
+                    "flat text should contain file1.txt"
+                );
+                assert!(
+                    text.text.contains("subdir/"),
+                    "flat text marks directories with trailing /"
+                );
+                assert!(text
+                    .text
+                    .contains("[Summary: 2 files, 1 dirs, truncated: false]"));
+                assert!(
+                    !text.text.contains("char_count"),
+                    "text form must not emit char_count (statistics via output_format=json)"
+                );
+                assert!(
+                    !text.text.contains("line_count"),
+                    "text form must not emit line_count (statistics via output_format=json)"
+                );
+                assert!(
+                    !text.text.contains("entries"),
+                    "text form must not emit the JSON entries key"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_glob_output_format_invalid() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir_path = temp_dir.path();
+
+        fs::write(dir_path.join("file1.txt"), "content1").unwrap();
+
+        let params = GlobParams {
+            path: dir_path.to_string_lossy().to_string(),
+            max_depth: Some(2),
+            include_hidden: Some(false),
+            pattern: None,
+            brief: Some(true),
+            sort_by: None,
+            flatten: Some(true),
+            patterns: None,
+            use_regex: None,
+            exclude_patterns: None,
+            case_sensitive: None,
+            min_depth: None,
+            file_types: None,
+            min_size: None,
+            max_size: None,
+            modified_after: None,
+            modified_before: None,
+            follow_symlinks: None,
+            sort_order: None,
+            max_entries: None,
+            recurse_unmatched_dirs: None,
+            output_format: Some("xml".to_string()),
+        };
+
+        let result = dir_list(Parameters(params), temp_dir.path()).await;
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("Invalid output_format"),
+            "unexpected error: {}",
+            err
+        );
     }
 
     #[tokio::test]
@@ -984,6 +1285,8 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            recurse_unmatched_dirs: None,
+            output_format: None,
         };
 
         let result = dir_list(Parameters(params), temp_dir.path()).await;
@@ -992,11 +1295,11 @@ mod tests {
 
     #[test]
     fn test_glob_match() {
-        use crate::utils::file_utils::glob_match;
-        assert!(glob_match("*.rs", "test.rs"));
-        assert!(!glob_match("*.rs", "test.txt"));
-        assert!(glob_match("file?.txt", "file1.txt"));
-        assert!(glob_match("*", "anything"));
+        use crate::utils::enhanced_glob::glob_match_simple;
+        assert!(glob_match_simple("*.rs", "test.rs"));
+        assert!(!glob_match_simple("*.rs", "test.txt"));
+        assert!(glob_match_simple("file?.txt", "file1.txt"));
+        assert!(glob_match_simple("*", "anything"));
     }
 
     #[tokio::test]
@@ -1028,6 +1331,8 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            recurse_unmatched_dirs: None,
+            output_format: None,
         };
 
         let result = dir_list(Parameters(params), temp_dir.path()).await;
@@ -1071,6 +1376,8 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            recurse_unmatched_dirs: None,
+            output_format: None,
         };
 
         let result = dir_list(Parameters(params), temp_dir.path()).await;
@@ -1092,5 +1399,105 @@ mod tests {
         assert!(parse_iso8601("2024-01-01T00:00:00").is_some());
         assert!(parse_iso8601("2024-01-01").is_some());
         assert!(parse_iso8601("invalid").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_recurse_unmatched_dirs_false_skips_non_matching_dirs() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir_path = temp_dir.path();
+
+        // Create structure: src/main.rs and docs/readme.md
+        fs::create_dir(dir_path.join("src")).unwrap();
+        fs::write(dir_path.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::create_dir(dir_path.join("docs")).unwrap();
+        fs::write(dir_path.join("docs/readme.md"), "# README").unwrap();
+
+        // With recurse_unmatched_dirs=true (default) and pattern *.rs,
+        // both src/ and docs/ are traversed. src/ appears because it has a matching child.
+        let params_recurse = GlobParams {
+            path: dir_path.to_string_lossy().to_string(),
+            max_depth: Some(2),
+            include_hidden: Some(false),
+            pattern: Some("*.rs".to_string()),
+            brief: Some(true),
+            sort_by: None,
+            flatten: Some(false),
+            patterns: None,
+            use_regex: None,
+            exclude_patterns: None,
+            case_sensitive: None,
+            min_depth: None,
+            file_types: None,
+            min_size: None,
+            max_size: None,
+            modified_after: None,
+            modified_before: None,
+            follow_symlinks: None,
+            sort_order: None,
+            max_entries: None,
+            recurse_unmatched_dirs: Some(true),
+            output_format: None,
+        };
+        let result = dir_list(Parameters(params_recurse), temp_dir.path()).await;
+        assert!(result.is_ok());
+        let text_recurse = result
+            .unwrap()
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        // src/ should appear because it contains main.rs
+        assert!(
+            text_recurse.contains("src"),
+            "src should appear when recurse_unmatched_dirs=true"
+        );
+
+        // With recurse_unmatched_dirs=false and pattern *.rs,
+        // docs/ is skipped entirely. src/ might still appear if it matches as a directory,
+        // but typically directory names don't match *.rs so src/ won't be traversed.
+        // Since src/ doesn't match *.rs itself, it will be skipped, and main.rs won't be found.
+        let params_no_recurse = GlobParams {
+            path: dir_path.to_string_lossy().to_string(),
+            max_depth: Some(2),
+            include_hidden: Some(false),
+            pattern: Some("*.rs".to_string()),
+            brief: Some(true),
+            sort_by: None,
+            flatten: Some(false),
+            patterns: None,
+            use_regex: None,
+            exclude_patterns: None,
+            case_sensitive: None,
+            min_depth: None,
+            file_types: None,
+            min_size: None,
+            max_size: None,
+            modified_after: None,
+            modified_before: None,
+            follow_symlinks: None,
+            sort_order: None,
+            max_entries: None,
+            recurse_unmatched_dirs: Some(false),
+            output_format: None,
+        };
+        let result = dir_list(Parameters(params_no_recurse), temp_dir.path()).await;
+        assert!(result.is_ok());
+        let text_no_recurse = result
+            .unwrap()
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        // src/ should NOT appear because it doesn't match *.rs and recursion is disabled
+        assert!(
+            !text_no_recurse.contains("src"),
+            "src should NOT appear when recurse_unmatched_dirs=false"
+        );
+        assert!(
+            !text_no_recurse.contains("main.rs"),
+            "main.rs should NOT appear when recurse_unmatched_dirs=false"
+        );
     }
 }

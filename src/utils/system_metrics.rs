@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, RefreshKind, System};
 
 /// System metrics snapshot
@@ -25,32 +25,32 @@ pub struct SystemMetrics {
 
 /// Metrics collector with internal caching
 pub struct MetricsCollector {
-    system: Arc<Mutex<System>>,
+    system: Arc<RwLock<System>>,
 }
 
 impl MetricsCollector {
     pub fn new() -> Self {
-        let mut system = System::new_with_specifics(
+        let system = System::new_with_specifics(
             RefreshKind::nothing()
                 .with_cpu(CpuRefreshKind::everything())
                 .with_memory(MemoryRefreshKind::everything())
                 .with_processes(ProcessRefreshKind::everything()),
         );
-        // Need a small delay for CPU measurement to be meaningful on first call
-        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-        system.refresh_cpu_all();
-        system.refresh_memory();
 
         Self {
-            system: Arc::new(Mutex::new(system)),
+            system: Arc::new(RwLock::new(system)),
         }
     }
 
     pub async fn collect(&self) -> Result<SystemMetrics, String> {
         let system_clone = self.system.clone();
         tokio::task::spawn_blocking(move || {
-            let mut system = system_clone.lock().map_err(|e| format!("Internal error: {}", e))?;
+            let mut system = system_clone
+                .write()
+                .map_err(|e| format!("Internal error: {}", e))?;
 
+            // Need a small delay for CPU measurement to be meaningful
+            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
             system.refresh_cpu_all();
             system.refresh_memory();
 
@@ -75,7 +75,9 @@ impl MetricsCollector {
                 load_average: [load_average.one, load_average.five, load_average.fifteen],
                 process_count: system.processes().len(),
             })
-        }).await.map_err(|e| format!("spawn_blocking failed: {}", e))?
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking failed: {}", e))?
     }
 }
 

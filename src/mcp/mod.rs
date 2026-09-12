@@ -9,109 +9,114 @@ use crate::config::AppConfig;
 use crate::mcp::handler::McpHandler as Handler;
 use axum::http::Method;
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
-use sysinfo::Networks;
 use tracing::info;
 
-/// Build Streamable HTTP server config from AppConfig
-/// http mode: stateless + json response
-/// sse mode: stateful + sse response
-fn build_streamable_config(config: &AppConfig, ct: tokio_util::sync::CancellationToken) -> StreamableHttpServerConfig {
-    let is_http_mode = config.mcp_transport == "http";
-    let stateful_mode = !is_http_mode; // http mode = stateless, sse mode = stateful
-    let json_response = is_http_mode;  // http mode = json, sse mode = sse
-    
+/// Maximum POST request body size accepted by the MCP transport (256 MiB).
+/// Covers two 100 MiB `Write` payloads plus JSON overhead; larger batches must
+/// be split across requests (`WriteParams.files` has no aggregate limit).
+const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Build Streamable HTTP server config from AppConfig.
+/// Single transport: streamable-http, stateless + JSON response (G-5).
+fn build_streamable_config(
+    config: &AppConfig,
+    ct: tokio_util::sync::CancellationToken,
+    allowed_hosts: Vec<String>,
+) -> StreamableHttpServerConfig {
     info!(
-        "MCP server config: transport={}, stateful_mode={}, json_response={}",
-        config.mcp_transport, stateful_mode, json_response
+        "MCP server config: transport=streamable-http, legacy_session_mode=false, json_response=true"
     );
-    
+
     let base_config = StreamableHttpServerConfig::default()
-        .with_stateful_mode(stateful_mode)
-        .with_json_response(json_response)
-        .with_cancellation_token(ct);
-    
-    // User explicitly disables allowed hosts check
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_cancellation_token(ct)
+        .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES);
+
+    // `disable_allowed_hosts` means "accept any Host header". Passing the
+    // literal ["*"] does not achieve that: rmcp parses entries as authorities,
+    // so ["*"] matches nothing and every request is rejected. Use the SDK's
+    // explicit opt-out instead (fail-open, matching the option's intent).
     if config.disable_allowed_hosts {
-        info!("allowed_hosts check is disabled via --disable-allowed-hosts");
-        return base_config.disable_allowed_hosts();
+        info!("allowed_hosts: check disabled (any Host accepted)");
+        base_config.disable_allowed_hosts()
+    } else {
+        info!("allowed_hosts: {:?}", allowed_hosts);
+        base_config.with_allowed_hosts(allowed_hosts)
     }
-    
-    // User explicitly specifies allowed hosts
-    if let Some(ref custom_hosts) = config.allowed_hosts {
-        info!("Using custom allowed_hosts: {:?}", custom_hosts);
-        return base_config.with_allowed_hosts(custom_hosts.clone());
-    }
-    
-    // Auto-detect allowed_hosts based on bind configuration
-    let mut allowed_hosts = vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-        "::1".to_string(),
-    ];
-    
-    if config.mcp_host == "0.0.0.0" {
-        // 0.0.0.0 listens on all interfaces; we need to discover actual local IPs
-        // because clients will send Host headers with the specific IP they connect to.
-        info!("mcp_host is 0.0.0.0, auto-detecting network interface IPs for allowed_hosts");
-        let networks = Networks::new_with_refreshed_list();
-        for (_, data) in &networks {
-            for ip_network in data.ip_networks() {
-                let ip_str = ip_network.addr.to_string();
-                if !allowed_hosts.contains(&ip_str) {
-                    allowed_hosts.push(ip_str);
+}
+
+/// Build explicit allowed origins for CORS from config
+fn build_allowed_origins(config: &AppConfig) -> tower_http::cors::AllowOrigin {
+    let mut origins = Vec::new();
+
+    for (host, port) in [
+        (&config.webui_host, config.webui_port),
+        (&config.mcp_host, config.mcp_port),
+    ] {
+        if host.is_empty() {
+            continue;
+        }
+        for scheme in ["http", "https"] {
+            let origin = format!("{}://{}:{}", scheme, host, port);
+            if let Ok(val) = axum::http::HeaderValue::from_str(&origin) {
+                origins.push(val);
+            }
+        }
+        // Add localhost alias for 127.0.0.1
+        if *host == "127.0.0.1" {
+            for scheme in ["http", "https"] {
+                let origin = format!("{}://localhost:{}", scheme, port);
+                if let Ok(val) = axum::http::HeaderValue::from_str(&origin) {
+                    origins.push(val);
                 }
             }
         }
-    } else {
-        // Specific bind address: add it and its port-qualified form
-        if !config.mcp_host.is_empty() && !allowed_hosts.contains(&config.mcp_host) {
-            allowed_hosts.push(config.mcp_host.clone());
-        }
-        let mcp_with_port = format!("{}:{}", config.mcp_host, config.mcp_port);
-        if !allowed_hosts.contains(&mcp_with_port) {
-            allowed_hosts.push(mcp_with_port);
-        }
-        if !config.webui_host.is_empty() 
-            && config.webui_host != config.mcp_host 
-            && !allowed_hosts.contains(&config.webui_host) {
-            allowed_hosts.push(config.webui_host.clone());
+    }
+
+    // Always include localhost origins as safe defaults; never allow Any (C13)
+    for port in [config.webui_port, config.mcp_port] {
+        for scheme in ["http", "https"] {
+            for localhost in ["localhost", "127.0.0.1", "::1"] {
+                let origin = format!("{}://{}:{}", scheme, localhost, port);
+                if let Ok(val) = axum::http::HeaderValue::from_str(&origin) {
+                    if !origins.contains(&val) {
+                        origins.push(val);
+                    }
+                }
+            }
         }
     }
-    
-    info!("allowed_hosts: {:?}", allowed_hosts);
-    base_config.with_allowed_hosts(allowed_hosts)
+
+    tower_http::cors::AllowOrigin::list(origins)
 }
 
-/// Start MCP server with the configured transport
+/// Start MCP server over streamable HTTP
 pub async fn start_server(
     state: Arc<ServerState>,
     config: AppConfig,
+    shutdown: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
-    let transport_name = config.mcp_transport.clone();
-    if transport_name != "http" && transport_name != "sse" {
-        return Err(anyhow::anyhow!(
-            "Invalid transport '{}': must be 'http' or 'sse'",
-            transport_name
-        ));
-    }
     info!(
-        "Starting MCP server with {} transport on {}",
-        transport_name,
+        "Starting MCP server with streamable HTTP transport on {}",
         config.mcp_bind_addr()
     );
 
     let bind_addr: SocketAddr = config.mcp_bind_addr().parse()?;
-    let ct = tokio_util::sync::CancellationToken::new();
+    let ct = shutdown.clone();
+
+    // Compute allowed_hosts via state cache (avoids repeated Networks::new_with_refreshed_list)
+    let allowed_hosts = state.get_allowed_hosts().await;
 
     // Clone state for the closure
     let state_for_closure = state.clone();
     let config_for_closure = config.clone();
-    
+
     // Create the service factory with proper config
     let service = StreamableHttpService::new(
         move || {
@@ -119,35 +124,76 @@ pub async fn start_server(
             Ok(handler)
         },
         LocalSessionManager::default().into(),
-        build_streamable_config(&config, ct.child_token()),
+        build_streamable_config(&config, ct.child_token(), allowed_hosts),
     );
 
-    // Create CORS layer to allow cross-origin requests
+    // Create CORS layer with explicit origins based on config (C13)
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(build_allowed_origins(&config))
         .allow_methods([Method::GET, Method::POST, Method::DELETE])
         .allow_headers(Any);
 
     // Create router with MCP endpoint
+    // Auth middleware integration point: Bearer token validation can be added here
+    // as a Tower layer if MCP admin routes need transport-level protection.
     let app = axum::Router::new()
         .nest_service("/mcp", service)
         .layer(cors);
 
     // Start server
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    
+
     state.set_mcp_running(true).await;
-    info!("MCP {} server listening on http://{}/mcp", transport_name, bind_addr);
+    info!(
+        "MCP streamable HTTP server listening on http://{}/mcp",
+        bind_addr
+    );
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            tokio::signal::ctrl_c().await.ok();
-            ct.cancel();
+            shutdown.cancelled().await;
         })
         .await?;
 
     state.set_mcp_running(false).await;
-    info!("MCP {} server stopped", transport_name);
+    info!("MCP streamable HTTP server stopped");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_streamable_config_stateless_json() {
+        let config = AppConfig::default();
+        let ct = tokio_util::sync::CancellationToken::new();
+        let cfg = build_streamable_config(&config, ct, vec!["example.com".to_string()]);
+
+        assert!(!cfg.legacy_session_mode, "MCP transport must be stateless");
+        assert!(
+            cfg.json_response,
+            "MCP transport must prefer JSON responses"
+        );
+        assert_eq!(cfg.allowed_hosts, vec!["example.com".to_string()]);
+        assert_eq!(cfg.max_request_body_bytes, 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_build_streamable_config_disable_allowed_hosts() {
+        let config = AppConfig {
+            disable_allowed_hosts: true,
+            ..AppConfig::default()
+        };
+        let ct = tokio_util::sync::CancellationToken::new();
+        // The state cache returns ["*"] for this option; the transport must not
+        // receive it (an empty list is rmcp's "accept any Host" form).
+        let cfg = build_streamable_config(&config, ct, vec!["*".to_string()]);
+
+        assert!(
+            cfg.allowed_hosts.is_empty(),
+            "disable_allowed_hosts must map to rmcp's explicit opt-out"
+        );
+    }
 }

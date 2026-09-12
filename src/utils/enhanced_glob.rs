@@ -1,9 +1,42 @@
+use regex::Regex;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use regex::Regex;
 
 thread_local! {
     static REGEX_CACHE: RefCell<HashMap<String, Regex>> = RefCell::new(HashMap::new());
+}
+
+/// Simple glob match supporting only `*` and `?` wildcards.
+///
+/// Character classes (`[abc]`) are **not** supported; `[` and `]` are treated as literals.
+/// Compiled regexes are cached per-thread to avoid recompilation on every call.
+///
+/// For advanced matching with character classes, regex mode, exclusions, and case control,
+/// use [`GlobMatcher`] instead.
+pub fn glob_match_simple(pattern: &str, name: &str) -> bool {
+    REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let cache_key = format!("simple_{}", pattern);
+        let regex = cache.entry(cache_key).or_insert_with(|| {
+            let mut regex_str = String::new();
+            regex_str.push('^');
+            for ch in pattern.chars() {
+                match ch {
+                    '*' => regex_str.push_str("[^/]*"),
+                    '?' => regex_str.push('.'),
+                    '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '\\' | '^' | '$' | '|' => {
+                        regex_str.push('\\');
+                        regex_str.push(ch);
+                    }
+                    _ => regex_str.push(ch),
+                }
+            }
+            regex_str.push('$');
+            Regex::new(&regex_str)
+                .unwrap_or_else(|_| Regex::new("a^").expect("failed to build fallback regex"))
+        });
+        regex.is_match(name)
+    })
 }
 
 pub struct GlobMatcher {
@@ -164,26 +197,14 @@ mod tests {
 
     #[test]
     fn test_glob_matcher_case_insensitive() {
-        let matcher = GlobMatcher::new(
-            &["*.RS".to_string()],
-            &[],
-            false,
-            false,
-        )
-        .unwrap();
+        let matcher = GlobMatcher::new(&["*.RS".to_string()], &[], false, false).unwrap();
         assert!(matcher.matches("main.rs"));
         assert!(matcher.matches("MAIN.RS"));
     }
 
     #[test]
     fn test_glob_matcher_regex() {
-        let matcher = GlobMatcher::new(
-            &[r"\w+\.rs".to_string()],
-            &[],
-            true,
-            true,
-        )
-        .unwrap();
+        let matcher = GlobMatcher::new(&[r"\w+\.rs".to_string()], &[], true, true).unwrap();
         assert!(matcher.matches("main.rs"));
         assert!(!matcher.matches("main.rs.bak"));
     }

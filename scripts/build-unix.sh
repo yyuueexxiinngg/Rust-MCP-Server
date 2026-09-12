@@ -3,11 +3,18 @@ set -e
 
 # Rust MCP Server Build Script for Unix/Linux/macOS
 # https://github.com/yuunnn-w/Rust-MCP-Server
+#
+# Scope: this script builds the host-platform release binary (target/release/)
+# and copies it to the repository root as ./rust-mcp-server, matching the
+# "build from source" flow in docs/user-guide.md. The Windows 7 x64 release
+# artifact published by the project is built by scripts/build-windows.bat
+# (Windows only); the Win7 target and -Z build-std flags do not apply to Unix
+# hosts. No frontend dependency download is needed: the WebUI charts are drawn
+# on a canvas in script.js and do not load Chart.js.
 
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
@@ -33,41 +40,8 @@ echo "Checking build environment..."
 check_command rustc
 check_command cargo
 
-# Check for download tool
-if command -v curl &> /dev/null; then
-    DOWNLOAD_TOOL="curl"
-elif command -v wget &> /dev/null; then
-    DOWNLOAD_TOOL="wget"
-else
-    echo -e "${YELLOW}Warning: Neither curl nor wget found. Will skip downloading Chart.js.${NC}"
-    DOWNLOAD_TOOL="none"
-fi
-
 echo -e "${GREEN}Build environment OK${NC}"
 echo ""
-
-# Create static directory if it doesn't exist
-mkdir -p src/web/static
-
-# Download Chart.js if not exists
-if [ "$DOWNLOAD_TOOL" != "none" ]; then
-    echo "Downloading frontend dependencies..."
-    cd src/web/static
-    
-    if [ ! -f "chart.min.js" ]; then
-        echo "Downloading Chart.js..."
-        if [ "$DOWNLOAD_TOOL" = "wget" ]; then
-            wget -q --show-progress https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js -O chart.min.js 2>/dev/null || wget -q https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js -O chart.min.js
-        else
-            curl -# -L https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js -o chart.min.js
-        fi
-        echo -e "${GREEN}Chart.js downloaded successfully${NC}"
-    else
-        echo "Chart.js already exists, skipping download"
-    fi
-    
-    cd ../../..
-fi
 
 echo ""
 echo -e "${BLUE}Building Rust MCP Server...${NC}"
@@ -96,12 +70,8 @@ echo "Quick Start:"
 echo "  ./rust-mcp-server                    # Start the MCP server with default settings"
 echo "  ./rust-mcp-server --webui-port 8080  # Start with custom WebUI port"
 echo ""
-echo "Testing with llama.cpp:"
-echo "  # Start this server first"
-echo "  ./rust-mcp-server --mcp-transport http --mcp-port 8080"
-echo ""
-echo "  # Then start llama-server with MCP config:"
-echo "  llama-server -m your-model.gguf --mcp-config-url http://localhost:8080/config"
+echo "MCP clients connect over streamable HTTP (single endpoint):"
+echo "  http://localhost:3344/mcp              # Default MCP port"
 echo ""
 echo "Help:"
 echo "  ./rust-mcp-server --help             # Show all available options"

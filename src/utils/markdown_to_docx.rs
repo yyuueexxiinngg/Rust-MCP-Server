@@ -1,0 +1,886 @@
+//! Markdown to DOCX converter.
+//!
+//! Provides pure-Rust markdown parsing for DOCX generation.
+//! Supports: headings (ATX and setext), inline formatting, lists, tables,
+//! code blocks, blockquotes, horizontal rules, task lists, and LaTeX blocks.
+
+pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentChild> {
+    use docx_rs::*;
+
+    let mut children: Vec<DocumentChild> = Vec::new();
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        if trimmed.starts_with("```") {
+            i += 1;
+            let mut code_lines: Vec<String> = Vec::new();
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                code_lines.push(lines[i].to_string());
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            for cl in &code_lines {
+                let run = Run::new()
+                    .add_text(cl)
+                    .fonts(RunFonts::new().ascii("Courier New").hi_ansi("Courier New"))
+                    .size(20);
+                let mut para = Paragraph::new().add_run(run);
+                para.property = para
+                    .property
+                    .shading(Shading::new().fill("F0F0F0").shd_type(ShdType::Clear));
+                para.property = para.property.line_spacing(
+                    LineSpacing::new()
+                        .line_rule(LineSpacingType::Auto)
+                        .line(240),
+                );
+                children.push(DocumentChild::Paragraph(Box::new(para)));
+            }
+            continue;
+        }
+
+        // Setext headings: text followed by === (h1) or --- (h2)
+        if i + 1 < lines.len() {
+            let next_trimmed = lines[i + 1].trim();
+            let is_hr_only =
+                trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '*' || c == '_');
+            if next_trimmed.len() >= 3
+                && next_trimmed.chars().all(|c| c == '=')
+                && !trimmed.is_empty()
+                && !is_hr_only
+            {
+                let heading_runs = parse_inline_spans(trimmed);
+                let mut para = Paragraph::new().style("Heading1");
+                for r in heading_runs {
+                    para = para.add_run(r.bold().size(36));
+                }
+                children.push(DocumentChild::Paragraph(Box::new(para)));
+                i += 2;
+                continue;
+            }
+            if next_trimmed.len() >= 3
+                && next_trimmed.chars().all(|c| c == '-')
+                && !trimmed.is_empty()
+                && !is_hr_only
+            {
+                let heading_runs = parse_inline_spans(trimmed);
+                let mut para = Paragraph::new().style("Heading2");
+                for r in heading_runs {
+                    para = para.add_run(r.bold().size(30));
+                }
+                children.push(DocumentChild::Paragraph(Box::new(para)));
+                i += 2;
+                continue;
+            }
+        }
+
+        if is_horizontal_rule(trimmed) {
+            let mut para = Paragraph::new();
+            para = para.add_run(Run::new().add_text("\u{00A0}").size(2));
+            let borders = ParagraphBorders::with_empty().set(
+                ParagraphBorder::new(ParagraphBorderPosition::Bottom)
+                    .size(12)
+                    .color("CCCCCC"),
+            );
+            para.property = para.property.set_borders(borders);
+            children.push(DocumentChild::Paragraph(Box::new(para)));
+            i += 1;
+            continue;
+        }
+
+        if let Some((level, text)) = parse_heading_md(trimmed) {
+            let style_id = match level {
+                1 => "Heading1",
+                2 => "Heading2",
+                3 => "Heading3",
+                4 => "Heading4",
+                5 => "Heading5",
+                _ => "Heading6",
+            };
+            let sizes = [36usize, 30, 26, 22, 20, 18];
+            let size = sizes[(level - 1).min(5)];
+            let heading_runs = parse_inline_spans(text);
+            let mut para = Paragraph::new().style(style_id);
+            for r in heading_runs {
+                para = para.add_run(r.bold().size(size));
+            }
+            children.push(DocumentChild::Paragraph(Box::new(para)));
+            i += 1;
+            continue;
+        }
+
+        if trimmed.starts_with(">") {
+            let mut bq_lines: Vec<(usize, String)> = Vec::new();
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if t.starts_with(">") {
+                    let (nest_level, content) = count_blockquote_nesting(t);
+                    bq_lines.push((nest_level, content));
+                    i += 1;
+                } else if t.is_empty() {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            for (nest_level, bq_line) in &bq_lines {
+                if bq_line.is_empty() {
+                    continue;
+                }
+                let runs = parse_inline_spans(bq_line);
+                let mut para = Paragraph::new();
+                for r in runs {
+                    para = para.add_run(r);
+                }
+                let base_indent = 720;
+                let nest_indent = base_indent + (*nest_level as i32 - 1) * 360;
+                para = para.indent(Some(nest_indent), None, None, None);
+                children.push(DocumentChild::Paragraph(Box::new(para)));
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("|") && trimmed.ends_with("|") {
+            let mut table_rows: Vec<Vec<String>> = Vec::new();
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if t.starts_with("|") && t.ends_with("|") {
+                    table_rows.push(parse_table_row_md(t));
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let data_rows: Vec<&Vec<String>> = table_rows
+                .iter()
+                .filter(|row| {
+                    // Filter out separator rows: every non-empty cell contains only '-', ':', or spaces,
+                    // and at least one cell contains a '-'.
+                    let is_separator = row.iter().all(|c| {
+                        let t = c.trim();
+                        t.is_empty() || t.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+                    }) && row.iter().any(|c| c.trim().contains('-'));
+                    !is_separator
+                })
+                .collect();
+            if !data_rows.is_empty() {
+                let col_count = data_rows.iter().map(|r| r.len()).max().unwrap_or(0);
+                let mut table = Table::new(vec![]);
+                for (ri, row) in data_rows.iter().enumerate() {
+                    let cells: Vec<TableCell> = row
+                        .iter()
+                        .take(col_count)
+                        .map(|cell_text| {
+                            let runs = parse_inline_spans(cell_text.trim());
+                            let mut para = Paragraph::new();
+                            for r in runs {
+                                if ri == 0 {
+                                    para = para.add_run(r.bold());
+                                } else {
+                                    para = para.add_run(r);
+                                }
+                            }
+                            TableCell::new().add_paragraph(para)
+                        })
+                        .collect();
+                    table = table.add_row(TableRow::new(cells));
+                }
+                children.push(DocumentChild::Table(Box::new(table)));
+                children.push(DocumentChild::Paragraph(Box::new(Paragraph::new())));
+            }
+            continue;
+        }
+
+        if let Some((indent, text)) = parse_unordered_list_md(trimmed) {
+            let runs = parse_inline_spans(text);
+            let mut para = Paragraph::new();
+            let bullets = ["\u{2022} ", "\u{25E6} ", "\u{25AA} "];
+            let bullet = bullets[indent.min(2) % 3];
+            para = para.add_run(Run::new().add_text(bullet));
+            for r in runs {
+                para = para.add_run(r);
+            }
+            let left = 720 + (indent as i32) * 360;
+            para = para.indent(
+                Some(left),
+                Some(SpecialIndentType::Hanging(360)),
+                None,
+                None,
+            );
+            children.push(DocumentChild::Paragraph(Box::new(para)));
+            i += 1;
+            continue;
+        }
+
+        if let Some((indent, text)) = parse_ordered_list_md(trimmed) {
+            let dot_pos = text.find('.').unwrap_or(0);
+            let number = &text[..dot_pos];
+            let rest = text[dot_pos + 1..].trim();
+            let runs = parse_inline_spans(rest);
+            let mut para = Paragraph::new();
+            para = para.add_run(Run::new().add_text(format!("{}. ", number)));
+            for r in runs {
+                para = para.add_run(r);
+            }
+            let left = 720 + (indent as i32) * 360;
+            para = para.indent(
+                Some(left),
+                Some(SpecialIndentType::Hanging(360)),
+                None,
+                None,
+            );
+            children.push(DocumentChild::Paragraph(Box::new(para)));
+            i += 1;
+            continue;
+        }
+
+        if let Some((nest, checked, text)) = parse_task_list_md(trimmed) {
+            let runs = parse_inline_spans(text);
+            let mut para = Paragraph::new();
+            let checkbox = if checked { "\u{2611} " } else { "\u{2610} " };
+            para = para.add_run(Run::new().add_text(checkbox));
+            for r in runs {
+                para = para.add_run(r);
+            }
+            let indent = 720 + nest as i32 * 360;
+            para = para.indent(
+                Some(indent),
+                Some(SpecialIndentType::Hanging(360)),
+                None,
+                None,
+            );
+            children.push(DocumentChild::Paragraph(Box::new(para)));
+            i += 1;
+            continue;
+        }
+
+        if trimmed.starts_with("$$") {
+            let mut latex_lines: Vec<String> = Vec::new();
+            if trimmed.ends_with("$$") && trimmed.len() > 2 {
+                // Single-line LaTeX block
+                let inner = trimmed
+                    .strip_prefix("$$")
+                    .unwrap()
+                    .strip_suffix("$$")
+                    .unwrap();
+                if !inner.is_empty() {
+                    latex_lines.push(inner.to_string());
+                }
+                i += 1;
+            } else {
+                // Multi-line LaTeX block
+                i += 1;
+                while i < lines.len() {
+                    let t = lines[i].trim();
+                    if t.ends_with("$$") {
+                        let stripped = t.strip_suffix("$$").unwrap();
+                        if !stripped.is_empty() {
+                            latex_lines.push(stripped.trim().to_string());
+                        }
+                        i += 1;
+                        break;
+                    }
+                    latex_lines.push(lines[i].to_string());
+                    i += 1;
+                }
+            }
+            for ll in &latex_lines {
+                let run = Run::new()
+                    .add_text(ll)
+                    .fonts(RunFonts::new().ascii("Courier New").hi_ansi("Courier New"))
+                    .size(20)
+                    .italic();
+                let mut para = Paragraph::new().add_run(run);
+                para.property = para
+                    .property
+                    .shading(Shading::new().fill("FFF8E1").shd_type(ShdType::Clear));
+                children.push(DocumentChild::Paragraph(Box::new(para)));
+            }
+            if latex_lines.is_empty() {
+                let run = Run::new()
+                    .add_text(trimmed.trim_start_matches("$$").trim_end_matches("$$"))
+                    .fonts(RunFonts::new().ascii("Courier New").hi_ansi("Courier New"))
+                    .size(20)
+                    .italic();
+                let mut para = Paragraph::new().add_run(run);
+                para.property = para
+                    .property
+                    .shading(Shading::new().fill("FFF8E1").shd_type(ShdType::Clear));
+                children.push(DocumentChild::Paragraph(Box::new(para)));
+            }
+            continue;
+        }
+
+        let runs = parse_inline_spans(trimmed);
+        let mut para = Paragraph::new();
+        for r in runs {
+            para = para.add_run(r);
+        }
+        children.push(DocumentChild::Paragraph(Box::new(para)));
+        i += 1;
+    }
+
+    children
+}
+
+fn parse_heading_md(trimmed: &str) -> Option<(usize, &str)> {
+    if let Some(text) = trimmed.strip_prefix("# ") {
+        Some((1, text))
+    } else if let Some(text) = trimmed.strip_prefix("## ") {
+        Some((2, text))
+    } else if let Some(text) = trimmed.strip_prefix("### ") {
+        Some((3, text))
+    } else if let Some(text) = trimmed.strip_prefix("#### ") {
+        Some((4, text))
+    } else if let Some(text) = trimmed.strip_prefix("##### ") {
+        Some((5, text))
+    } else if let Some(text) = trimmed.strip_prefix("###### ") {
+        Some((6, text))
+    } else {
+        // Setext heading level 1: line followed by === (3+ equals)
+        // We process setext headings by peeking the next line
+        None
+    }
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let first = chars[0];
+    if first != '-' && first != '*' && first != '_' {
+        return false;
+    }
+    for &c in &chars {
+        if c != first && c != ' ' {
+            return false;
+        }
+    }
+    let count = chars.iter().filter(|&&c| c == first).count();
+    let has_spaces = chars.contains(&' ');
+    if has_spaces {
+        let count_in_groups: usize = trimmed
+            .split(' ')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().filter(|&c| c == first).count())
+            .sum();
+        count_in_groups >= 3
+    } else {
+        count >= 3
+    }
+}
+
+fn count_blockquote_nesting(trimmed: &str) -> (usize, String) {
+    let mut level = 0;
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '>' {
+            level += 1;
+            i += 1;
+            // Allow optional space after >
+            if i < chars.len() && chars[i] == ' ' {
+                i += 1;
+            }
+        } else if chars[i] == ' ' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let content = chars[i..].iter().collect::<String>();
+    (level.max(1), content)
+}
+
+fn parse_table_row_md(line: &str) -> Vec<String> {
+    let content = line
+        .strip_prefix('|')
+        .unwrap_or(line)
+        .strip_suffix('|')
+        .unwrap_or(line);
+    content.split('|').map(|s| s.to_string()).collect()
+}
+
+pub fn markdown_table_to_docx_full(markdown: &str) -> docx_rs::Table {
+    use docx_rs::*;
+
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("|---") || trimmed.is_empty() {
+            continue;
+        }
+        let cells = parse_table_row_md(trimmed);
+        if !cells.is_empty() && !cells.iter().all(|c| c.trim().is_empty()) {
+            table_rows.push(cells);
+        }
+    }
+    let data_rows: Vec<&Vec<String>> = table_rows
+        .iter()
+        .filter(|row| {
+            !row.iter()
+                .all(|c| c.trim().chars().all(|ch| matches!(ch, '-' | ' ' | ':')))
+        })
+        .collect();
+    let col_count = data_rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut table = Table::new(vec![]);
+    for (ri, row) in data_rows.iter().enumerate() {
+        let cells: Vec<TableCell> = row
+            .iter()
+            .take(col_count)
+            .map(|cell_text| {
+                let runs = parse_inline_spans(cell_text.trim());
+                let mut para = Paragraph::new();
+                for r in runs {
+                    if ri == 0 {
+                        para = para.add_run(r.bold());
+                    } else {
+                        para = para.add_run(r);
+                    }
+                }
+                TableCell::new().add_paragraph(para)
+            })
+            .collect();
+        table = table.add_row(TableRow::new(cells));
+    }
+    table
+}
+
+fn visual_indent(line: &str) -> usize {
+    line.chars()
+        .take_while(|&c| c == ' ' || c == '\t')
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn parse_unordered_list_md(trimmed: &str) -> Option<(usize, &str)> {
+    let indent = visual_indent(trimmed);
+    let remainder = &trimmed[indent..];
+    if remainder.starts_with("- ") || remainder.starts_with("* ") || remainder.starts_with("+ ") {
+        Some((indent / 2, &remainder[2..]))
+    } else {
+        None
+    }
+}
+
+fn parse_ordered_list_md(trimmed: &str) -> Option<(usize, &str)> {
+    let indent = visual_indent(trimmed);
+    let remainder = &trimmed[indent..];
+    if let Some(dot_pos) = remainder.find('.') {
+        if dot_pos > 0 && remainder[..dot_pos].chars().all(|c| c.is_ascii_digit()) {
+            return Some((indent / 2, remainder));
+        }
+    }
+    None
+}
+
+fn parse_task_list_md(trimmed: &str) -> Option<(usize, bool, &str)> {
+    let indent = visual_indent(trimmed);
+    let remainder = &trimmed[indent..];
+    let after_bullet = if let Some(t) = remainder.strip_prefix("- [ ] ") {
+        Some((false, t))
+    } else if let Some(t) = remainder.strip_prefix("- [x] ") {
+        Some((true, t))
+    } else if let Some(t) = remainder.strip_prefix("- [X] ") {
+        Some((true, t))
+    } else if let Some(t) = remainder.strip_prefix("* [ ] ") {
+        Some((false, t))
+    } else if let Some(t) = remainder.strip_prefix("* [x] ") {
+        Some((true, t))
+    } else {
+        remainder.strip_prefix("* [X] ").map(|t| (true, t))
+    };
+    after_bullet.map(|(checked, t)| (indent / 2, checked, t))
+}
+
+const MAX_INLINE_DEPTH: usize = 50;
+
+pub fn parse_inline_spans(text: &str) -> Vec<docx_rs::Run> {
+    parse_inline_spans_inner(text, 0)
+}
+
+fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
+    use docx_rs::*;
+
+    if depth > MAX_INLINE_DEPTH {
+        return vec![Run::new().add_text(text)];
+    }
+
+    let mut runs: Vec<Run> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut buf = String::new();
+
+    let flush_buf = |runs: &mut Vec<Run>, buf: &mut String| {
+        if !buf.is_empty() {
+            runs.push(Run::new().add_text(buf.clone()));
+            buf.clear();
+        }
+    };
+
+    while i < len {
+        if chars[i] == '\\' && i + 1 < len {
+            buf.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+
+        if chars[i] == '`' {
+            let mut code = String::new();
+            i += 1;
+            while i < len && chars[i] != '`' {
+                code.push(chars[i]);
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            flush_buf(&mut runs, &mut buf);
+            runs.push(
+                Run::new()
+                    .add_text(&code)
+                    .fonts(RunFonts::new().ascii("Courier New").hi_ansi("Courier New"))
+                    .highlight("lightGray")
+                    .size(20),
+            );
+            continue;
+        }
+
+        if i + 1 < len
+            && chars[i] == '~'
+            && chars[i + 1] == '~'
+            && chars.get(i + 2).is_some_and(|&c| c != ' ')
+        {
+            i += 2;
+            let inner_start = i;
+            while i + 1 < len && !(chars[i] == '~' && chars[i + 1] == '~') {
+                i += 1;
+            }
+            if i + 1 >= len {
+                buf.push_str("~~");
+                i = inner_start;
+                continue;
+            }
+            let inner: String = chars[inner_start..i].iter().collect();
+            i += 2;
+            flush_buf(&mut runs, &mut buf);
+            for r in parse_inline_spans_inner(&inner, depth + 1) {
+                runs.push(r.strike());
+            }
+            continue;
+        }
+
+        if i + 2 < len
+            && chars[i] == '*'
+            && chars[i + 1] == '*'
+            && chars[i + 2] == '*'
+            && chars.get(i + 3).is_some_and(|&c| c != ' ')
+        {
+            i += 3;
+            let inner_start = i;
+            while i + 2 < len && !(chars[i] == '*' && chars[i + 1] == '*' && chars[i + 2] == '*') {
+                i += 1;
+            }
+            if i + 2 >= len {
+                buf.push_str("***");
+                i = inner_start;
+                continue;
+            }
+            let inner: String = chars[inner_start..i].iter().collect();
+            i += 3;
+            flush_buf(&mut runs, &mut buf);
+            for r in parse_inline_spans_inner(&inner, depth + 1) {
+                runs.push(r.bold().italic());
+            }
+            continue;
+        }
+
+        if i + 1 < len
+            && chars[i] == '*'
+            && chars[i + 1] == '*'
+            && chars.get(i + 2).is_some_and(|&c| c != ' ')
+        {
+            i += 2;
+            let inner_start = i;
+            while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '*') {
+                i += 1;
+            }
+            if i + 1 >= len {
+                buf.push_str("**");
+                i = inner_start;
+                continue;
+            }
+            let inner: String = chars[inner_start..i].iter().collect();
+            i += 2;
+            flush_buf(&mut runs, &mut buf);
+            for r in parse_inline_spans_inner(&inner, depth + 1) {
+                runs.push(r.bold());
+            }
+            continue;
+        }
+
+        if chars[i] == '*'
+            && chars
+                .get(i + 1)
+                .is_some_and(|&c| c != ' ' && c != '\n' && c != '*')
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || chars[i - 1] == '('
+                || chars[i - 1] == '['
+                || chars[i - 1] == '{')
+        {
+            i += 1;
+            let inner_start = i;
+            while i < len && chars[i] != '*' {
+                i += 1;
+            }
+            if i >= len {
+                buf.push('*');
+                i = inner_start;
+                continue;
+            }
+            let inner: String = chars[inner_start..i].iter().collect();
+            if i < len {
+                i += 1;
+            }
+            flush_buf(&mut runs, &mut buf);
+            for r in parse_inline_spans_inner(&inner, depth + 1) {
+                runs.push(r.italic());
+            }
+            continue;
+        }
+
+        if i + 2 < len
+            && chars[i] == '_'
+            && chars[i + 1] == '_'
+            && chars[i + 2] == '_'
+            && chars.get(i + 3).is_some_and(|&c| c != ' ')
+        {
+            i += 3;
+            let inner_start = i;
+            while i + 2 < len && !(chars[i] == '_' && chars[i + 1] == '_' && chars[i + 2] == '_') {
+                i += 1;
+            }
+            if i + 2 >= len {
+                buf.push_str("___");
+                i = inner_start;
+                continue;
+            }
+            let inner: String = chars[inner_start..i].iter().collect();
+            i += 3;
+            flush_buf(&mut runs, &mut buf);
+            for r in parse_inline_spans_inner(&inner, depth + 1) {
+                runs.push(r.bold().italic());
+            }
+            continue;
+        }
+
+        if i + 1 < len
+            && chars[i] == '_'
+            && chars[i + 1] == '_'
+            && chars.get(i + 2).is_some_and(|&c| c != ' ')
+        {
+            i += 2;
+            let inner_start = i;
+            while i + 1 < len && !(chars[i] == '_' && chars[i + 1] == '_') {
+                i += 1;
+            }
+            if i + 1 >= len {
+                buf.push_str("__");
+                i = inner_start;
+                continue;
+            }
+            let inner: String = chars[inner_start..i].iter().collect();
+            i += 2;
+            flush_buf(&mut runs, &mut buf);
+            for r in parse_inline_spans_inner(&inner, depth + 1) {
+                runs.push(r.bold());
+            }
+            continue;
+        }
+
+        if chars[i] == '_'
+            && chars.get(i + 1).is_some_and(|&c| c.is_alphabetic())
+            && (i == 0 || !chars[i - 1].is_alphanumeric())
+        {
+            i += 1;
+            let inner_start = i;
+            while i < len && chars[i] != '_' {
+                i += 1;
+            }
+            if i >= len {
+                buf.push('_');
+                i = inner_start;
+                continue;
+            }
+            let inner: String = chars[inner_start..i].iter().collect();
+            if i < len {
+                i += 1;
+            }
+            if i >= len || !chars[i].is_alphanumeric() {
+                flush_buf(&mut runs, &mut buf);
+                for r in parse_inline_spans_inner(&inner, depth + 1) {
+                    runs.push(r.italic());
+                }
+                continue;
+            }
+            buf.push('_');
+            buf.push_str(&inner);
+            buf.push('_');
+            continue;
+        }
+
+        if chars[i] == '!' && i + 1 < len && chars[i + 1] == '[' {
+            i += 2;
+            let mut alt = String::new();
+            while i < len && chars[i] != ']' {
+                alt.push(chars[i]);
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            if i < len && chars[i] == '(' {
+                i += 1;
+                let mut url = String::new();
+                while i < len && chars[i] != ')' {
+                    url.push(chars[i]);
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+                flush_buf(&mut runs, &mut buf);
+                let label = if alt.is_empty() {
+                    format!("[Image: {}]", url)
+                } else {
+                    format!("[Image: {}]", alt)
+                };
+                runs.push(Run::new().add_text(&label).color("888888").italic());
+            } else {
+                buf.push_str("![");
+                buf.push_str(&alt);
+                buf.push(']');
+            }
+            continue;
+        }
+
+        if chars[i] == '[' {
+            i += 1;
+            let link_text_start = i;
+            let mut bracket_depth = 1;
+            while i < len && bracket_depth > 0 {
+                match chars[i] {
+                    '[' => bracket_depth += 1,
+                    ']' => bracket_depth -= 1,
+                    _ => {}
+                }
+                if bracket_depth > 0 {
+                    i += 1;
+                }
+            }
+            let link_text: String = chars[link_text_start..i].iter().collect();
+            if i < len {
+                i += 1;
+            }
+            if i < len && chars[i] == '(' {
+                i += 1;
+                let mut url = String::new();
+                while i < len && chars[i] != ')' {
+                    url.push(chars[i]);
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+                flush_buf(&mut runs, &mut buf);
+                let inner_runs = parse_inline_spans_inner(&link_text, depth + 1);
+                for r in inner_runs {
+                    runs.push(r.underline("single").color("0563C1"));
+                }
+            } else if i < len && chars[i] == '[' {
+                let inner_runs = parse_inline_spans_inner(&link_text, depth + 1);
+                for r in inner_runs {
+                    runs.push(r);
+                }
+            } else {
+                buf.push('[');
+                buf.push_str(&link_text);
+                if i < len && chars[i] == ']' {
+                    buf.push(']');
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if chars[i] == '$' && chars.get(i + 1).is_some_and(|&c| c != ' ' && c != '\n') {
+            // Check if this is a LaTeX inline formula: $...$ with a closing $
+            let start = i;
+            i += 1;
+            let mut formula = String::new();
+            let mut found_closing = false;
+            while i < len {
+                if chars[i] == '$' {
+                    found_closing = true;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    break; // don't cross line boundaries
+                }
+                formula.push(chars[i]);
+                i += 1;
+            }
+            if found_closing
+                && !formula.is_empty()
+                && !formula.chars().next().unwrap_or('\0').is_ascii_digit()
+            {
+                if i < len {
+                    i += 1; // skip closing $
+                }
+                flush_buf(&mut runs, &mut buf);
+                runs.push(
+                    Run::new()
+                        .add_text(&formula)
+                        .fonts(RunFonts::new().ascii("Courier New").hi_ansi("Courier New"))
+                        .italic()
+                        .highlight("lightGray"),
+                );
+            } else {
+                // Not a valid formula; treat $ as literal text
+                i = start + 1;
+                buf.push('$');
+                for c in formula.chars() {
+                    buf.push(c);
+                }
+                if found_closing {
+                    buf.push('$');
+                }
+            }
+            continue;
+        }
+
+        buf.push(chars[i]);
+        i += 1;
+    }
+
+    flush_buf(&mut runs, &mut buf);
+
+    if runs.is_empty() {
+        runs.push(Run::new().add_text(""));
+    }
+
+    runs
+}

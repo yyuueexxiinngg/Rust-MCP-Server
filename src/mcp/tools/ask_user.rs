@@ -1,8 +1,9 @@
+use crate::tool_err;
+use rmcp::elicit_safe;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use rmcp::schemars::JsonSchema;
-use rmcp::service::{RequestContext, RoleServer};
-use rmcp::{ErrorData as McpError, elicit_safe};
+use rmcp::service::{ElicitationError, RequestContext, RoleServer};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -22,7 +23,9 @@ pub struct AskUserParams {
     pub options: Option<Vec<String>>,
     #[schemars(description = "Timeout in seconds (default: 120, max: 600)")]
     pub timeout_sec: Option<u64>,
-    #[schemars(description = "Timeout in seconds (alias for timeout_sec, default: 120)")]
+    /// **Deprecated since 0.4.0**: Use `timeout_sec` instead.
+    #[deprecated(since = "0.4.0", note = "Use timeout_sec instead")]
+    #[schemars(description = "Timeout in seconds (legacy alias for timeout_sec, default: 120)")]
     pub timeout: Option<u64>,
     #[schemars(description = "Default value returned when user does not respond")]
     pub default_value: Option<String>,
@@ -35,35 +38,35 @@ struct AskUserOutput {
     selected_option: Option<String>,
 }
 
+#[allow(deprecated)]
 pub async fn ask_user(
     params: Parameters<AskUserParams>,
     context: RequestContext<RoleServer>,
-) -> Result<CallToolResult, McpError> {
+) -> Result<CallToolResult, String> {
     let p = params.0;
     let question = p.question.trim().to_string();
     if question.is_empty() {
-        return Ok(CallToolResult::error(vec![rmcp::model::Content::text(
-            "Question must not be empty".to_string(),
-        )]));
+        return Ok(CallToolResult::error(vec![
+            rmcp::model::ContentBlock::text("Question must not be empty".to_string()),
+        ]));
     }
     if question.len() > 1000 {
-        return Ok(CallToolResult::error(vec![rmcp::model::Content::text(
-            "Question must be 1000 characters or fewer".to_string(),
-        )]));
+        return Ok(CallToolResult::error(vec![
+            rmcp::model::ContentBlock::text(
+                "Question must be 1000 characters or fewer".to_string(),
+            ),
+        ]));
     }
 
     let options = p.options.map(|opts| {
-        opts
-            .into_iter()
+        opts.into_iter()
             .filter(|o| !o.trim().is_empty())
             .take(10)
             .collect::<Vec<_>>()
     });
 
-    let timeout_sec = p.timeout
-        .or(p.timeout_sec)
-        .unwrap_or(120)
-        .min(600);
+    // Prefer timeout_sec; fall back to the deprecated timeout alias for backward compatibility.
+    let timeout_sec = p.timeout_sec.or(p.timeout).unwrap_or(120).clamp(5, 600);
     let default_value = p.default_value.clone();
 
     let prompt = if let Some(ref options) = options {
@@ -100,11 +103,11 @@ pub async fn ask_user(
                 response: user_response.response,
                 selected_option,
             };
-            let json =
-                serde_json::to_string_pretty(&output).map_err(|e| McpError::internal_error(format!("Failed to serialize response: {}", e), None))?;
-            Ok(CallToolResult::success(vec![rmcp::model::Content::text(
-                json,
-            )]))
+            let json = serde_json::to_string_pretty(&output)
+                .map_err(|e| tool_err!("serialize response", e))?;
+            Ok(CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text(json),
+            ]))
         }
         Ok(Ok(None)) => {
             if let Some(ref dv) = default_value {
@@ -114,17 +117,26 @@ pub async fn ask_user(
                     selected_option: None,
                 };
                 let json = serde_json::to_string_pretty(&output)
-                    .map_err(|e| McpError::internal_error(format!("Failed to serialize response: {}", e), None))?;
-                Ok(CallToolResult::success(vec![rmcp::model::Content::text(json)]))
+                    .map_err(|e| tool_err!("serialize response", e))?;
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(json),
+                ]))
             } else {
-                Ok(CallToolResult::error(vec![rmcp::model::Content::text(
-                    "User did not provide a response".to_string(),
-                )]))
+                Ok(CallToolResult::error(vec![
+                    rmcp::model::ContentBlock::text("User did not provide a response".to_string()),
+                ]))
             }
         }
-        Ok(Err(e)) => Ok(CallToolResult::error(vec![rmcp::model::Content::text(
-            format!("Elicitation failed: {}", e),
-        )])),
+        Ok(Err(e)) => {
+            let message = if matches!(e, ElicitationError::CapabilityNotSupported) {
+                "Elicitation is unavailable: the current client did not declare the MCP elicitation.form capability. AskUser requires client elicitation support; use regular tools or connect with a client that supports elicitation.".to_string()
+            } else {
+                format!("Elicitation failed: {}", e)
+            };
+            Ok(CallToolResult::error(vec![
+                rmcp::model::ContentBlock::text(message),
+            ]))
+        }
         Err(_elapsed) => {
             if let Some(ref dv) = default_value {
                 let output = AskUserOutput {
@@ -133,12 +145,17 @@ pub async fn ask_user(
                     selected_option: None,
                 };
                 let json = serde_json::to_string_pretty(&output)
-                    .map_err(|e| McpError::internal_error(format!("Failed to serialize response: {}", e), None))?;
-                Ok(CallToolResult::success(vec![rmcp::model::Content::text(json)]))
+                    .map_err(|e| tool_err!("serialize response", e))?;
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(json),
+                ]))
             } else {
-                Ok(CallToolResult::error(vec![rmcp::model::Content::text(
-                    format!("Request timed out after {} seconds", timeout_sec),
-                )]))
+                Ok(CallToolResult::error(vec![
+                    rmcp::model::ContentBlock::text(format!(
+                        "Request timed out after {} seconds",
+                        timeout_sec
+                    )),
+                ]))
             }
         }
     }
@@ -149,17 +166,23 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn test_ask_user_params_deserialization() {
-        let json = r#"{"question": "What is your name?", "options": ["Alice", "Bob"], "timeout_sec": 60}"#;
+        let json =
+            r#"{"question": "What is your name?", "options": ["Alice", "Bob"], "timeout_sec": 60}"#;
         let params: AskUserParams = serde_json::from_str(json).unwrap();
         assert_eq!(params.question, "What is your name?");
-        assert_eq!(params.options, Some(vec!["Alice".to_string(), "Bob".to_string()]));
+        assert_eq!(
+            params.options,
+            Some(vec!["Alice".to_string(), "Bob".to_string()])
+        );
         assert_eq!(params.timeout_sec, Some(60));
         assert!(params.timeout.is_none());
         assert!(params.default_value.is_none());
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_ask_user_params_with_default() {
         let json = r#"{"question": "OK?", "timeout": 30, "default_value": "yes"}"#;
         let params: AskUserParams = serde_json::from_str(json).unwrap();

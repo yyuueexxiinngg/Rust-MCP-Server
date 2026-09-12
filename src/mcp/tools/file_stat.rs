@@ -1,5 +1,6 @@
 use crate::utils::file_utils::{
-    format_datetime, format_file_size, get_file_extension, get_text_file_info, resolve_path, strip_unc_prefix,
+    format_datetime, format_file_size, get_file_extension, get_text_file_info,
+    is_probably_text_file, is_text_file, resolve_path, strip_unc_prefix,
 };
 use crate::utils::office_converter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -14,7 +15,9 @@ pub struct FileStatParams {
     #[schemars(description = "Paths to files or directories (supports multiple paths)")]
     pub paths: Vec<String>,
     /// "full" (default) or "exist" (only check existence and type). Full mode additionally returns office document stats for DOCX/PPTX/PDF/XLSX.
-    #[schemars(description = "Mode: \"full\" (default, returns full metadata including document_stats for office files) or \"exist\" (only check existence and type)")]
+    #[schemars(
+        description = "Mode: \"full\" (default, returns full metadata including document_stats for office files) or \"exist\" (only check existence and type)"
+    )]
     pub mode: Option<String>,
 }
 
@@ -85,7 +88,9 @@ pub async fn file_stat(
     }
 
     let json = serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?;
-    Ok(CallToolResult::success(vec![rmcp::model::Content::text(json)]))
+    Ok(CallToolResult::success(vec![
+        rmcp::model::ContentBlock::text(json),
+    ]))
 }
 
 async fn stat_single_path(path_str: &str, working_dir: &Path) -> FileStatResult {
@@ -122,7 +127,10 @@ async fn stat_single_path(path_str: &str, working_dir: &Path) -> FileStatResult 
 
     // Check for broken symlinks: symlink_metadata succeeds even if target is missing
     let symlink_meta = tokio::fs::symlink_metadata(&canonical_path).await.ok();
-    let is_broken_symlink = symlink_meta.as_ref().map(|m| m.is_symlink()).unwrap_or(false);
+    let is_broken_symlink = symlink_meta
+        .as_ref()
+        .map(|m| m.is_symlink())
+        .unwrap_or(false);
 
     if !canonical_path.exists() && !is_broken_symlink {
         return FileStatResult {
@@ -192,7 +200,11 @@ async fn stat_single_path(path_str: &str, working_dir: &Path) -> FileStatResult 
         Some("symlink".to_string())
     } else if final_metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
         Some("directory".to_string())
-    } else if final_metadata.as_ref().map(|m| m.is_file()).unwrap_or(false) {
+    } else if final_metadata
+        .as_ref()
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
         Some("file".to_string())
     } else {
         Some("unknown".to_string())
@@ -242,24 +254,38 @@ async fn stat_single_path(path_str: &str, working_dir: &Path) -> FileStatResult 
         .and_then(|m| m.accessed().ok())
         .map(format_datetime);
 
-    // Text file info
-    let (is_text, char_count, line_count, encoding) =
-        if file_type.as_deref() == Some("file") {
+    // Text file info (known text extensions; unknown extensions fall back to a
+    // bounded content sniff so extension-less text files are not misreported)
+    let (is_text, char_count, line_count, encoding) = if file_type.as_deref() == Some("file") {
+        if is_text_file(&canonical_path) || is_probably_text_file(&canonical_path) {
             match get_text_file_info(&canonical_path).await {
-                Some(info) => (Some(true), Some(info.char_count), Some(info.line_count), Some("utf-8".to_string())),
+                Some(info) => (
+                    Some(true),
+                    Some(info.char_count),
+                    Some(info.line_count),
+                    Some("utf-8".to_string()),
+                ),
                 None => (Some(false), None, None, None),
             }
         } else {
-            (None, None, None, None)
-        };
+            (Some(false), None, None, None)
+        }
+    } else {
+        (None, None, None, None)
+    };
 
     // Office document stats (for docx, pptx, xlsx, pdf files)
     let document_stats = if file_type.as_deref() == Some("file") {
         if let Some(ext) = get_file_extension(&canonical_path) {
             let ext_lower = ext.to_lowercase();
-            if matches!(ext_lower.as_str(), "docx" | "doc" | "pptx" | "ppt" | "pdf" | "xlsx" | "xls") {
+            if matches!(
+                ext_lower.as_str(),
+                "docx" | "doc" | "pptx" | "ppt" | "pdf" | "xlsx" | "xls"
+            ) {
                 match tokio::fs::read(&canonical_path).await {
-                    Ok(data) => Some(office_converter::get_office_document_stats(&data, &ext_lower)),
+                    Ok(data) => Some(office_converter::get_office_document_stats(
+                        &data, &ext_lower,
+                    )),
                     Err(_) => None,
                 }
             } else {
@@ -299,10 +325,15 @@ async fn stat_single_path(path_str: &str, working_dir: &Path) -> FileStatResult 
 
 async fn stat_single_path_exist(path_str: &str, working_dir: &Path) -> FileStatExistResult {
     let path = Path::new(path_str);
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        working_dir.join(path)
+    let resolved = match resolve_path(path, working_dir) {
+        Ok(p) => p,
+        Err(_) => {
+            return FileStatExistResult {
+                path: path_str.to_string(),
+                exists: false,
+                file_type: "none".to_string(),
+            };
+        }
     };
 
     let metadata = tokio::fs::symlink_metadata(&resolved).await.ok();
@@ -357,6 +388,71 @@ mod tests {
                 assert!(text.text.contains("char_count"));
                 assert!(text.text.contains("line_count"));
                 assert!(!text.text.contains("\\\\?\\"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_file_stat_unknown_extension_sniffed_as_text() {
+        // P2-6: extension-less / unknown-extension text must be sniffed.
+        let temp_dir = TempDir::new().unwrap();
+        let dat_path = temp_dir.path().join("plain.dat");
+        fs::write(&dat_path, "abc\ndef").unwrap();
+        let noext_path = temp_dir.path().join("plain-noext");
+        fs::write(&noext_path, "abc\ndef").unwrap();
+
+        for path in [&dat_path, &noext_path] {
+            let params = FileStatParams {
+                paths: vec![path.to_string_lossy().to_string()],
+                mode: None,
+            };
+
+            let result = file_stat(Parameters(params), temp_dir.path()).await;
+            assert!(result.is_ok());
+            if let Ok(ref call_result) = result {
+                if let Some(text) = call_result.content.first().and_then(|c| c.as_text()) {
+                    assert!(
+                        text.text.contains("\"is_text\": true"),
+                        "path {}: {}",
+                        path.display(),
+                        text.text
+                    );
+                    assert!(
+                        text.text.contains("\"char_count\": 7"),
+                        "got: {}",
+                        text.text
+                    );
+                    assert!(
+                        text.text.contains("\"line_count\": 2"),
+                        "got: {}",
+                        text.text
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_file_stat_binary_unknown_extension_not_text() {
+        let temp_dir = TempDir::new().unwrap();
+        let bin_path = temp_dir.path().join("payload.dat");
+        fs::write(&bin_path, [0x00u8, 0x01, 0x02, 0xFF]).unwrap();
+
+        let params = FileStatParams {
+            paths: vec![bin_path.to_string_lossy().to_string()],
+            mode: None,
+        };
+
+        let result = file_stat(Parameters(params), temp_dir.path()).await;
+        assert!(result.is_ok());
+
+        if let Ok(ref call_result) = result {
+            if let Some(text) = call_result.content.first().and_then(|c| c.as_text()) {
+                assert!(
+                    text.text.contains("\"is_text\": false"),
+                    "got: {}",
+                    text.text
+                );
             }
         }
     }

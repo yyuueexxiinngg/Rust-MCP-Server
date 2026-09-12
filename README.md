@@ -34,22 +34,23 @@ Rust MCP Server is a high-performance [Model Context Protocol (MCP)](https://mod
 ## Features
 
 ### Core Features
-- **21 Built-in Tools**: File operations, office document support (.docx, .pptx, .xlsx, .pdf, .ipynb), PDF page-to-image rendering via pdfium-render (pre-bundled PDFium library, auto-downloaded on build), HTTP requests, git operations, Python execution, clipboard, archive, diff, note storage, task management, web search, notebook editing, command monitoring, and more
+- **21 Built-in Tools**: File operations, Office document support via a dedicated `Office` tool (.docx, .pptx, .xlsx, .pdf, .ipynb), PDF page-to-image rendering via pdfium-render (pre-bundled PDFium library, auto-downloaded on build), HTTP requests, full Git operations on a built-in libgit2 engine (read/write/network, no system git required), Python execution, archive, diff, note storage, task management, web search, notebook editing, command monitoring, and more
 - **Tool Presets**: 6 built-in presets (minimal, coding, data_analysis, system_admin, research, full_power) for one-click tool configuration
 - **System Prompt**: Custom instructions appended to MCP `initialize` response via `--system-prompt` or WebUI
 - **WebUI Control Panel**: Cyberpunk AI Command Center theme with glassmorphism HUD, animated background, terminal log stream, and 3D card tilt effects
 - **Real-time Updates**: SSE-based live status updates in WebUI
 - **System Metrics**: Real-time CPU, memory, and load monitoring via HUD and `/api/system-metrics` endpoint
-- **Multi-Transport Support**: HTTP (default, JSON response) and SSE (stream response) transports
+- **Streamable HTTP Transport**: the only transport; stateless + JSON responses; the legacy SSE transport was removed in 0.5.0
 - **Concurrency Control**: Configurable max concurrent tool calls
 - **Internationalization**: Support for English and Chinese
 
 ### Security Features
-- **Working Directory Restriction**: Write operations restricted to configured directory; read-only tools can access any path
+- **Working Directory Restriction**: Write operations restricted to configured directory; read-only tools can access any path (intentional design for system-level code analysis)
 - **Dangerous Command Blacklist**: 20 configurable dangerous command patterns
-- **Command Injection Detection**: Automatic detection of suspicious characters
-- **Two-Step Confirmation**: Dangerous commands require user confirmation
+- **Script Execution Heuristics**: Flags script-file wrappers and evasion forms
+- **Two-Step Confirmation**: Dangerous and script-like commands require user confirmation
 - **Audit Logging**: All command executions are logged
+- **Injection-Pattern Detection Removed**: Shell operators (`;`, `|`, `&`, command substitution, redirection) no longer trigger confirmation — an accepted design trade-off
 
 ### Available Tools
 
@@ -59,7 +60,7 @@ The following read-only tools are **not** restricted to the working directory:
 | Tool | Description | Dangerous |
 |------|-------------|-----------|
 | `Glob` | List directory contents with enhanced filtering (max depth 10). Supports multi-pattern glob/regex matching, exclude patterns, file size/time filters. | No |
-| `Read` | Read files with mode system: `auto`/`text`/`media` for generic files, `doc_text`/`doc_with_images`/`doc_images` for DOC/DOCX, `ppt_text`/`ppt_images` for PPT/PPTX (with native Rust fallback when LibreOffice unavailable), `pdf_text`/`pdf_images` for PDF. Image modes return base64-encoded image content for vision models (e.g., llama.cpp). Supports image_dpi, image_format. Recommendation: use FileStat first. | No |
+| `Read` | Read a text file or image. Modes: `auto`/`text`/`media`. Media mode returns base64-encoded image content for vision models (e.g., llama.cpp): BMP/TIFF/ICO are auto-converted to PNG when decodable (SVG/AVIF/HEIC return conversion guidance), single images over 8 MB are rejected with guidance, and meta carries `delivered_format`/`converted_from`/`hint`. Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) are handled by the `Office` tool. | No |
 | `Grep` | Search pattern in files with enhanced filtering. Regex, whole-word, multiline, office document search. | No |
 | `FileStat` | Get metadata for files/directories. mode="exist" for lightweight existence check. Full mode returns `document_stats` for office files (DOCX/PPTX/PDF/XLSX) with page/slide/sheet count, embedded image count, and text char count. | No |
 
@@ -68,23 +69,22 @@ The following write operations are **restricted** to the working directory:
 
 | Tool | Description | Security Check |
 |------|-------------|----------------|
-| `Edit` | Multi-mode editing: string_replace, line_replace, insert, delete, patch. Complex office modes: office_insert, office_replace, office_delete, office_insert_image, office_format, office_insert_table. PDF modes: pdf_delete_page, pdf_insert_image, pdf_insert_text, pdf_replace_text. Supports .doc/.docx/.ppt/.pptx/.xls/.xlsx. | Working directory check |
-| `Write` | Write content to files. Supports creating .docx (office_markdown), .xlsx (office_csv), .pdf (office_markdown), .ipynb files. | Working directory check |
-| `FileOps` | Copy, move, delete, or rename files. dry_run preview, conflict_resolution. | Working directory check |
+| `Edit` | Multi-mode text editing: string_replace, line_replace, insert, delete, patch (1-based line numbers). Office document editing (DOCX/PPTX/XLSX/PDF) is handled by the `Office` tool. | Working directory check |
+| `Write` | Write text files (mode: new/overwrite/append). Creating Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) is handled by the `Office` tool; writing text to office extensions is refused with migration guidance. | Working directory check |
+| `FileOps` | Copy, move, delete, or rename files and directories. dry_run preview, conflict_resolution. | Working directory check |
 
 #### System & Network Tools
 | Tool | Description | Default Status |
 |------|-------------|----------------|
 | `Bash` | Execute shell commands with working_dir, stdin, async_mode. Use Monitor for async. | Disabled |
 | `SystemInfo` | Get system information with sections parameter (includes processes). | Disabled |
-| `Git` | Run git commands (status, diff, log, branch, show) with path and max_count. | Enabled |
+| `Git` | Run git commands (status, diff, log, show, branch, tag, blame, init, add, commit, config, checkout, merge, reset, stash, remote, clone, fetch, pull, push) on a built-in libgit2 engine — no system git install required (`engine=auto|libgit2|system`). Reads are enabled; write and network actions are opt-in (`--git-allow-write` / `--git-allow-network`; https + local paths only, SSRF-checked, optional `git_allowed_hosts` allow-list). | Enabled (read) |
 | `ExecutePython` | Execute Python code. All standard library modules available. Filesystem toggle. | Enabled |
 
 #### Utility Tools
 | Tool | Description |
 |------|-------------|
-| `Clipboard` | Read/write system clipboard (text and images) |
-| `Archive` | Create, extract, list, append ZIP archives with deflate/zstd compression and AES-256 password encryption |
+| `Archive` | Create, extract, list, or append archives: ZIP (deflate/zstd/bzip2 + AES-256), tar family (tar/tar.gz/tgz/tar.zst/tar.xz/tar.bz2), single-stream (gz/xz/bz2/zst), and 7z (LZMA2 + AES-256, no append); non-UTF-8 ZIP names are decoded (UTF-8 → GBK → CP437) |
 | `Diff` | Compare text, files, or directories. ignore_blank_lines, multiple output formats |
 | `NoteStorage` | AI short-term memory scratchpad with export/import (auto-clears after 30min) |
 
@@ -92,13 +92,14 @@ The following write operations are **restricted** to the working directory:
 | Tool | Description | Default Status |
 |------|-------------|----------------|
 | `Task` | Unified task management (create/list/get/update/delete via operation parameter) | Disabled |
-| `WebSearch` | Search the web with region/language filters | Enabled |
-| `WebFetch` | Fetch URL content with extract_mode (text/html/markdown) | Enabled |
-| `AskUser` | Prompt user for input or confirmation with timeout and default_value | Enabled |
+| `WebSearch` | Search the web through a configurable backend — `duckduckgo` (default; region/language filters apply to this backend only) or `moonshot` (remote API, falling back to DuckDuckGo on any failure); results are short snippets with a citation note, the response names the backend that served them, and errors are classified (timeout/network/authentication/other) | Enabled |
+| `WebFetch` | Fetch a public http/https URL with extract_mode (text/html/markdown); `text/plain`/`text/markdown` bodies are returned verbatim, other pages yield their main article text (whole-page fallback above 8 MB or when no article is found); redirects (301/302/303/307/308) are followed for up to 5 hops with every hop re-validated and re-pinned (private/loopback/non-http(s) targets are still refused) | Enabled |
+| `AskUser` | Prompt user for input or confirmation with timeout and default_value; requires client MCP elicitation support | Disabled |
 
 #### Office & Monitoring Tools
 | Tool | Description | Default Status |
 |------|-------------|----------------|
+| `Office` | Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) with 22 operations; DOCX structured content and deep formatting, PPTX elements plus package-level slide editing (add/move/notes/delete), `read_mode=outline` structure indices, and DOCX merging; read paths are unrestricted, create/edit paths are restricted, and creation refuses to overwrite | Disabled |
 | `NotebookEdit` | Read, write, and edit Jupyter .ipynb notebook files | Enabled |
 | `Monitor` | Monitor long-running Bash commands (stream, wait, signal) | Enabled |
 
@@ -126,6 +127,8 @@ cd Rust-MCP-Server
 # Or build manually with cargo
 cargo build --release
 ```
+
+> **Note**: ARM64 builds (Apple Silicon / ARM64 Linux) are fully supported. The `build.rs` script automatically downloads the correct PDFium binary for your architecture, with SHA256 verification and native Rust `.tgz` extraction fallback.
 
 ### Asset Dependencies
 
@@ -188,9 +191,6 @@ cargo +nightly build -Z build-std=std,panic_abort --target x86_64-win7-windows-m
 # Start with custom WebUI port
 ./rust-mcp-server --webui-port 8080
 
-# Start with SSE transport
-./rust-mcp-server --mcp-transport sse --mcp-port 9000
-
 # Enable dangerous commands (by ID)
 ./rust-mcp-server --allow-dangerous-commands 1,2
 
@@ -205,6 +205,8 @@ Once started, open your browser:
 http://127.0.0.1:2233
 ```
 
+> **Browser requirement:** the WebUI requires a modern browser with ES2020 support (Chrome 79+ / Edge 79+). On Windows 7, please use a recent Chromium-based browser; older browsers (e.g. IE11) will only show an upgrade prompt instead of the interface.
+
 ## Configuration
 
 ### Command Line Options
@@ -213,7 +215,6 @@ http://127.0.0.1:2233
 |--------|---------------------|---------|-------------|
 | `--webui-host` | `MCP_WEBUI_HOST` | `127.0.0.1` | WebUI listening address |
 | `--webui-port` | `MCP_WEBUI_PORT` | `2233` | WebUI listening port |
-| `--mcp-transport` | `MCP_TRANSPORT` | `http` | Transport: `http` or `sse` |
 | `--mcp-host` | `MCP_HOST` | `127.0.0.1` | MCP service address |
 | `--mcp-port` | `MCP_PORT` | `3344` | MCP service port |
 | `--max-concurrency` | `MCP_MAX_CONCURRENCY` | `10` | Max concurrent calls |
@@ -226,13 +227,28 @@ http://127.0.0.1:2233
 | `--disable-webui` | - | - | Disable WebUI panel |
 | `--allowed-hosts` | `MCP_ALLOWED_HOSTS` | - | Custom allowed Host headers (comma-separated) |
 | `--disable-allowed-hosts` | `MCP_DISABLE_ALLOWED_HOSTS` | - | Disable DNS rebinding protection (not recommended for public) |
+| `--webui-token` | `MCP_WEBUI_TOKEN` | - | Bearer token for protecting mutating WebUI endpoints |
+| `--custom-shell-enabled` | `MCP_CUSTOM_SHELL_ENABLED` | - | Allow `Bash` tool to use custom `shell_path` / `shell_arg` |
+| `--web-search-provider` | `MCP_WEB_SEARCH_PROVIDER` | `duckduckgo` | Web search backend: `duckduckgo` (default, no API key) or `moonshot` (remote API, falls back to DuckDuckGo on failure) |
+| `--moonshot-search-url` | `MCP_MOONSHOT_SEARCH_URL` | - | Full URL of a Moonshot-compatible search endpoint (POST `{"text_query": ...}` with Bearer auth) |
+| `--moonshot-api-key` | `MCP_MOONSHOT_API_KEY` | - | Moonshot API key (sensitive: never written to `config.json`, never logged, never echoed) |
+
+**Configuration Persistence:**
+The server loads configuration from multiple sources with the following priority (highest to lowest):
+
+1. **CLI arguments** — explicitly provided flags always take precedence
+2. **`config.json`** in the executable directory — loaded if present, but only fields explicitly present in the file override lower-priority sources
+3. **Environment variables** — used when neither CLI nor config.json provides a value
+4. **Built-in defaults** — lowest priority
+
+Runtime changes made via the WebUI or API are persisted to `config.json` immediately.
 
 **Tool Presets:**
 The server starts with the `minimal` preset by default. Use `--preset <name>` to choose a different preset, or `--preset none` to skip auto-applying.
-- **minimal** (9 tools): Safe read-only tools + sandboxed Python
-- **coding** (20 tools): Development-focused, includes file editing, task management, and command execution
+- **minimal** (8 tools): Safe read-only tools + sandboxed Python
+- **coding** (19 tools): Development-focused, includes file editing, task management, and command execution
 - **data_analysis** (15 tools): Data analysis, includes Python, diff, archive, and web tools
-- **system_admin** (20 tools): System administration, includes system info, processes, commands, and file operations
+- **system_admin** (18 tools): System administration, includes system info, processes, commands, and file operations
 - **research** (10 tools): Research and documentation, includes web search, web fetch, and file reading
 - **full_power** (21 tools): All tools enabled
 
@@ -272,17 +288,31 @@ Enable with: `--allow-dangerous-commands 1,3,5`
 The `Bash` tool implements multiple security layers:
 
 1. **Working Directory Restriction**: Commands can only operate within the configured working directory
-2. **Dangerous Command Detection**: Blocks known dangerous commands (see list above)
-3. **Injection Pattern Detection**: Detects shell metacharacters (`;`, `|`, `&`, `` ` ``, `$`, etc.)
-4. **Two-Step Confirmation**: Suspicious commands require user confirmation via repeated call
+2. **Dangerous Command Blacklist**: Blocks known dangerous commands (see list above)
+3. **Script Execution Heuristics**: Flags interpreter/script-file wrappers (e.g. `sh evil.sh`, `cmd /C evil.bat`, `source file`, `. file`, commands starting with backticks) and evasion forms (bare tabs, wide Unicode whitespace, `$IFS`)
+4. **Two-Step Confirmation**: Commands hitting the blacklist or heuristics require user confirmation via repeated call
 5. **Audit Logging**: All commands are logged with timestamp and result
+
+Command injection pattern detection (shell metacharacters such as `;`, `|`, `&`, backticks, `$`) has been **removed by design** — commands containing these operators generally execute directly without confirmation. Also, the blacklist is mostly anchored on the leading prefix (a few pure-substring patterns, such as the fork bomb, are not position-limited), so a dangerous primitive **not in first position** (e.g. `echo ok; rm -rf /`) is not caught by it; mitigations remain: [AUDIT] logging for every command, Bash disabled by default, and WebUI tool toggling.
+
+### WebUI Authentication
+
+When `--webui-token` is configured, **most** WebUI endpoints require an `Authorization: Bearer <token>` header (Bearer prefix is case-insensitive). The following endpoints remain open without authentication:
+- `GET /api/tools` — list all tools
+- `GET /api/status` — tool status alias (deprecated, use `/api/v1/tools`)
+- `GET /api/tool-presets` — list presets
+- `GET /api/python-fs-access` — check Python FS access status
+- `GET /api/v1/events` — SSE stream
+
+All other endpoints (including most `GET` endpoints such as `/api/config`, `/api/system-metrics`, `/api/tool/{name}/stats`, `/api/version`, and all mutating endpoints) require a valid Bearer token.
 
 ### File Operation Security
 
-Write file operations are restricted to the configured working directory. Read-only tools (Glob, Read, Grep, FileStat, Git) can access any path on the filesystem:
-- Path traversal attacks (`../etc/passwd`) are blocked
-- Symbolic link escaping is prevented
-- Absolute paths outside working directory are rejected
+Read-only tools (Glob, Read, Grep, FileStat, Office read) and the `Git` tool's read actions can access paths outside the working directory. This is intentional design to facilitate system-level code analysis. `Git` write/network actions are restricted to the working directory and disabled by default; write/edit/delete tools remain strictly restricted to the working directory:
+
+- Path traversal attacks (`../etc/passwd`) are blocked for write operations
+- Symbolic link escaping is prevented for write operations
+- Absolute paths outside working directory are rejected for write operations
 
 ### Example Security Flow
 
@@ -335,7 +365,7 @@ You can test the MCP server using [llama.cpp](https://github.com/ggerganov/llama
 
 ```bash
 # 1. Start the MCP server
-./rust-mcp-server --mcp-transport http --mcp-port 8080
+./rust-mcp-server --mcp-port 8080
 
 # 2. Start llama-server
 llama-server -m your-model.gguf

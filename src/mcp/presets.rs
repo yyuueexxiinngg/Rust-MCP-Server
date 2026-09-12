@@ -1,4 +1,12 @@
+use crate::mcp::tools::{
+    TOOL_NAME_ARCHIVE, TOOL_NAME_ASK_USER, TOOL_NAME_BASH, TOOL_NAME_DIFF, TOOL_NAME_EDIT,
+    TOOL_NAME_EXECUTE_PYTHON, TOOL_NAME_FILE_OPS, TOOL_NAME_FILE_STAT, TOOL_NAME_GIT,
+    TOOL_NAME_GLOB, TOOL_NAME_GREP, TOOL_NAME_MONITOR, TOOL_NAME_NOTEBOOK_EDIT,
+    TOOL_NAME_NOTE_STORAGE, TOOL_NAME_OFFICE, TOOL_NAME_READ, TOOL_NAME_SYSTEM_INFO,
+    TOOL_NAME_TASK, TOOL_NAME_WEB_FETCH, TOOL_NAME_WEB_SEARCH, TOOL_NAME_WRITE,
+};
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 /// A predefined tool preset profile
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,93 +34,93 @@ impl ToolPreset {
     }
 }
 
-/// Get all predefined presets
-pub fn get_all_presets() -> Vec<ToolPreset> {
+static PRESETS: LazyLock<Vec<ToolPreset>> = LazyLock::new(|| {
     vec![
         ToolPreset::new(
             "minimal",
             "Minimal safe mode: read-only, computation, and sandboxed Python tools only",
             vec![
-                "Read".to_string(),
-                "Glob".to_string(),
-                "Grep".to_string(),
-                "FileStat".to_string(),
-                "Git".to_string(),
-                "ExecutePython".to_string(),
-                "NoteStorage".to_string(),
-                "Task".to_string(),
-                "AskUser".to_string(),
+                TOOL_NAME_READ.to_string(),
+                TOOL_NAME_GLOB.to_string(),
+                TOOL_NAME_GREP.to_string(),
+                TOOL_NAME_FILE_STAT.to_string(),
+                TOOL_NAME_GIT.to_string(),
+                TOOL_NAME_EXECUTE_PYTHON.to_string(),
+                TOOL_NAME_NOTE_STORAGE.to_string(),
+                TOOL_NAME_TASK.to_string(),
             ],
             false,
         ),
         ToolPreset::new(
             "coding",
-            "Coding & development: full file operations, git, commands, Python with FS access, web tools, Archive, NotebookEdit",
+            "Coding & development: full file operations, git, commands, Python with FS access, Archive, Office, NotebookEdit",
             vec![
-                "Read".to_string(),
-                "Write".to_string(),
-                "Edit".to_string(),
-                "Glob".to_string(),
-                "Grep".to_string(),
-                "FileOps".to_string(),
-                "FileStat".to_string(),
-                "Bash".to_string(),
-                "ExecutePython".to_string(),
-                "SystemInfo".to_string(),
-                "Git".to_string(),
-                "Clipboard".to_string(),
-                "Archive".to_string(),
-                "Diff".to_string(),
-                "NoteStorage".to_string(),
-                "Task".to_string(),
-                "AskUser".to_string(),
-                "NotebookEdit".to_string(),
-                "Monitor".to_string(),
+                TOOL_NAME_READ.to_string(),
+                TOOL_NAME_WRITE.to_string(),
+                TOOL_NAME_EDIT.to_string(),
+                TOOL_NAME_OFFICE.to_string(),
+                TOOL_NAME_GLOB.to_string(),
+                TOOL_NAME_GREP.to_string(),
+                TOOL_NAME_FILE_OPS.to_string(),
+                TOOL_NAME_FILE_STAT.to_string(),
+                TOOL_NAME_BASH.to_string(),
+                TOOL_NAME_EXECUTE_PYTHON.to_string(),
+                TOOL_NAME_SYSTEM_INFO.to_string(),
+                TOOL_NAME_GIT.to_string(),
+                TOOL_NAME_ARCHIVE.to_string(),
+                TOOL_NAME_DIFF.to_string(),
+                TOOL_NAME_NOTE_STORAGE.to_string(),
+                TOOL_NAME_TASK.to_string(),
+                TOOL_NAME_ASK_USER.to_string(),
+                TOOL_NAME_NOTEBOOK_EDIT.to_string(),
+                TOOL_NAME_MONITOR.to_string(),
             ],
             true,
         ),
         ToolPreset::new(
             "data_analysis",
-            "Data analysis: Python with FS access, web tools, file reading/writing, Diff, Archive, NotebookEdit",
+            "Data analysis: Python with FS access, web tools, file reading/writing, Diff, Archive, Office, NotebookEdit",
             vec![
-                "Read".to_string(),
-                "Write".to_string(),
-                "Edit".to_string(),
-                "Glob".to_string(),
-                "Grep".to_string(),
-                "FileStat".to_string(),
-                "ExecutePython".to_string(),
-                "SystemInfo".to_string(),
-                "WebFetch".to_string(),
-                "Diff".to_string(),
-                "Archive".to_string(),
-                "Task".to_string(),
-                "NoteStorage".to_string(),
-                "NotebookEdit".to_string(),
+                TOOL_NAME_READ.to_string(),
+                TOOL_NAME_WRITE.to_string(),
+                TOOL_NAME_EDIT.to_string(),
+                TOOL_NAME_OFFICE.to_string(),
+                TOOL_NAME_GLOB.to_string(),
+                TOOL_NAME_GREP.to_string(),
+                TOOL_NAME_FILE_STAT.to_string(),
+                TOOL_NAME_EXECUTE_PYTHON.to_string(),
+                TOOL_NAME_SYSTEM_INFO.to_string(),
+                TOOL_NAME_WEB_FETCH.to_string(),
+                TOOL_NAME_DIFF.to_string(),
+                TOOL_NAME_ARCHIVE.to_string(),
+                TOOL_NAME_TASK.to_string(),
+                TOOL_NAME_NOTE_STORAGE.to_string(),
+                TOOL_NAME_NOTEBOOK_EDIT.to_string(),
             ],
             true,
         ),
         ToolPreset::new(
             "system_admin",
-            "System administration: system info, processes, commands, Python with FS access, file operations, Archive, Monitor",
+            "System administration: system info, processes, commands, Python with FS access, file operations, Archive, Office, Monitor",
             vec![
-                "Read".to_string(),
-                "Write".to_string(),
-                "Edit".to_string(),
-                "Glob".to_string(),
-                "Grep".to_string(),
-                "FileOps".to_string(),
-                "FileStat".to_string(),
-                "Bash".to_string(),
-                "ExecutePython".to_string(),
-                "SystemInfo".to_string(),
-                "Git".to_string(),
-                "Archive".to_string(),
-                "Diff".to_string(),
-                "NoteStorage".to_string(),
-                "Task".to_string(),
-                "AskUser".to_string(),
-                "Monitor".to_string(),
+                TOOL_NAME_READ.to_string(),
+                TOOL_NAME_WRITE.to_string(),
+                TOOL_NAME_EDIT.to_string(),
+                TOOL_NAME_OFFICE.to_string(),
+                TOOL_NAME_GLOB.to_string(),
+                TOOL_NAME_GREP.to_string(),
+                TOOL_NAME_FILE_OPS.to_string(),
+                TOOL_NAME_FILE_STAT.to_string(),
+                TOOL_NAME_BASH.to_string(),
+                TOOL_NAME_EXECUTE_PYTHON.to_string(),
+                TOOL_NAME_SYSTEM_INFO.to_string(),
+                TOOL_NAME_GIT.to_string(),
+                TOOL_NAME_ARCHIVE.to_string(),
+                TOOL_NAME_DIFF.to_string(),
+                TOOL_NAME_NOTE_STORAGE.to_string(),
+                TOOL_NAME_TASK.to_string(),
+                TOOL_NAME_ASK_USER.to_string(),
+                TOOL_NAME_MONITOR.to_string(),
             ],
             true,
         ),
@@ -120,16 +128,16 @@ pub fn get_all_presets() -> Vec<ToolPreset> {
             "research",
             "Research & documentation: web search, content fetching, file reading, notes, task tracking, user elicitation, NotebookEdit",
             vec![
-                "Read".to_string(),
-                "Glob".to_string(),
-                "Grep".to_string(),
-                "FileStat".to_string(),
-                "WebSearch".to_string(),
-                "WebFetch".to_string(),
-                "NoteStorage".to_string(),
-                "Task".to_string(),
-                "AskUser".to_string(),
-                "NotebookEdit".to_string(),
+                TOOL_NAME_READ.to_string(),
+                TOOL_NAME_GLOB.to_string(),
+                TOOL_NAME_GREP.to_string(),
+                TOOL_NAME_FILE_STAT.to_string(),
+                TOOL_NAME_WEB_SEARCH.to_string(),
+                TOOL_NAME_WEB_FETCH.to_string(),
+                TOOL_NAME_NOTE_STORAGE.to_string(),
+                TOOL_NAME_TASK.to_string(),
+                TOOL_NAME_ASK_USER.to_string(),
+                TOOL_NAME_NOTEBOOK_EDIT.to_string(),
             ],
             false,
         ),
@@ -137,36 +145,41 @@ pub fn get_all_presets() -> Vec<ToolPreset> {
             "full_power",
             "Full power: all 21 tools enabled",
             vec![
-                "Glob".to_string(),
-                "Read".to_string(),
-                "Grep".to_string(),
-                "Edit".to_string(),
-                "Write".to_string(),
-                "FileOps".to_string(),
-                "FileStat".to_string(),
-            "Git".to_string(),
-            "Bash".to_string(),
-                "SystemInfo".to_string(),
-                "ExecutePython".to_string(),
-                "Clipboard".to_string(),
-                "Archive".to_string(),
-                "Diff".to_string(),
-                "NoteStorage".to_string(),
-                "Task".to_string(),
-                "WebSearch".to_string(),
-                "AskUser".to_string(),
-                "WebFetch".to_string(),
-                "NotebookEdit".to_string(),
-                "Monitor".to_string(),
+                TOOL_NAME_GLOB.to_string(),
+                TOOL_NAME_READ.to_string(),
+                TOOL_NAME_GREP.to_string(),
+                TOOL_NAME_EDIT.to_string(),
+                TOOL_NAME_WRITE.to_string(),
+                TOOL_NAME_OFFICE.to_string(),
+                TOOL_NAME_FILE_OPS.to_string(),
+                TOOL_NAME_FILE_STAT.to_string(),
+                TOOL_NAME_GIT.to_string(),
+                TOOL_NAME_BASH.to_string(),
+                TOOL_NAME_SYSTEM_INFO.to_string(),
+                TOOL_NAME_EXECUTE_PYTHON.to_string(),
+                TOOL_NAME_ARCHIVE.to_string(),
+                TOOL_NAME_DIFF.to_string(),
+                TOOL_NAME_NOTE_STORAGE.to_string(),
+                TOOL_NAME_TASK.to_string(),
+                TOOL_NAME_WEB_SEARCH.to_string(),
+                TOOL_NAME_ASK_USER.to_string(),
+                TOOL_NAME_WEB_FETCH.to_string(),
+                TOOL_NAME_NOTEBOOK_EDIT.to_string(),
+                TOOL_NAME_MONITOR.to_string(),
             ],
             true,
         ),
     ]
+});
+
+/// Get all predefined presets as a static slice (avoids allocating a new Vec on every call)
+pub fn get_all_presets() -> &'static [ToolPreset] {
+    &PRESETS
 }
 
-/// Get a preset by name
-pub fn get_preset(name: &str) -> Option<ToolPreset> {
-    get_all_presets().into_iter().find(|p| p.name == name)
+/// Get a preset by name (returns a reference to the static preset, avoiding clone)
+pub fn get_preset(name: &str) -> Option<&'static ToolPreset> {
+    PRESETS.iter().find(|p| p.name == name)
 }
 
 #[cfg(test)]
@@ -193,11 +206,47 @@ mod tests {
         assert_eq!(full.tools_enabled.len(), 21);
     }
 
+    /// §10 preset-membership lock: Office is write-capable, so it belongs to
+    /// the four full presets and never to the read-only minimal/research ones.
+    #[test]
+    fn test_office_preset_membership() {
+        for name in ["coding", "data_analysis", "system_admin", "full_power"] {
+            let preset = get_preset(name).unwrap();
+            assert!(
+                preset.tools_enabled.contains(&TOOL_NAME_OFFICE.to_string()),
+                "{name} preset must include Office (§10)"
+            );
+        }
+        for name in ["minimal", "research"] {
+            let preset = get_preset(name).unwrap();
+            assert!(
+                !preset.tools_enabled.contains(&TOOL_NAME_OFFICE.to_string()),
+                "{name} preset must not include Office (§10)"
+            );
+        }
+    }
+
+    /// D-2 regression lock: the minimal preset must not re-enable AskUser.
+    #[test]
+    fn test_minimal_preset_excludes_ask_user() {
+        let minimal = get_preset("minimal").unwrap();
+        assert!(
+            !minimal
+                .tools_enabled
+                .contains(&TOOL_NAME_ASK_USER.to_string()),
+            "minimal preset must not include AskUser (D-2 default-disabled)"
+        );
+    }
+
     #[test]
     fn test_preset_python_fs_access() {
         assert!(!get_preset("minimal").unwrap().python_fs_access_enabled);
         assert!(get_preset("coding").unwrap().python_fs_access_enabled);
-        assert!(get_preset("data_analysis").unwrap().python_fs_access_enabled);
+        assert!(
+            get_preset("data_analysis")
+                .unwrap()
+                .python_fs_access_enabled
+        );
         assert!(get_preset("system_admin").unwrap().python_fs_access_enabled);
         assert!(!get_preset("research").unwrap().python_fs_access_enabled);
         assert!(get_preset("full_power").unwrap().python_fs_access_enabled);

@@ -1,11 +1,24 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 
 :: Rust MCP Server Build Script for Windows
 :: https://github.com/yuunnn-w/Rust-MCP-Server
+::
+:: Builds the Windows 7 x64 release artifact published by this project:
+::   target\x86_64-win7-windows-msvc\release\rust-mcp-server.exe
+::
+:: The command below is the exact one used for the published 0.5.0 build; it
+:: mirrors Rust-Win7-Compatibility-Guide.md. VC-LTL5 + YY-Thunks injection, the
+:: icon/version resource, and the pdfium assets are handled automatically by
+:: build.rs. No frontend dependency download is needed (the WebUI charts are
+:: drawn on a canvas in script.js and do not load Chart.js).
+::
+:: This script never publishes by itself: the released exe next to StartMCP.bat
+:: is a runtime product, so publishing is an explicit manual step (see the hint
+:: printed at the end).
 
 echo ========================================
-echo   Rust MCP Server Build Script (Windows)  
+echo   Rust MCP Server Build Script (Windows)
 echo ========================================
 echo.
 
@@ -28,89 +41,62 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-echo [OK] Build environment check passed
-echo.
-
-:: Check for download tool
-set "DOWNLOAD_TOOL=none"
-where curl >nul 2>nul
-if %errorlevel% equ 0 (
-    set "DOWNLOAD_TOOL=curl"
-) else (
-    where wget >nul 2>nul
-    if !errorlevel! equ 0 (
-        set "DOWNLOAD_TOOL=wget"
-    )
-)
-
-:: Create static directory if it doesn't exist
-if not exist "src\web\static" mkdir "src\web\static"
-
-:: Download Chart.js if not exists
-if not "%DOWNLOAD_TOOL%"=="none" (
-    echo Downloading frontend dependencies...
-    cd "src\web\static"
-    
-    if not exist "chart.min.js" (
-        echo Downloading Chart.js...
-        if "%DOWNLOAD_TOOL%"=="curl" (
-            curl -# -L https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js -o chart.min.js
-        ) else (
-            wget -q --show-progress https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js -O chart.min.js
-        )
-        if !errorlevel! equ 0 (
-            echo [OK] Chart.js downloaded successfully
-        ) else (
-            echo [Warning] Failed to download Chart.js, will try to use local copy
-        )
-    ) else (
-        echo Chart.js already exists, skipping download
-    )
-    
-    cd ..\..\..
-)
-
-echo.
-echo Building Rust MCP Server...
-echo.
-
-:: Build the main project
-set RUSTFLAGS=-C target-feature=+crt-static
-cargo build --release
-
-:: Check if build succeeded
-if not exist "target\release\rust-mcp-server.exe" (
-    echo [Error] Build failed: rust-mcp-server.exe not found
+cargo +nightly --version >nul 2>nul
+if %errorlevel% neq 0 (
+    echo Error: the nightly toolchain is required for -Z build-std but was not found.
+    echo Install the prerequisites and try again:
+    echo   rustup toolchain install nightly
+    echo   rustup component add rust-src --toolchain nightly
     exit /b 1
 )
 
-:: Copy main executable to project root
-copy "target\release\rust-mcp-server.exe" ".\rust-mcp-server.exe" >nul
-echo [OK] Main server executable copied: .\rust-mcp-server.exe
+echo [OK] Build environment check passed
+echo.
+
+echo Building Rust MCP Server (Windows 7 x64 release)...
+echo The first build compiles the standard library from source and can take 10+ minutes.
+echo.
+
+cargo +nightly build --release -Z build-std=std,panic_abort --target x86_64-win7-windows-msvc
+if %errorlevel% neq 0 (
+    echo.
+    echo [Error] Build failed. See the cargo output above for details.
+    exit /b 1
+)
+
+set "ARTIFACT=target\x86_64-win7-windows-msvc\release\rust-mcp-server.exe"
+if not exist "%ARTIFACT%" (
+    echo [Error] Build failed: %ARTIFACT% not found
+    exit /b 1
+)
+
+for %%A in ("%ARTIFACT%") do set "ARTIFACT_SIZE=%%~zA"
 
 echo.
 echo ========================================
-echo      Build completed successfully!       
+echo      Build completed successfully!
 echo ========================================
 echo.
-echo Quick Start:
+echo [OK] Artifact: %ARTIFACT% (%ARTIFACT_SIZE% bytes)
+echo [OK] Version:
+"%ARTIFACT%" --version
+echo.
+echo To publish it to the workspace root (replaces the released exe used by StartMCP.bat):
+echo   copy /Y "%ARTIFACT%" "..\rust-mcp-server.exe"
+echo.
+echo Quick Start (run the artifact directly, or from the workspace root after publishing):
 echo   rust-mcp-server.exe                    Start with default settings
-echo   rust-mcp-server.exe --webui-port 8080  Start with custom WebUI port
-echo.
-echo Testing with llama.cpp:
-echo   # Start this server first
-echo   rust-mcp-server.exe --mcp-transport http --mcp-port 8080
-echo.
-echo   # Then start llama-server with MCP config:
-echo   llama-server.exe -m your-model.gguf --mcp-config-url http://localhost:8080/config
-echo.
-echo Help:
+echo   rust-mcp-server.exe --webui-port 8080  Start with a custom WebUI port
+echo   rust-mcp-server.exe --mcp-port 8080    Start with a custom MCP port
 echo   rust-mcp-server.exe --help             Show all available options
 echo.
+echo MCP clients connect over streamable HTTP (single endpoint):
+echo   http://localhost:3344/mcp              Default MCP port
+echo.
 echo Documentation:
-echo   README.md                              English documentation
-echo   README-zh.md                           Chinese documentation
+echo   README.md / README-zh.md               English / Chinese documentation
 echo   docs\                                  Detailed documentation
+echo   Rust-Win7-Compatibility-Guide.md       Win7 compatibility guide (workspace root)
 echo.
 
 pause

@@ -18,10 +18,9 @@
                 </div>
                 <div class="brand">
                     <h1 id="brand-title">AI 命令中心</h1>
-                    <span class="brand-subtitle" id="brand-subtitle">MCP 工具管理平台</span>
                 </div>
-                <button class="lang-btn" id="lang-toggle">中文 / EN</button>
-                <button class="theme-btn" id="theme-toggle" title="切换主题">💻</button>
+                <button class="lang-btn" id="lang-toggle" aria-label="切换语言">中文 / EN</button>
+                <button class="theme-btn" id="theme-toggle" title="切换主题" aria-label="切换主题">💻</button>
             </div>
 
             <div class="header-center">
@@ -35,7 +34,7 @@
                             </svg>
                             <span class="hud-value">0%</span>
                         </div>
-                        <span class="hud-label">CPU</span>
+                        <span class="hud-label" id="hud-label-cpu">CPU</span>
                     </div>
 
                     <!-- Memory Bar -->
@@ -44,33 +43,34 @@
                             <div class="hud-bar"><div class="hud-bar-fill" style="width:0%"></div></div>
                             <span class="hud-bar-value">0%</span>
                         </div>
-                        <span class="hud-label">MEM</span>
+                        <span class="hud-label" id="hud-label-mem">MEM</span>
                     </div>
 
                     <!-- Calls -->
                     <div class="hud-item">
                         <span class="hud-number" data-metric="calls">0</span>
-                        <span class="hud-label">CALLS</span>
+                        <span class="hud-label" id="hud-label-calls">CALLS</span>
                     </div>
 
                     <!-- Concurrency -->
                     <div class="hud-item">
                         <span class="hud-number" data-metric="concurrency">0</span>
-                        <span class="hud-label">CONC</span>
+                        <span class="hud-label" id="hud-label-conc">CONC</span>
                     </div>
                 </div>
             </div>
 
             <div class="header-right">
                 <div class="mcp-control">
-                    <span class="mcp-status running" id="mcp-status">MCP运行中</span>
-                    <label class="neon-switch">
-                        <input type="checkbox" id="mcp-toggle" checked>
+                    <label class="neon-switch" id="mcp-toggle-label" title="MCP 服务" aria-label="MCP 服务开关">
+                        <input type="checkbox" id="mcp-toggle" checked aria-label="切换 MCP 服务状态">
                         <span class="slider"></span>
                     </label>
                 </div>
-                <button class="about-btn" id="about-btn" title="关于">?</button>
-                <button class="menu-btn" id="menu-btn">
+                <button class="about-btn" id="about-btn" title="关于" aria-label="关于">
+                    <svg viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+                </button>
+                <button class="menu-btn" id="menu-btn" aria-label="打开菜单" aria-expanded="false" aria-controls="sidebar">
                     <span></span><span></span><span></span>
                 </button>
             </div>
@@ -86,7 +86,7 @@
             </div>
             <div id="retry-message" class="retry-message" style="display:none">
                 <span class="retry-text" id="retry-text"></span>
-                <button class="btn btn-primary" id="retry-btn">重试</button>
+                <button class="btn btn-primary" id="retry-btn" aria-label="重新加载">重试</button>
             </div>
 
             <!-- Toolbar -->
@@ -96,18 +96,28 @@
                 </div>
                 <div class="toolbar-right">
                     <div class="filter-group" id="filter-group">
-                        <button class="filter-btn active" data-filter="all" id="filter-all">全部</button>
-                        <button class="filter-btn" data-filter="safe" id="filter-safe">安全</button>
-                        <button class="filter-btn" data-filter="dangerous" id="filter-danger">危险</button>
+                        <button class="filter-btn active" data-filter="all" id="filter-all" aria-label="显示全部工具">全部</button>
+                        <button class="filter-btn" data-filter="safe" id="filter-safe" aria-label="仅显示安全工具">安全</button>
+                        <button class="filter-btn" data-filter="dangerous" id="filter-danger" aria-label="仅显示危险工具">危险</button>
                     </div>
-                    <div class="search-box">
-                        <span class="search-prompt">&gt;</span>
-                        <input type="text" id="search-input" placeholder="搜索工具...">
+                    <div class="search-box" role="search">
+                        <span class="search-prompt" aria-hidden="true">&gt;</span>
+                        <input type="text" id="search-input" placeholder="搜索工具..." aria-label="搜索工具">
                     </div>
-                    <select class="sort-select" id="sort-select">
-                        <option value="name">按名称排序</option>
-                        <option value="calls">按调用次数排序</option>
-                    </select>
+                    <div class="neon-select" id="sort-select-wrap">
+                        <button type="button" class="neon-select-trigger" id="sort-select-trigger"
+                                role="combobox" aria-haspopup="listbox" aria-expanded="false"
+                                aria-controls="sort-select-menu" aria-activedescendant="" aria-label="排序方式">
+                            <span class="neon-select-label" id="sort-select-label">按名称排序</span>
+                            <svg class="neon-select-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                        </button>
+                        <ul class="neon-select-menu" id="sort-select-menu" role="listbox" aria-label="排序方式" tabindex="-1"></ul>
+                        <select id="sort-select" class="native-select-hidden" tabindex="-1" aria-hidden="true">
+                            <option value="name">按名称排序</option>
+                            <option value="calls">按调用次数排序</option>
+                        </select>
+                    </div>
                 </div>
             </div>
 
@@ -133,15 +143,15 @@
         </main>
 
         <!-- Terminal Panel -->
-        <div class="terminal-panel" id="terminal-panel">
-            <div class="terminal-header" id="terminal-header">
+        <div class="terminal-panel collapsed" id="terminal-panel" role="region" aria-label="系统日志流">
+            <div class="terminal-header" id="terminal-header" role="button" aria-expanded="false" aria-controls="terminal-logs">
                 <div class="terminal-title">
-                    <span class="terminal-dot"></span>
+                    <span class="terminal-dot" aria-hidden="true"></span>
                     <span id="terminal-title-text">系统日志流</span>
                 </div>
                 <div class="terminal-controls">
-                    <button class="terminal-btn" id="terminal-clear">CLEAR</button>
-                    <button class="terminal-btn" id="terminal-toggle">[ - ]</button>
+                    <button class="terminal-btn" id="terminal-clear" aria-label="清空日志">CLEAR</button>
+                    <button class="terminal-btn" id="terminal-toggle" aria-label="收起/展开面板">[ + ]</button>
                 </div>
             </div>
             <div class="terminal-body" id="terminal-logs"></div>
@@ -149,7 +159,7 @@
 
         <!-- Footer -->
         <footer class="footer">
-            <span class="footer-blink">●</span> AI Command Center — Powered by Rust MCP Server &nbsp;|&nbsp;
+            <span id="footer-version">unknown</span> &nbsp;|&nbsp;
             <a href="https://github.com/yuunnn-w/Rust-MCP-Server" target="_blank" rel="noopener noreferrer">GitHub</a>
         </footer>
     </div>
@@ -161,13 +171,8 @@
             <button class="close-btn" id="close-sidebar">&times;</button>
         </div>
         <div class="sidebar-content">
-            <div class="config-section">
-                <h3 id="config-section-title">系统配置</h3>
-                <div class="config-grid" id="config-grid"></div>
-            </div>
             <div class="preset-section">
                 <h3 id="preset-section-title">工具预设</h3>
-                <div class="preset-current" id="preset-current">当前: 无</div>
                 <div class="preset-grid" id="preset-grid"></div>
             </div>
             <div class="batch-actions">
@@ -182,9 +187,11 @@
                 <button class="btn btn-warning" id="restart-btn">重启服务器</button>
             </div>
             <div class="mobile-toolbar">
-                <button class="btn btn-secondary" id="sidebar-lang-toggle">中文 / EN</button>
-                <button class="btn btn-secondary" id="sidebar-theme-toggle">💻</button>
-                <button class="btn btn-secondary" id="sidebar-about-btn">?</button>
+                <button class="btn btn-secondary" id="sidebar-lang-toggle" aria-label="切换语言">中文 / EN</button>
+                <button class="btn btn-secondary" id="sidebar-theme-toggle" aria-label="切换主题">💻</button>
+                <button class="btn btn-secondary" id="sidebar-about-btn" aria-label="关于">
+                    <svg viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+                </button>
             </div>
         </div>
     </div>
@@ -193,11 +200,11 @@
     <div class="overlay" id="overlay"></div>
 
     <!-- Tool Info Modal -->
-    <div class="modal" id="tool-modal">
+    <div class="modal" id="tool-modal" role="dialog" aria-modal="true" aria-labelledby="modal-tool-name">
         <div class="modal-content modal-large">
             <div class="modal-header">
                 <h3 id="modal-tool-name"></h3>
-                <button class="close-btn" id="close-tool-modal">&times;</button>
+                <button class="close-btn" id="close-tool-modal" aria-label="关闭工具信息">&times;</button>
             </div>
             <div class="modal-body">
                 <div class="tool-info-section">
@@ -231,11 +238,11 @@
     </div>
 
     <!-- Config Modal -->
-    <div class="modal" id="config-modal">
+    <div class="modal" id="config-modal" role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
         <div class="modal-content">
             <div class="modal-header">
                 <h3 id="config-modal-title">系统配置</h3>
-                <button class="close-btn" id="close-config-modal">&times;</button>
+                <button class="close-btn" id="close-config-modal" aria-label="关闭配置">&times;</button>
             </div>
             <div class="modal-body">
                 <form id="config-form">
@@ -246,13 +253,6 @@
                     <div class="form-group">
                         <label for="cfg-webui-port" data-i18n-key="cfgWebuiPort">WebUI Port</label>
                         <input type="number" id="cfg-webui-port" name="webui_port" min="1" max="65535">
-                    </div>
-                    <div class="form-group">
-                        <label for="cfg-mcp-transport" data-i18n-key="cfgMcpTransport">MCP Transport</label>
-                        <select id="cfg-mcp-transport" name="mcp_transport">
-                            <option value="http">HTTP</option>
-                            <option value="sse">SSE</option>
-                        </select>
                     </div>
                     <div class="form-group">
                         <label for="cfg-mcp-host" data-i18n-key="cfgMcpHost">MCP Host</label>
@@ -268,21 +268,28 @@
                     </div>
                     <div class="form-group">
                         <label for="cfg-working-dir" data-i18n-key="cfgWorkingDir">Working Directory</label>
-                        <div class="input-with-btn">
-                            <input type="text" id="cfg-working-dir" name="working_dir">
-                            <button type="button" class="btn btn-info" id="browse-working-dir">浏览</button>
-                        </div>
-                        <input type="file" id="working-dir-picker" webkitdirectory directory style="display:none">
+                        <input type="text" id="cfg-working-dir" name="working_dir" placeholder="完整绝对路径，如 D:\projects">
+                        <p class="form-hint" data-i18n-key="workingDirHint">浏览器无法打开系统目录选择器，请粘贴完整绝对路径（如 D:\projects）</p>
                     </div>
                     <div class="form-group">
-                        <label for="cfg-log-level" data-i18n-key="cfgLogLevel">Log Level</label>
-                        <select id="cfg-log-level" name="log_level">
-                            <option value="trace">trace</option>
-                            <option value="debug">debug</option>
-                            <option value="info">info</option>
-                            <option value="warn">warn</option>
-                            <option value="error">error</option>
-                        </select>
+                        <label for="cfg-log-level-trigger" data-i18n-key="cfgLogLevel">Log Level</label>
+                        <div class="neon-select" id="cfg-log-level-wrap">
+                            <button type="button" class="neon-select-trigger" id="cfg-log-level-trigger"
+                                    role="combobox" aria-haspopup="listbox" aria-expanded="false"
+                                    aria-controls="cfg-log-level-menu" aria-activedescendant="">
+                                <span class="neon-select-label">info</span>
+                                <svg class="neon-select-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                            </button>
+                            <ul class="neon-select-menu" id="cfg-log-level-menu" role="listbox" aria-label="日志级别" tabindex="-1"></ul>
+                            <select id="cfg-log-level" name="log_level" class="native-select-hidden" tabindex="-1" aria-hidden="true">
+                                <option value="trace">trace</option>
+                                <option value="debug">debug</option>
+                                <option value="info">info</option>
+                                <option value="warn">warn</option>
+                                <option value="error">error</option>
+                            </select>
+                        </div>
                     </div>
                 </form>
             </div>
@@ -294,11 +301,11 @@
     </div>
 
     <!-- About Modal -->
-    <div class="modal" id="about-modal">
+    <div class="modal" id="about-modal" role="dialog" aria-modal="true" aria-labelledby="about-modal-title">
         <div class="modal-content">
             <div class="modal-header">
                 <h3 id="about-modal-title">关于</h3>
-                <button class="close-btn" id="close-about-modal">&times;</button>
+                <button class="close-btn" id="close-about-modal" aria-label="关闭关于">&times;</button>
             </div>
             <div class="modal-body">
                 <div class="about-section">
@@ -308,7 +315,7 @@
                         </div>
                     </div>
                     <h2 class="about-name">Rust MCP Server</h2>
-                    <div class="about-version" id="about-version">v0.4.0</div>
+                    <div class="about-version" id="about-version">unknown</div>
                     <p class="about-desc" id="about-desc">A high-performance Model Context Protocol (MCP) server with WebUI control panel.</p>
                     <div class="about-meta">
                         <div class="about-meta-item">
@@ -333,11 +340,11 @@
     </div>
 
     <!-- Restart Modal -->
-    <div class="modal" id="restart-modal">
+    <div class="modal" id="restart-modal" role="dialog" aria-modal="true" aria-label="确认重启">
         <div class="modal-content">
             <div class="modal-header">
-                <h3>确认重启</h3>
-                <button class="close-btn" id="close-restart-modal">&times;</button>
+                <h3 id="restart-modal-title">确认重启</h3>
+                <button class="close-btn" id="close-restart-modal" aria-label="关闭重启确认">&times;</button>
             </div>
             <div class="modal-body">
                 <p id="restart-message" style="color:var(--text-secondary);line-height:1.6;"></p>
@@ -349,6 +356,7 @@
         </div>
     </div>
 
+    <script src="browser-check.js"></script>
     <script src="script.js"></script>
 </body>
 </html>
