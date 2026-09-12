@@ -308,7 +308,7 @@ WebUI 提供了一个现代化的控制面板来管理 MCP 服务器。
 - **CLI 解析**: clap
 - **并发**: tokio::sync (Semaphore, RwLock)
 - **集合**: dashmap（并发 HashMap）
-- **办公文档**: docx-rs v0.4（DOCX 读写）、ppt-rs v0.2（PPTX）、lopdf v0.39（PDF 编辑/文本提取）、calamine v0.34（XLS/XLSX 读取）、rust_xlsxwriter v0.94（XLSX 写入）。Office 面统一收拢在 `office/{mod,read,create,edit,edit_docx,edit_pptx,edit_pdf,docx_content,pptx_content,pptx_package}.rs`（原 `read_office.rs` 已迁入 `office/read.rs`，`edit/{docx,pptx,pdf}.rs` 已迁出至 `office/`；`edit/` 仅保留 `{mod,text}.rs`；`docx_content.rs`/`pptx_content.rs` 承载结构化内容/元素模型，`pptx_package.rs` 承载增量式 PPTX 包编辑）；`office_converter.rs`/`office_utils.rs` 为兼容 re-export，实际实现拆分在 `office_format.rs`、`office_extract.rs`（纯 Rust）、`office_render.rs`（外部工具）与 `office_stats.rs`。
+- **办公文档**: docx-rs v0.4（DOCX 读写）、ppt-rs v0.2（PPTX）、lopdf v0.42（PDF 编辑/文本提取）、calamine v0.36（XLS/XLSX 读取）、rust_xlsxwriter v0.94（XLSX 写入）。Office 面统一收拢在 `office/{mod,read,create,edit,edit_docx,edit_pptx,edit_pdf,docx_content,pptx_content,pptx_package}.rs`（原 `read_office.rs` 已迁入 `office/read.rs`，`edit/{docx,pptx,pdf}.rs` 已迁出至 `office/`；`edit/` 仅保留 `{mod,text}.rs`；`docx_content.rs`/`pptx_content.rs` 承载结构化内容/元素模型，`pptx_package.rs` 承载增量式 PPTX 包编辑）；`office_converter.rs`/`office_utils.rs` 为兼容 re-export，实际实现拆分在 `office_format.rs`、`office_extract.rs`（纯 Rust）、`office_render.rs`（外部工具）与 `office_stats.rs`。
 - **PDF 渲染**: pdfium-render v0.9.4（PDF 页面转图片渲染；PDFium 库预置于 assets/，构建时若缺失自动下载）。支持 ARM64（Apple Silicon / ARM64 Linux），下载文件经过 SHA256 校验，并内置原生 Rust `.tgz` 解压回退机制。
 - **文档转换**: LibreOffice（启动时检测，用于旧版 .doc/.ppt 和 PPTX 幻灯片渲染——PPTX 现在在 LibreOffice 不可用时具有纯 Rust 原生回退方案）
 - **系统指标**: sysinfo（CPU、内存、进程监控）
