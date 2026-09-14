@@ -21,6 +21,15 @@ pub enum StreamType {
 
 const MAX_OUTPUT_HISTORY: usize = 1000;
 
+/// Exit-code sentinel recorded for a background command that its timeout
+/// watchdog killed (E-SYS-08).
+///
+/// Negative values never collide with real exit codes: Unix reports signal
+/// deaths as `128 + N` and Windows exit codes are `DWORD` (0..=4294967295).
+/// Monitor maps this value to a "timed out (killed by the timeout watchdog)"
+/// terminal state instead of the bare `exit code: 1` a forced kill produces.
+pub const TIMEOUT_EXIT_SENTINEL: i32 = -14;
+
 pub struct MonitorState {
     pub last_activity: Instant,
     pub exit_code: Option<i32>,
@@ -28,6 +37,12 @@ pub struct MonitorState {
     pub tx: broadcast::Sender<OutputLine>,
     pub output_history: VecDeque<OutputLine>,
     pub exit_tx: watch::Sender<Option<i32>>,
+    /// Optional short label supplied by the caller (`Bash.description`).
+    pub description: Option<String>,
+    /// True for a command that must not be dropped by idle cleanup while it is
+    /// still running (`Bash.disable_timeout`, or a sync run converted to the
+    /// background after its timeout elapsed).
+    pub persistent: bool,
     /// Hold a receiver so the watch channel never closes.
     _exit_rx: watch::Receiver<Option<i32>>,
 }
@@ -45,22 +60,42 @@ impl AsyncCommandManager {
         }
     }
 
+    /// Register a command and return the id it was stored under.
+    ///
+    /// Command ids are millisecond timestamps (`cmd_{millis}`), so two commands
+    /// can collide. A collision must never overwrite the running state of the
+    /// earlier command: the id is suffixed until it is free, and the caller is
+    /// expected to report the id that comes back.
     pub fn register(
         &mut self,
         id: String,
         pid: Option<u32>,
         tx: broadcast::Sender<OutputLine>,
-    ) -> Result<(), String> {
+        description: Option<String>,
+        persistent: bool,
+    ) -> Result<String, String> {
         if self.states.len() >= self.max_concurrent {
             return Err(format!(
                 "Maximum concurrent commands reached: {}",
                 self.max_concurrent
             ));
         }
+        let mut id = id;
+        if self.states.contains_key(&id) {
+            let mut suffix = 1u32;
+            loop {
+                let candidate = format!("{}-{}", id, suffix);
+                if !self.states.contains_key(&candidate) {
+                    id = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
         let now = Instant::now();
         let (exit_tx, exit_rx) = watch::channel(None);
         self.states.insert(
-            id,
+            id.clone(),
             MonitorState {
                 last_activity: now,
                 exit_code: None,
@@ -68,10 +103,12 @@ impl AsyncCommandManager {
                 tx,
                 output_history: VecDeque::with_capacity(MAX_OUTPUT_HISTORY),
                 exit_tx,
+                description,
+                persistent,
                 _exit_rx: exit_rx,
             },
         );
-        Ok(())
+        Ok(id)
     }
 
     pub fn get(&self, id: &str) -> Option<&MonitorState> {
@@ -81,6 +118,14 @@ impl AsyncCommandManager {
     pub fn cleanup_expired(&mut self, timeout_secs: u64) {
         let now = Instant::now();
         self.states.retain(|_, state| {
+            // A persistent command must survive cleanup while it is still
+            // running (its only other exit is an explicit Monitor signal).
+            // Once it has finished, normal expiry applies again so a long
+            // session cannot accumulate uncollectable states (register()
+            // refuses new commands at max_concurrent).
+            if state.persistent && state.exit_code.is_none() {
+                return true;
+            }
             let elapsed = now.duration_since(state.last_activity).as_secs();
             elapsed < timeout_secs
         });
@@ -249,31 +294,56 @@ pub struct CommandOutput {
 /// the same kill / grace-period / output-capture semantics.
 pub struct CommandRunner;
 
+/// A still-running child handed back when a sync wait hits its timeout.
+///
+/// A1 semantics: the process keeps running and its pipes stay open so the
+/// caller can register it for Monitor tracking without losing the output
+/// produced before the timeout.
+pub struct PendingChild {
+    pub child: tokio::process::Child,
+    pub pid: Option<u32>,
+    pub stdout: Option<tokio::process::ChildStdout>,
+    pub stderr: Option<tokio::process::ChildStderr>,
+}
+
+/// Outcome of a sync wait.
+pub enum SyncWait {
+    /// The child finished inside the timeout; output is captured.
+    Finished(CommandOutput),
+    /// The timeout elapsed and nothing was killed: the live child is handed
+    /// back for background monitoring (A1). Boxed because a live child is much
+    /// larger than a finished output.
+    TimedOut(Box<PendingChild>),
+}
+
 impl CommandRunner {
-    /// Run a `tokio::process::Command` with timeout, capturing stdout/stderr.
+    /// Run a `tokio::process::Command` with a timeout, capturing stdout/stderr.
     ///
-    /// This is the unified implementation extracted from `bash.rs` sync mode.
-    /// It handles:
-    /// - spawning the child
-    /// - waiting with a `tokio::select!` timeout
-    /// - sending `kill` via `AsyncCommandManager::send_signal` (process-group first,
-    ///   ESRCH fallback to single-process)
-    /// - a 500 ms grace period after the signal
-    /// - asynchronous stdout/stderr collection
+    /// Unlike the historical kill-on-timeout helper, a timeout here is
+    /// **non-destructive**: the still-running child (and its pipe handles) is
+    /// returned as [`SyncWait::TimedOut`] so the caller can hand it to the
+    /// Monitor machinery (A1: sync timeout converts to a background command).
+    /// `Err` is reserved for spawn/stdin failures.
     pub async fn run_with_timeout(
         cmd: &mut tokio::process::Command,
         timeout_secs: u64,
         stdin_content: Option<&str>,
-    ) -> Result<CommandOutput, String> {
+    ) -> Result<SyncWait, String> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         if stdin_content.is_some() {
             cmd.stdin(std::process::Stdio::piped());
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn command: {}", e))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            // E-SYS-05: name the executable and add a PATH hint so "program not
+            // found" from a missing shell (e.g. `shell="pwsh"`) is actionable.
+            format!(
+                "Failed to spawn command '{}': {}. Check that the executable is installed and available on PATH.",
+                cmd.as_std().get_program().to_string_lossy(),
+                e
+            )
+        })?;
 
         if let Some(content) = stdin_content {
             if let Some(mut stdin) = child.stdin.take() {
@@ -288,30 +358,21 @@ impl CommandRunner {
         let stdout_handle = child.stdout.take();
         let stderr_handle = child.stderr.take();
 
-        let status = tokio::select! {
-            result = child.wait() => {
-                result.map_err(|e| format!("Failed to execute command: {}", e))?
-            }
-            _ = tokio::time::sleep(tokio::time::Duration::from_secs(timeout_secs)) => {
-                if let Some(p) = pid {
-                    let _ = AsyncCommandManager::send_signal(p, "kill").await;
-                } else {
-                    let _ = child.start_kill();
-                }
-                match tokio::time::timeout(
-                    tokio::time::Duration::from_millis(500),
-                    child.wait(),
-                ).await {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        tracing::warn!("[AUDIT] Command timed out, wait after kill failed: {}", e);
-                        return Err(format!("Command timed out after {} seconds", timeout_secs));
-                    }
-                    Err(_) => {
-                        tracing::warn!("[AUDIT] Command timed out, process did not exit within grace period after kill");
-                        return Err(format!("Command timed out after {} seconds", timeout_secs));
-                    }
-                }
+        let status = match tokio::time::timeout(
+            tokio::time::Duration::from_secs(timeout_secs),
+            child.wait(),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(|e| format!("Failed to execute command: {}", e))?,
+            Err(_) => {
+                // Timeout: hand the live child back instead of killing it.
+                return Ok(SyncWait::TimedOut(Box::new(PendingChild {
+                    child,
+                    pid,
+                    stdout: stdout_handle,
+                    stderr: stderr_handle,
+                })));
             }
         };
 
@@ -331,11 +392,11 @@ impl CommandRunner {
         };
         let (stdout, stderr) = tokio::join!(read_stdout, read_stderr);
 
-        Ok(CommandOutput {
+        Ok(SyncWait::Finished(CommandOutput {
             stdout,
             stderr,
             exit_code: status.code(),
-        })
+        }))
     }
 
     /// Synchronous wrapper for `std::process::Command` with timeout polling.
@@ -347,9 +408,13 @@ impl CommandRunner {
         cmd: &mut std::process::Command,
         timeout_secs: u64,
     ) -> Result<std::process::Output, String> {
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn command: {}", e))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to spawn command '{}': {}. Check that the executable is installed and available on PATH.",
+                cmd.get_program().to_string_lossy(),
+                e
+            )
+        })?;
 
         let start = std::time::Instant::now();
         let timeout = std::time::Duration::from_secs(timeout_secs);

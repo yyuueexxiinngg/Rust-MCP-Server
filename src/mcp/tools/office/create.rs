@@ -8,10 +8,9 @@
 
 use super::docx_content::{self, ContentBlock};
 use super::read::{check_office_uncompressed_size, MAX_OFFICE_UNCOMPRESSED_SIZE};
-use super::{blocks_provided, edit_docx, pptx_content, OfficeParams};
+use super::{blocks_provided, edit_docx, pptx_content, pptx_package, OfficeParams};
 use crate::tool_err;
 use crate::utils::file_utils::{check_file_size, ensure_path_within_working_dir, strip_unc_prefix};
-use crate::utils::markdown_to_docx::markdown_to_docx_children_full;
 use rmcp::model::CallToolResult;
 use serde::Serialize;
 use std::path::Path;
@@ -157,6 +156,15 @@ fn create_blocking(params: &OfficeParams, working_dir: &Path) -> CreateResult {
                 .to_string(),
         );
     }
+    // r6-office-56 修正轮: `chart_data` addresses an existing chart
+    // (operation="set_chart_data"); a create call receives it only by mistake.
+    if params.chart_data.is_some() {
+        return create_error(
+            path,
+            "'chart_data' is only supported by operation=\"set_chart_data\"; operation=\"create\" does not consume it."
+                .to_string(),
+        );
+    }
     if matches!(
         params.location.as_deref(),
         Some("block_below" | "block_between")
@@ -166,6 +174,31 @@ fn create_blocking(params: &OfficeParams, working_dir: &Path) -> CreateResult {
             "'location'=\"block_below\"/\"block_between\" is only used by operation=\"replace\"/\"delete\"."
                 .to_string(),
         );
+    }
+    // r6-pdf-a P2-1: the PDF encryption / page-structure / text parameters
+    // belong to the read and edit faces; a create call receives them only by
+    // mistake, so fail loudly instead of dropping them (plan §2.1).
+    for (name, provided) in [
+        ("password", params.password.is_some()),
+        ("rotation", params.rotation.is_some()),
+        ("page_indices", params.page_indices.is_some()),
+        ("output_path", params.output_path.is_some()),
+        ("output_dir", params.output_dir.is_some()),
+        ("position_x", params.position_x.is_some()),
+        ("position_y", params.position_y.is_some()),
+        ("font_size", params.font_size.is_some()),
+        ("color", params.color.is_some()),
+        ("font_file", params.font_file.is_some()),
+    ] {
+        if provided {
+            return create_error(
+                path,
+                format!(
+                    "'{}' is only supported by the PDF read/edit operations; operation=\"create\" does not consume it.",
+                    name
+                ),
+            );
+        }
     }
 
     let canonical_path = match ensure_path_within_working_dir(Path::new(path), working_dir) {
@@ -247,16 +280,19 @@ fn create_blocking(params: &OfficeParams, working_dir: &Path) -> CreateResult {
                 );
             }
             if let Some(ref md) = params.markdown {
-                if let Err(e) = create_docx_from_markdown(md, &canonical_path) {
-                    return create_error(&display_path, e);
-                }
+                let warnings = match create_docx_from_markdown(md, &canonical_path, working_dir) {
+                    Ok(warnings) => warnings,
+                    Err(e) => return create_error(&display_path, e),
+                };
                 if let Err(e) = apply_create_properties(&canonical_path, params) {
                     return created_file_error(&canonical_path, &display_path, e);
                 }
-                return create_ok(
-                    &display_path,
-                    format!("DOCX file created from markdown at '{}'", display_path),
-                );
+                let mut message =
+                    format!("DOCX file created from markdown at '{}'", display_path);
+                if !warnings.is_empty() {
+                    message.push_str(&format!(". {}", warnings.join("; ")));
+                }
+                return create_ok(&display_path, message);
             }
             let paragraphs = match params.paragraphs.as_ref() {
                 Some(p) => p,
@@ -283,6 +319,16 @@ fn create_blocking(params: &OfficeParams, working_dir: &Path) -> CreateResult {
             )
         }
         "xlsx" => {
+            // P3-4 (RUN-2B): `csv` used to win silently over `sheets`. An
+            // ambiguous call now fails loudly (the acceptance run showed the
+            // sheets being dropped without any warning).
+            if params.csv.is_some() && params.sheets.is_some() {
+                return create_error(
+                    &display_path,
+                    "'sheets' and 'csv' are mutually exclusive for xlsx creation; pass exactly one."
+                        .to_string(),
+                );
+            }
             if let Some(ref csv) = params.csv {
                 if let Err(e) = create_xlsx_from_csv(csv, &canonical_path) {
                     return create_error(&display_path, e);
@@ -372,7 +418,12 @@ fn create_blocking(params: &OfficeParams, working_dir: &Path) -> CreateResult {
                     )
                 }
             };
-            if let Err(e) = create_pdf_from_markdown(md, &canonical_path) {
+            // Pure-Rust engine (r6-pdf-cd D2): no LibreOffice, no external
+            // program; markdown image references stay restricted to the
+            // working directory (P2-1).
+            if let Err(e) =
+                crate::utils::pdf_create::create_pdf_from_markdown(md, &canonical_path, working_dir)
+            {
                 return create_error(&display_path, e);
             }
             create_ok(
@@ -585,18 +636,23 @@ fn create_docx(paragraphs: &[String], path: &Path) -> Result<(), String> {
     for para_text in paragraphs {
         docx = docx.add_paragraph(Paragraph::new().add_run(Run::new().add_text(para_text)));
     }
-    let mut output = Vec::new();
-    docx.build()
-        .pack(&mut std::io::Cursor::new(&mut output))
-        .map_err(|e| tool_err!("build DOCX", e))?;
+    let output = docx_content::pack_docx_bytes(docx)?;
     std::fs::write(path, &output).map_err(|e| tool_err!("write DOCX file", e))?;
     Ok(())
 }
 
-fn create_docx_from_markdown(markdown: &str, path: &Path) -> Result<(), String> {
+/// Markdown → DOCX. Returns the image warnings of the conversion (D05): an
+/// `![alt](path)` that cannot be embedded is reported instead of being
+/// replaced by literal `[Image: …]` text.
+fn create_docx_from_markdown(
+    markdown: &str,
+    path: &Path,
+    working_dir: &Path,
+) -> Result<Vec<String>, String> {
     use docx_rs::*;
 
-    let children = markdown_to_docx_children_full(markdown);
+    let (children, warnings) =
+        docx_content::markdown_to_children_with_images(markdown, working_dir)?;
     let mut docx = Docx::new();
     docx_content::ensure_docx_styles(&mut docx, &[]);
     for child in children {
@@ -621,12 +677,9 @@ fn create_docx_from_markdown(markdown: &str, path: &Path) -> Result<(), String> 
         }
     }
 
-    let mut output = Vec::new();
-    docx.build()
-        .pack(&mut std::io::Cursor::new(&mut output))
-        .map_err(|e| tool_err!("build DOCX", e))?;
+    let output = docx_content::pack_docx_bytes(docx)?;
     std::fs::write(path, &output).map_err(|e| tool_err!("write DOCX file", e))?;
-    Ok(())
+    Ok(warnings)
 }
 
 /// F-D2/F-D3: build a DOCX from the structured `blocks` model. Style baseline
@@ -663,16 +716,75 @@ fn create_docx_from_blocks(
         }
     }
 
-    let mut output = Vec::new();
-    docx.build()
-        .pack(&mut std::io::Cursor::new(&mut output))
-        .map_err(|e| tool_err!("build DOCX", e))?;
+    let output = docx_content::pack_docx_bytes(docx)?;
     std::fs::write(path, &output).map_err(|e| tool_err!("write DOCX file", e))?;
+    Ok(())
+}
+
+/// Excel's sheet-name rules, checked before the workbook is built.
+///
+/// fullfix RUN-2B (P2-2): `rust_xlsxwriter` only reports a duplicate name when
+/// `Workbook::save` runs, i.e. after the target file has already been created
+/// — the acceptance run was left with a zero-byte `.xlsx` that locked the path
+/// for every later `create`. Validating first (and saving atomically) keeps a
+/// rejected creation free of residue.
+fn validate_sheet_names<'a, I>(names: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut seen: Vec<String> = Vec::new();
+    for name in names {
+        if name.is_empty() {
+            return Err("Worksheet name must not be blank.".to_string());
+        }
+        if name.chars().count() > 31 {
+            return Err(format!(
+                "Worksheet name '{}' exceeds Excel's 31-character limit.",
+                name
+            ));
+        }
+        if name.contains(['*', '?', ':', '[', ']', '\\', '/']) {
+            return Err(format!(
+                "Worksheet name '{}' contains an invalid character (Excel rejects * ? : [ ] \\ /).",
+                name
+            ));
+        }
+        if name.starts_with('\'') || name.ends_with('\'') {
+            return Err(format!(
+                "Worksheet name '{}' must not start or end with an apostrophe.",
+                name
+            ));
+        }
+        let folded = name.to_lowercase();
+        if seen.contains(&folded) {
+            return Err(format!(
+                "Worksheet name '{}' has already been used in this workbook (Excel sheet names are case-insensitive).",
+                name
+            ));
+        }
+        seen.push(folded);
+    }
+    Ok(())
+}
+
+/// Save the workbook through a temporary file in the target directory and
+/// rename it into place: a save-time failure leaves no partial file and the
+/// path stays reusable (P2-2).
+fn save_xlsx_atomically(workbook: &mut rust_xlsxwriter::Workbook, path: &Path) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| tool_err!("create temporary XLSX file", e))?;    workbook
+        .save(temp.path())
+        .map_err(|e| tool_err!("save XLSX file", e))?;
+    let temp_path = temp.into_temp_path();
+    std::fs::rename(&temp_path, path).map_err(|e| super::save_failure(path, &e))?;
     Ok(())
 }
 
 fn create_xlsx(sheets: &[crate::mcp::tools::write::SheetInput], path: &Path) -> Result<(), String> {
     use rust_xlsxwriter::Workbook;
+
+    validate_sheet_names(sheets.iter().map(|sheet| sheet.name.as_str()))?;
 
     let mut workbook = Workbook::new();
     for sheet in sheets {
@@ -696,10 +808,7 @@ fn create_xlsx(sheets: &[crate::mcp::tools::write::SheetInput], path: &Path) -> 
             }
         }
     }
-    workbook
-        .save(path)
-        .map_err(|e| tool_err!("save XLSX file", e))?;
-    Ok(())
+    save_xlsx_atomically(&mut workbook, path)
 }
 
 fn parse_csv_line(line: &str) -> Vec<String> {
@@ -820,9 +929,10 @@ fn parse_csv_records(csv: &str) -> Vec<(String, Vec<Vec<String>>)> {
 fn create_xlsx_from_csv(csv: &str, path: &Path) -> Result<(), String> {
     use rust_xlsxwriter::Workbook;
 
-    let mut workbook = Workbook::new();
     let all_sheets = parse_csv_records(csv);
+    validate_sheet_names(all_sheets.iter().map(|(name, _)| name.as_str()))?;
 
+    let mut workbook = Workbook::new();
     for (name, rows) in &all_sheets {
         let worksheet = workbook.add_worksheet();
         worksheet
@@ -839,10 +949,7 @@ fn create_xlsx_from_csv(csv: &str, path: &Path) -> Result<(), String> {
         }
     }
 
-    workbook
-        .save(path)
-        .map_err(|e| tool_err!("save XLSX file", e))?;
-    Ok(())
+    save_xlsx_atomically(&mut workbook, path)
 }
 
 /// Builds the PPTX deck for `operation="create"`.
@@ -901,6 +1008,10 @@ fn create_pptx(
     }
 
     let bytes = pres.build().map_err(|e| tool_err!("build PPTX file", e))?;
+    // N02: a page asked for a `title`/`content` its layout cannot host fails
+    // here, before the deck reaches the disk (create refuses to overwrite, so
+    // the path stays reusable).
+    pptx_package::ensure_deck_slides_host_title_content(&bytes, slides)?;
     pptx_content::write_pptx_deck(path, &bytes, &plans)?;
 
     let mut summary = String::new();
@@ -938,58 +1049,6 @@ fn parse_pptx_layout(layout: &str, slide_index: usize) -> Result<ppt_rs::SlideLa
             other, slide_index
         )),
     }
-}
-
-fn create_pdf_from_markdown(markdown: &str, path: &Path) -> Result<(), String> {
-    use crate::utils::office_converter;
-
-    let soffice = office_converter::find_libreoffice().ok_or_else(|| {
-        "LibreOffice is required to create PDF files from markdown. Please install LibreOffice."
-            .to_string()
-    })?;
-
-    let tmp_md = tempfile::Builder::new()
-        .prefix("mcp_md_")
-        .suffix(".md")
-        .tempfile()
-        .map_err(|e| tool_err!("create temp file", e))?;
-
-    std::io::Write::write_all(&mut tmp_md.as_file(), markdown.as_bytes())
-        .map_err(|e| tool_err!("write temp markdown", e))?;
-
-    let out_dir = tempfile::tempdir().map_err(|e| tool_err!("create temp dir", e))?;
-
-    let output = std::process::Command::new(&soffice)
-        .args(["--headless", "--convert-to", "pdf", "--outdir"])
-        .arg(out_dir.path())
-        .arg(tmp_md.path())
-        .output()
-        .map_err(|e| tool_err!("run LibreOffice for PDF conversion", e))?;
-
-    if !output.status.success() {
-        return Err(format!(
-            "PDF conversion failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    let stem = tmp_md
-        .path()
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    let pdf_path = out_dir.path().join(format!("{}.pdf", stem));
-    if !pdf_path.exists() {
-        return Err("LibreOffice conversion failed: output file not found".to_string());
-    }
-    std::fs::copy(&pdf_path, path).map_err(|e| tool_err!("copy PDF to destination", e))?;
-
-    // Explicitly clean up temporary files and directories to ensure
-    // intermediate products are removed even if the process later panics.
-    drop(out_dir);
-    drop(tmp_md);
-
-    Ok(())
 }
 
 fn create_ipynb(cells: &[crate::mcp::tools::write::CellInput], path: &Path) -> Result<(), String> {
@@ -1040,51 +1099,9 @@ mod tests {
     use crate::mcp::tools::write::{CellInput, SheetInput, SlideInput};
 
     fn params(operation: &str, file_type: Option<&str>, path: &Path) -> OfficeParams {
-        OfficeParams {
-            operation: operation.to_string(),
-            file_type: file_type.map(str::to_string),
-            path: path.to_string_lossy().to_string(),
-            read_mode: None,
-            sheet_name: None,
-            image_dpi: None,
-            image_format: None,
-            markdown: None,
-            blocks: None,
-            paragraphs: None,
-            sheets: None,
-            csv: None,
-            slides: None,
-            cells: None,
-            template_path: None,
-            old_string: None,
-            new_string: None,
-            occurrence: None,
-            find_text: None,
-            location: None,
-            element_type: None,
-            format_type: None,
-            format_options: None,
-            table_options: None,
-            image_path: None,
-            image_width: None,
-            slide_index: None,
-            shape_index: None,
-            page_index: None,
-            table_index: None,
-            row_index: None,
-            col_index: None,
-            cell_text: None,
-            merge_paths: None,
-            page_breaks: None,
-            end_text: None,
-            properties: None,
-            image_options: None,
-            elements: None,
-            layout: None,
-            source_slide_index: None,
-            to_index: None,
-            notes: None,
-        }
+        let mut params = crate::mcp::tools::office::test_fixtures::office_params(operation, path);
+        params.file_type = file_type.map(str::to_string);
+        params
     }
 
     async fn run_create(params: OfficeParams, dir: &Path) -> serde_json::Value {
@@ -1542,7 +1559,7 @@ mod tests {
             v["error"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("exceeds maximum allowed size"),
+                .contains("exceeds the"),
             "{v}"
         );
         assert!(!out.exists());
@@ -1898,12 +1915,241 @@ mod tests {
         assert!(markdown.contains("item one"), "{markdown}");
         assert!(markdown.contains("1. "), "{markdown}");
         assert!(markdown.contains("> quoted line"), "{markdown}");
-        // NOTE: the read face does not resolve hyperlink rels back to URLs yet
-        // (`HyperlinkData::External.path` is writer-only), so only the link
-        // text roundtrips here; the rels assertion lives in the ten-types test.
-        assert!(markdown.contains("site"), "{markdown}");
+        // D09: the read face resolves the hyperlink relationship of
+        // `word/_rels/document.xml.rels` back to the target URL (the docx-rs
+        // reader only fills `rid`; `HyperlinkData::External.path` is a
+        // writer-only field).
+        assert!(
+            markdown.contains("[site](https://example.com)"),
+            "{markdown}"
+        );
         assert!(markdown.contains("| --- | --- |"), "{markdown}");
         assert!(markdown.contains("h1"), "{markdown}");
+    }
+
+    #[tokio::test]
+    async fn test_d08_read_text_distinguishes_bullet_and_ordered_lists() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("d08.docx");
+        let p = block_params(
+            "create",
+            &file_path,
+            serde_json::json!([
+                {"type": "list", "ordered": false, "items": [{"text": "BulletA"}, {"text": "BulletNested", "level": 1}, {"text": "BulletB"}]},
+                {"type": "list", "ordered": true, "items": [{"text": "OrderedA"}, {"text": "OrderedB"}]}
+            ]),
+        );
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let data = std::fs::read(&file_path).unwrap();
+        let markdown =
+            crate::utils::office_extract::extract_docx_markdown(&data).expect("read back");
+        // D08: `w:numFmt="bullet"` levels used to render as `1.` like the
+        // ordered ones.
+        assert!(markdown.contains("- BulletA"), "{markdown}");
+        assert!(markdown.contains("\n    - BulletNested"), "{markdown}");
+        assert!(markdown.contains("- BulletB"), "{markdown}");
+        assert!(!markdown.contains("1. BulletA"), "{markdown}");
+        assert!(markdown.contains("1. OrderedA"), "{markdown}");
+        assert!(markdown.contains("2. OrderedB"), "{markdown}");
+    }
+
+    #[tokio::test]
+    async fn test_d18_markdown_table_writes_one_grid_col_per_column() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("d18.docx");
+        let mut p = params("create", Some("docx"), &file_path);
+        p.markdown =
+            Some("| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |".to_string());
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let document = read_zip_entry(&file_path, "word/document.xml");
+        // D18: the markdown path used to emit an empty `<w:tblGrid />`, which
+        // readers such as python-docx report as `3 x 0` columns.
+        assert_eq!(
+            document.matches("<w:gridCol ").count(),
+            3,
+            "{document}"
+        );
+        assert!(!document.contains("<w:tblGrid />"), "{document}");
+        assert!(!document.contains("<w:tblGrid></w:tblGrid>"), "{document}");
+        // The widths add up to the default content width (8504 twips).
+        let widths: Vec<u32> = document
+            .split("<w:gridCol ")
+            .skip(1)
+            .filter_map(|chunk| {
+                chunk
+                    .split("w:w=\"")
+                    .nth(1)?
+                    .split('"')
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .collect();
+        assert_eq!(widths.iter().sum::<u32>(), 8504, "{document}");
+    }
+
+    #[tokio::test]
+    async fn test_d20_markdown_link_is_a_real_hyperlink_and_quote_matches_blocks() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("d20.docx");
+        let mut p = params("create", Some("docx"), &file_path);
+        p.markdown = Some("[site](https://example.com/lnk)\n\n> quoted line".to_string());
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let document = read_zip_entry(&file_path, "word/document.xml");
+        // D20④: the target used to live only in styled text.
+        assert!(document.contains("<w:hyperlink"), "{document}");
+        let rels = read_zip_entry(&file_path, "word/_rels/document.xml.rels");
+        assert!(rels.contains("https://example.com/lnk"), "{rels}");
+        // D20③: the markdown path now writes the same `Quote` style the
+        // `blocks` face writes.
+        assert!(
+            document.contains(r#"<w:pStyle w:val="Quote" />"#),
+            "{document}"
+        );
+
+        let data = std::fs::read(&file_path).unwrap();
+        let markdown =
+            crate::utils::office_extract::extract_docx_markdown(&data).expect("read back");
+        assert!(
+            markdown.contains("[site](https://example.com/lnk)"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("> quoted line"), "{markdown}");
+    }
+
+    #[tokio::test]
+    async fn test_d15_info_images_counts_media_files() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let png = temp_dir.path().join("dot.png");
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2,
+            2,
+            image::Rgb([0, 128, 255]),
+        ))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .expect("write test image");
+
+        let file_path = temp_dir.path().join("d15.pptx");
+        let mut p = params("create", Some("pptx"), &file_path);
+        p.slides = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "title": "One",
+                "content": ["bullet"],
+                "elements": [{"type": "image", "path": png.to_string_lossy()}]
+            }))
+            .expect("slide fixture"),
+            serde_json::from_value(serde_json::json!({"title": "Two"}))
+                .expect("slide fixture"),
+        ]);
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let stats = crate::utils::office_stats::get_office_document_stats(
+            &std::fs::read(&file_path).unwrap(),
+            "pptx",
+        );
+        // D15: `ppt/slides/_rels/*` used to be counted as images too, so a deck
+        // reported one image per relationship entry (11 for a one-picture
+        // deck). The media directory is the bookkeeping `read_mode=images` uses.
+        assert_eq!(stats.images, Some(1), "{stats:?}");
+        assert_eq!(stats.pages, Some(2), "{stats:?}");
+    }
+
+    #[tokio::test]
+    async fn test_d16_outline_marks_image_and_page_break_paragraphs() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let png = temp_dir.path().join("dot.png");
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2,
+            2,
+            image::Rgb([255, 0, 0]),
+        ))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .expect("write test image");
+
+        let file_path = temp_dir.path().join("d16.docx");
+        let p = block_params(
+            "create",
+            &file_path,
+            serde_json::json!([
+                {"type": "paragraph", "text": "before"},
+                {"type": "image", "path": png.to_string_lossy(), "width": 1.0},
+                {"type": "page_break"},
+                {"type": "paragraph", "text": "after"}
+            ]),
+        );
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let outline = crate::utils::office_extract::extract_docx_outline(
+            &std::fs::read(&file_path).unwrap(),
+        )
+        .expect("outline");
+        // D16: both paragraphs used to read `(empty)`.
+        assert!(outline.contains("\"(image)\""), "{outline}");
+        assert!(outline.contains("\"(page break)\""), "{outline}");
+    }
+
+    #[tokio::test]
+    async fn test_d09_read_text_resolves_external_hyperlink_target() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("d09.docx");
+        let p = block_params(
+            "create",
+            &file_path,
+            serde_json::json!([
+                {"type": "paragraph", "text": "before"},
+                {"type": "hyperlink", "text": "site", "url": "https://example.com/hl"},
+                {"type": "paragraph", "text": "after"}
+            ]),
+        );
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let data = std::fs::read(&file_path).unwrap();
+        let markdown =
+            crate::utils::office_extract::extract_docx_markdown(&data).expect("read back");
+        assert!(
+            markdown.contains("[site](https://example.com/hl)"),
+            "{markdown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_d09_read_text_without_the_hyperlink_relationship_falls_back_to_text() {
+        // A document whose `w:hyperlink` points at an `r:id` no relationship
+        // defines must still be readable: the link degrades to its bare text,
+        // nothing panics. The hyperlink is built from the struct (not
+        // `Hyperlink::new`) so docx-rs registers no relationship for it.
+        let link = docx_rs::Hyperlink {
+            link: docx_rs::HyperlinkData::External {
+                rid: "rIdMissing".to_string(),
+                path: String::new(),
+            },
+            history: None,
+            children: vec![docx_rs::ParagraphChild::Run(Box::new(
+                docx_rs::Run::new().add_text("site"),
+            ))],
+        };
+        let docx = docx_rs::Docx::new().add_paragraph(
+            docx_rs::Paragraph::new().add_hyperlink(link),
+        );
+        let mut output = Vec::new();
+        docx.build()
+            .pack(&mut std::io::Cursor::new(&mut output))
+            .expect("pack");
+
+        let data = output;
+        let markdown =
+            crate::utils::office_extract::extract_docx_markdown(&data).expect("read back");
+        assert!(markdown.contains("site"), "{markdown}");
+        assert!(!markdown.contains("https://example.com/hl"), "{markdown}");
     }
 
     #[tokio::test]
@@ -2231,6 +2477,146 @@ mod tests {
             "{v}"
         );
         assert!(!file_path.exists());
+
+        // r6-office-56 修正轮: `chart_data` belongs to set_chart_data too.
+        let mut p = params("create", Some("docx"), &file_path);
+        p.markdown = Some("body".to_string());
+        p.chart_data = Some(
+            serde_json::from_str(r#"{"categories":["Q1"],"series":[{"name":"s","values":[1.0]}]}"#)
+                .expect("chart data"),
+        );
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'chart_data' is only supported by operation=\"set_chart_data\""),
+            "{v}"
+        );
+        assert!(!file_path.exists());
+    }
+
+    /// r6-pdf-cd D2: `operation="create"` produces a PDF through the pure-Rust
+    /// engine (no LibreOffice) and the result reads back (§6.1 creation row).
+    /// The font comes from `PDFRS_UNICODE_FONT_PATH`, which `main` sets once at
+    /// startup — the test emulates that through the shared guard (R3: same lock
+    /// as `utils::pdf_create`, so the default parallel `cargo test` cannot race).
+    #[tokio::test]
+    async fn test_office_create_pdf_from_markdown() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file = temp_dir.path().join("created.pdf");
+        let detected = crate::utils::pdf_font::detect_system_font()
+            .ok()
+            .map(|(path, _)| path);
+        let _env_guard = crate::utils::pdf_create::test_env::EnvFontGuard::set(detected.as_deref());
+        let markdown = if detected.is_some() {
+            "# 标题\n\n中文段落 Mixed Latin text.\n"
+        } else {
+            "# Title\n\nLatin only.\n"
+        };
+
+        let mut p = params("create", Some("pdf"), &file);
+        p.markdown = Some(markdown.to_string());
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let data = std::fs::read(&file).unwrap();
+        let document = lopdf::Document::load_mem(&data).expect("created PDF parses");
+        assert!(!document.get_pages().is_empty());
+        let (text, _) = crate::utils::office_extract::extract_pdf_text_with_stats(&data, None)
+            .expect("created PDF reads back");
+        if detected.is_some() {
+            assert!(text.contains("标题"), "got: {text}");
+            assert!(text.contains("中文段落"), "got: {text}");
+        }
+        assert!(text.contains("Latin"), "got: {text}");
+
+        // Creation still refuses to overwrite.
+        let mut p = params("create", Some("pdf"), &file);
+        p.markdown = Some("other".to_string());
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("already exists"),
+            "{v}"
+        );
+
+        // P2-1: an image reference outside the working directory is refused.
+        let outside = temp_dir.path().join("outside.png");
+        std::fs::write(&outside, b"not an image").unwrap();
+        let sandbox = temp_dir.path().join("sandbox");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let nested = sandbox.join("nested.pdf");
+        let mut p = params("create", Some("pdf"), &nested);
+        p.markdown = Some(format!("# T\n\n![x]({})\n", outside.display()));
+        let v = run_create(p, &sandbox).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("is restricted to the working directory"),
+            "{v}"
+        );
+        assert!(!nested.exists());
+    }
+
+    /// r6-pdf-a P2-1: PDF read/edit-only parameters must fail loudly on the
+    /// create face instead of being silently ignored (plan §2.1 guard rule).
+    #[tokio::test]
+    async fn test_office_create_rejects_pdf_face_parameters() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+
+        for (name, apply) in [
+            (
+                "password",
+                (|p: &mut OfficeParams| p.password = Some("secret".to_string()))
+                    as fn(&mut OfficeParams),
+            ),
+            ("rotation", |p: &mut OfficeParams| p.rotation = Some(90)),
+            ("page_indices", |p: &mut OfficeParams| {
+                p.page_indices = Some(vec![0])
+            }),
+            ("output_path", |p: &mut OfficeParams| {
+                p.output_path = Some("out.pdf".to_string())
+            }),
+            ("output_dir", |p: &mut OfficeParams| {
+                p.output_dir = Some("out".to_string())
+            }),
+            ("position_x", |p: &mut OfficeParams| {
+                p.position_x = Some(10.0)
+            }),
+            ("position_y", |p: &mut OfficeParams| {
+                p.position_y = Some(10.0)
+            }),
+            ("font_size", |p: &mut OfficeParams| p.font_size = Some(10.0)),
+            ("color", |p: &mut OfficeParams| {
+                p.color = Some("#000000".to_string())
+            }),
+            ("font_file", |p: &mut OfficeParams| {
+                p.font_file = Some("f.ttf".to_string())
+            }),
+        ] {
+            let file_path = temp_dir.path().join(format!("guarded-{name}.docx"));
+            let mut p = params("create", Some("docx"), &file_path);
+            p.markdown = Some("body".to_string());
+            apply(&mut p);
+            let v = run_create(p, temp_dir.path()).await;
+            assert_eq!(v["success"], false, "{name}: {v}");
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(&format!("'{}' is only supported", name)),
+                "{name}: {v}"
+            );
+            assert!(!v.to_string().contains("secret"), "{name}: {v}");
+            assert!(!file_path.exists(), "{name}");
+        }
     }
 
     // ---- fix2-office 批 4: PPTX elements + generation-time XML post-processing ----
@@ -2423,6 +2809,387 @@ mod tests {
         }
     }
 
+    /// M-1 + §3.2 family assertions + X-1/X-9 (round 6 batch 1), end to end
+    /// through `create`: 2 slides with 1 and 4 charts, every part checked by
+    /// its family root node and family reference rules, every embedded
+    /// workbook by calamine read-back.
+    #[tokio::test]
+    async fn test_office_create_pptx_chart_families_end_to_end() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("chart-families.pptx");
+        let mut p = params("create", Some("pptx"), &file_path);
+        p.slides = Some(vec![
+            element_slide(
+                "Categories",
+                r#"[{"type":"chart","chart_type":"bar","title":"bar-one","categories":["Q1","Q2"],
+                     "series":[{"name":"s1","values":[1.0,2.0]},{"name":"s2","values":[3.0,4.0]}]}]"#,
+                None,
+            ),
+            element_slide(
+                "Others",
+                r#"[{"type":"chart","chart_type":"pie","title":"pie-two","categories":["Q1","Q2"],
+                     "series":[{"name":"s-pie","values":[3.0,4.0]}]},
+                    {"type":"chart","chart_type":"doughnut","title":"doughnut-three","categories":["Q1","Q2"],
+                     "series":[{"name":"s-do","values":[5.0,6.0]}]},
+                    {"type":"chart","chart_type":"scatter","title":"scatter-four","categories":["Q1","Q2"],
+                     "series":[{"name":"s-sc","values":[7.0,8.0]},{"name":"s-sc2","values":[9.0,10.0]}]},
+                    {"type":"chart","chart_type":"bubble","title":"bubble-five","categories":["Q1","Q2"],
+                     "series":[{"name":"s-bub","values":[2.0,-3.0]}]}]"#,
+                None,
+            ),
+        ]);
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        // M-1: sum(charts) == chart part count, numbered across the deck.
+        let entries = zip_entries(&file_path);
+        let chart_count = entries
+            .iter()
+            .filter(|entry| entry.starts_with("ppt/charts/chart") && entry.ends_with(".xml"))
+            .count();
+        assert_eq!(chart_count, 5, "chart part count: {entries:?}");
+
+        let part =
+            |index: usize| read_zip_entry(&file_path, &format!("ppt/charts/chart{index}.xml"));
+        for (index, (root, title)) in [
+            (1, ("barChart", "bar-one")),
+            (2, ("pieChart", "pie-two")),
+            (3, ("doughnutChart", "doughnut-three")),
+            (4, ("scatterChart", "scatter-four")),
+            (5, ("bubbleChart", "bubble-five")),
+        ] {
+            let xml = part(index);
+            assert!(xml.contains(root), "chart{index} is not {root}: {xml}");
+            assert!(xml.contains(title), "chart{index} is not '{title}': {xml}");
+        }
+
+        // Category family: series i → its own column, renumbered points,
+        // c:ptCount, untouched categories.
+        let categories = part(1);
+        assert!(categories.contains("Sheet1!$B$2:$B$3"), "{categories}");
+        assert!(categories.contains("Sheet1!$C$2:$C$3"), "{categories}");
+        assert!(categories.contains("Sheet1!$A$2:$A$3"), "{categories}");
+        assert_eq!(num_cache_pt_counts(&categories), vec![2, 2], "{categories}");
+        assert_eq!(
+            num_cache_point_indices(&categories),
+            vec!["0", "1", "0", "1"],
+            "X-9: point indices must not repeat the literal 0: {categories}"
+        );
+
+        // Pie: references untouched (B val / A cat), inline rich name, just ptCount.
+        let pie = part(2);
+        assert!(pie.contains("Sheet1!$B$2:$B$3"), "{pie}");
+        assert!(pie.contains("Sheet1!$A$2:$A$3"), "{pie}");
+        assert!(
+            !pie.contains("Sheet1!$B$1"),
+            "pie names stay inline rich: {pie}"
+        );
+        assert_eq!(num_cache_pt_counts(&pie), vec![2], "{pie}");
+
+        // Doughnut: name formula reads $B$1, references untouched.
+        let doughnut = part(3);
+        assert!(doughnut.contains("Sheet1!$B$1"), "{doughnut}");
+        assert!(doughnut.contains("Sheet1!$B$2:$B$3"), "{doughnut}");
+        assert!(doughnut.contains("Sheet1!$A$2:$A$3"), "{doughnut}");
+        assert_eq!(num_cache_pt_counts(&doughnut), vec![2], "{doughnut}");
+
+        // Scatter: x keeps the numeric A column, y and the name cell split per
+        // series, every numeric cache carries ptCount.
+        let scatter = part(4);
+        assert_eq!(scatter.matches("Sheet1!$A$2:$A$3").count(), 2, "{scatter}");
+        assert!(scatter.contains("Sheet1!$B$2:$B$3"), "{scatter}");
+        assert!(scatter.contains("Sheet1!$C$2:$C$3"), "{scatter}");
+        assert!(scatter.contains("Sheet1!$B$1"), "{scatter}");
+        assert!(scatter.contains("Sheet1!$C$1"), "{scatter}");
+        assert_eq!(
+            scatter.matches("Sheet1!$B$2:$B$3").count(),
+            1,
+            "yVal must be split per series: {scatter}"
+        );
+        assert_eq!(num_cache_pt_counts(&scatter), vec![2, 2, 2, 2], "{scatter}");
+
+        // Bubble: the generated A/B/C references stay, every cache gains ptCount.
+        let bubble = part(5);
+        assert!(bubble.contains("Sheet1!$A$2:$A$3"), "{bubble}");
+        assert!(bubble.contains("Sheet1!$B$2:$B$3"), "{bubble}");
+        assert!(bubble.contains("Sheet1!$C$2:$C$3"), "{bubble}");
+        assert_eq!(num_cache_pt_counts(&bubble), vec![2, 2, 2], "{bubble}");
+
+        // X-1: every embedded workbook is the chart's real data, not the
+        // ppt-rs reference file, and calamine reads the family layout back.
+        for (index, rows) in [
+            (
+                1,
+                vec![
+                    vec!["", "s1", "s2"],
+                    vec!["Q1", "1", "3"],
+                    vec!["Q2", "2", "4"],
+                ],
+            ),
+            (2, vec![vec!["", "s-pie"], vec!["Q1", "3"], vec!["Q2", "4"]]),
+            (3, vec![vec!["", "s-do"], vec!["Q1", "5"], vec!["Q2", "6"]]),
+            (
+                4,
+                vec![
+                    vec!["", "s-sc", "s-sc2"],
+                    vec!["1", "7", "9"],
+                    vec!["2", "8", "10"],
+                ],
+            ),
+            (
+                5,
+                vec![
+                    vec!["", "s-bub", ""],
+                    vec!["1", "2", "2"],
+                    vec!["2", "-3", "3"],
+                ],
+            ),
+        ] {
+            let workbook = read_zip_bytes(
+                &file_path,
+                &format!("ppt/embeddings/Microsoft_Excel_Sheet{index}.xlsx"),
+            );
+            assert!(
+                workbook.as_slice() != ppt_rs::generator::charts::reference_workbook_bytes(),
+                "Sheet{index} must not be the static reference workbook (X-1)"
+            );
+            assert_eq!(read_workbook_rows(&workbook), rows, "Sheet{index}");
+        }
+    }
+
+    /// Every one of the 21 chart types gets a real embedded workbook (the
+    /// X-1 全族口径), readable with the generated category/value columns.
+    #[tokio::test]
+    async fn test_office_create_pptx_every_chart_type_gets_a_real_workbook() {
+        use ppt_rs::ChartType;
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        for chart_type in [
+            ChartType::Bar,
+            ChartType::BarHorizontal,
+            ChartType::BarStacked,
+            ChartType::BarStacked100,
+            ChartType::Line,
+            ChartType::LineMarkers,
+            ChartType::LineStacked,
+            ChartType::Pie,
+            ChartType::Doughnut,
+            ChartType::Area,
+            ChartType::AreaStacked,
+            ChartType::AreaStacked100,
+            ChartType::Scatter,
+            ChartType::ScatterLines,
+            ChartType::ScatterSmooth,
+            ChartType::Bubble,
+            ChartType::Radar,
+            ChartType::RadarFilled,
+            ChartType::StockHLC,
+            ChartType::StockOHLC,
+            ChartType::Combo,
+        ] {
+            let file_path = temp_dir
+                .path()
+                .join(format!("{}.pptx", chart_type.as_str()));
+            let chart = format!(
+                r#"[{{"type":"chart","chart_type":"{}","categories":["Q1","Q2"],
+                     "series":[{{"name":"s","values":[1.0,2.0]}}]}}]"#,
+                chart_type.as_str()
+            );
+            let mut p = params("create", Some("pptx"), &file_path);
+            p.slides = Some(vec![element_slide("T", &chart, None)]);
+            let v = run_create(p, temp_dir.path()).await;
+            assert_eq!(v["success"], true, "{}: {v}", chart_type.as_str());
+
+            let xml = read_zip_entry(&file_path, "ppt/charts/chart1.xml");
+            assert!(
+                xml.contains(&format!("<c:{}", chart_root(chart_type))),
+                "{}: unexpected chart root: {xml}",
+                chart_type.as_str()
+            );
+            let counts = num_cache_pt_counts(&xml);
+            assert!(
+                !counts.is_empty() && counts.iter().all(|count| *count == 2),
+                "{}: every numCache needs ptCount=2: {counts:?}",
+                chart_type.as_str()
+            );
+            let workbook = read_zip_bytes(&file_path, "ppt/embeddings/Microsoft_Excel_Sheet1.xlsx");
+            assert!(
+                workbook.as_slice() != ppt_rs::generator::charts::reference_workbook_bytes(),
+                "{}: the workbook is still the static reference file",
+                chart_type.as_str()
+            );
+            let rows = read_workbook_rows(&workbook);
+            assert_eq!(rows.len(), 3, "{}: {rows:?}", chart_type.as_str());
+        }
+    }
+
+    /// The temp-deck path of `add_slide` rewrites the chart part before
+    /// `plan_transfers` copies it into the target deck.
+    #[tokio::test]
+    async fn test_office_add_slide_chart_workbook_is_real_data() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("add-chart.pptx");
+        let create = r#"[{"type":"text_box","text":"seed"}]"#;
+        let mut p = params("create", Some("pptx"), &file_path);
+        p.slides = Some(vec![element_slide("Seed", create, None)]);
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let mut p = params("add_slide", Some("pptx"), &file_path);
+        p.elements = Some(
+            serde_json::from_str(
+                r#"[{"type":"chart","chart_type":"bar","title":"added","categories":["Q1","Q2"],
+                    "series":[{"name":"s","values":[1.0,2.0]}]}]"#,
+            )
+            .expect("elements"),
+        );
+        let result = crate::mcp::tools::office::edit::handle_edit(p, temp_dir.path())
+            .await
+            .expect("handle_edit");
+        assert!(!result.is_error.unwrap_or(false), "{result:?}");
+
+        let chart = read_zip_entry(&file_path, "ppt/charts/chart1.xml");
+        assert!(chart.contains("added"), "{chart}");
+        assert!(chart.contains("Sheet1!$B$2:$B$3"), "{chart}");
+        assert!(chart.contains("<c:ptCount val=\"2\"/>"), "{chart}");
+        let workbook = read_zip_bytes(&file_path, "ppt/embeddings/Microsoft_Excel_Sheet1.xlsx");
+        assert!(
+            workbook.as_slice() != ppt_rs::generator::charts::reference_workbook_bytes(),
+            "the added slide must carry the real workbook"
+        );
+        assert_eq!(
+            read_workbook_rows(&workbook),
+            vec![vec!["", "s"], vec!["Q1", "1"], vec!["Q2", "2"]]
+        );
+    }
+
+    /// Root node the generator writes for one chart type (M-1 family check).
+    fn chart_root(chart_type: ppt_rs::ChartType) -> &'static str {
+        use ppt_rs::ChartType;
+        match chart_type {
+            ChartType::Bar
+            | ChartType::BarHorizontal
+            | ChartType::BarStacked
+            | ChartType::BarStacked100 => "barChart",
+            ChartType::Line | ChartType::LineMarkers | ChartType::LineStacked => "lineChart",
+            ChartType::Area | ChartType::AreaStacked | ChartType::AreaStacked100 => "areaChart",
+            ChartType::Radar | ChartType::RadarFilled => "radarChart",
+            ChartType::StockHLC | ChartType::StockOHLC => "stockChart",
+            ChartType::Combo => "barChart",
+            ChartType::Pie => "pieChart",
+            ChartType::Doughnut => "doughnutChart",
+            ChartType::Scatter | ChartType::ScatterLines | ChartType::ScatterSmooth => {
+                "scatterChart"
+            }
+            ChartType::Bubble => "bubbleChart",
+        }
+    }
+
+    /// `c:ptCount` values of every `c:numCache` of a chart part, in document
+    /// order (missing `c:ptCount` fails here — X-9).
+    fn num_cache_pt_counts(xml: &str) -> Vec<usize> {
+        let root = ppt_rs::oxml::xmlchemy::XmlParser::parse_str(xml).expect("parse chart XML");
+        root.find_all_descendants("numCache")
+            .into_iter()
+            .map(|cache| {
+                cache
+                    .find("ptCount")
+                    .and_then(|pt_count| pt_count.attr("val"))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .expect("every c:numCache needs a c:ptCount (X-9)")
+            })
+            .collect()
+    }
+
+    /// `c:pt@idx` values of every `c:numCache` of a chart part, in document
+    /// order (X-9: the category family used to write `idx="0"` for every point).
+    fn num_cache_point_indices(xml: &str) -> Vec<String> {
+        let root = ppt_rs::oxml::xmlchemy::XmlParser::parse_str(xml).expect("parse chart XML");
+        root.find_all_descendants("numCache")
+            .into_iter()
+            .flat_map(|cache| cache.find_all("pt"))
+            .map(|point| point.attr("idx").unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn read_zip_bytes(path: &Path, entry: &str) -> Vec<u8> {
+        let data = std::fs::read(path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).unwrap();
+        let mut file = archive.by_name(entry).unwrap();
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut out).unwrap();
+        out
+    }
+
+    /// Sheet `Sheet1` of a workbook as cell strings per row.
+    fn read_workbook_rows(bytes: &[u8]) -> Vec<Vec<String>> {
+        use calamine::{open_workbook_auto_from_rs, Data, Reader};
+        let mut workbook = open_workbook_auto_from_rs(std::io::Cursor::new(bytes.to_vec()))
+            .expect("open workbook");
+        assert_eq!(workbook.sheet_names(), ["Sheet1"]);
+        let range = workbook.worksheet_range("Sheet1").expect("Sheet1 range");
+        range
+            .rows()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| match cell {
+                        Data::Empty => String::new(),
+                        Data::String(value) => value.clone(),
+                        Data::Float(value) => {
+                            if value.fract() == 0.0 {
+                                format!("{}", *value as i64)
+                            } else {
+                                value.to_string()
+                            }
+                        }
+                        Data::Int(value) => value.to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_office_create_pptx_chart_part_numbering_invariant() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("chart-numbering.pptx");
+        let mut p = params("create", Some("pptx"), &file_path);
+        p.slides = Some(vec![
+            element_slide(
+                "First",
+                r#"[{"type":"chart","chart_type":"bar","title":"bar-one","categories":["A","B"],
+                     "series":[{"name":"s-bar","values":[1.0,2.0]}]}]"#,
+                None,
+            ),
+            element_slide(
+                "Second",
+                r#"[{"type":"chart","chart_type":"pie","title":"pie-two","categories":["A","B"],
+                     "series":[{"name":"s-pie","values":[3.0,4.0]}]},
+                    {"type":"chart","chart_type":"scatter","title":"scatter-three","categories":["A","B"],
+                     "series":[{"name":"s-scatter","values":[5.0,6.0]}]}]"#,
+                None,
+            ),
+        ]);
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let entries = zip_entries(&file_path);
+        let chart_count = entries
+            .iter()
+            .filter(|entry| entry.starts_with("ppt/charts/chart") && entry.ends_with(".xml"))
+            .count();
+        assert_eq!(chart_count, 3, "chart part count: {entries:?}");
+        for (k, (root, title)) in [
+            (1, ("barChart", "bar-one")),
+            (2, ("pieChart", "pie-two")),
+            (3, ("scatterChart", "scatter-three")),
+        ] {
+            let xml = read_zip_entry(&file_path, &format!("ppt/charts/chart{k}.xml"));
+            assert!(xml.contains(root), "chart{k} is not {root}: {xml}");
+            assert!(xml.contains(title), "chart{k} is not '{title}': {xml}");
+        }
+    }
+
     #[tokio::test]
     async fn test_office_create_pptx_elements_gradient_background_and_control() {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -2540,10 +3307,22 @@ mod tests {
                 "titleAndContent",
             ),
             (
-                r#"[{"type":"chart","chart_type":"bar","legend":"bottom","categories":["a"],
+                r#"[{"type":"chart","chart_type":"mosaic","categories":["a"],
                      "series":[{"name":"s","values":[1.0]}]}]"#,
                 None,
-                "legend 'bottom' is not supported",
+                "invalid chart_type",
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"bar","legend":"middle","categories":["a"],
+                     "series":[{"name":"s","values":[1.0]}]}]"#,
+                None,
+                "invalid chart legend 'middle'",
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"pie","categories":["a"],
+                     "series":[{"name":"s","values":[1.0]},{"name":"t","values":[2.0]}]}]"#,
+                None,
+                "supports a single data series",
             ),
             (
                 r#"[{"type":"background","kind":"solid","color":"FFFFFF"},
@@ -2616,5 +3395,108 @@ mod tests {
                 .map(|shape| shape.text())
                 .collect::<Vec<_>>()
         );
+    }
+
+    // ========================================================================
+    // fullfix RUN-2B regression tests (P2-2 / P3-4)
+    // ========================================================================
+
+    /// P2-2: a rejected creation must leave no residue. The duplicate sheet
+    /// name used to be reported by `Workbook::save`, i.e. after the target file
+    /// had been created — leaving a zero-byte `.xlsx` that locked the path for
+    /// every later `create` and broke `read` with "Could not find EOCD".
+    #[tokio::test]
+    async fn p2_2_duplicate_sheet_name_leaves_no_residue_and_keeps_the_path_reusable() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("dupsheet.xlsx");
+
+        let mut p = params("create", Some("xlsx"), &file_path);
+        p.sheets = Some(vec![
+            SheetInput {
+                name: "Same".to_string(),
+                rows: vec![vec!["a".to_string()]],
+            },
+            SheetInput {
+                name: "same".to_string(),
+                rows: vec![vec!["b".to_string()]],
+            },
+        ]);
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("has already been used"),
+            "{v}"
+        );
+        assert!(
+            !file_path.exists(),
+            "a rejected creation must not leave a file behind"
+        );
+
+        // The path stays reusable with a legal payload.
+        let mut p = params("create", Some("xlsx"), &file_path);
+        p.sheets = Some(vec![SheetInput {
+            name: "Same".to_string(),
+            rows: vec![vec!["a".to_string()]],
+        }]);
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert!(file_path.metadata().unwrap().len() > 0, "a real workbook");
+        assert!(read_zip_entry(&file_path, "[Content_Types].xml").contains("sheet"));
+
+        // The other Excel sheet-name rules are pre-validated too.
+        for (name, expected) in [
+            ("", "must not be blank"),
+            ("a/b", "invalid character"),
+            ("'quoted'", "apostrophe"),
+            ("0123456789012345678901234567890123456789", "31-character limit"),
+        ] {
+            let path = temp_dir.path().join("bad.xlsx");
+            let mut p = params("create", Some("xlsx"), &path);
+            p.sheets = Some(vec![SheetInput {
+                name: name.to_string(),
+                rows: vec![vec!["x".to_string()]],
+            }]);
+            let v = run_create(p, temp_dir.path()).await;
+            assert_eq!(v["success"], false, "sheet name {name:?}: {v}");
+            assert!(
+                v["error"].as_str().unwrap_or_default().contains(expected),
+                "sheet name {name:?}: {v}"
+            );
+            assert!(!path.exists(), "sheet name {name:?} left a file behind");
+        }
+    }
+
+    /// P3-4: `sheets` and `csv` together used to let `csv` win silently (the
+    /// sheets disappeared from the output). The ambiguous call fails now.
+    #[tokio::test]
+    async fn p3_4_xlsx_create_rejects_sheets_and_csv_together() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("both.xlsx");
+
+        let mut p = params("create", Some("xlsx"), &file_path);
+        p.sheets = Some(vec![SheetInput {
+            name: "FromSheets".to_string(),
+            rows: vec![vec!["from-sheets".to_string()]],
+        }]);
+        p.csv = Some("from-csv".to_string());
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("mutually exclusive"),
+            "{v}"
+        );
+        assert!(!file_path.exists(), "no file may be written for a rejected call");
+
+        // Each form on its own still works.
+        let mut p = params("create", Some("xlsx"), &file_path);
+        p.csv = Some("from-csv".to_string());
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
     }
 }

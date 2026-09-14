@@ -213,7 +213,7 @@ impl Drop for CallGuard {
 impl McpHandler {
     #[tool(
         name = "Glob",
-        description = "List directory contents with enhanced filtering (max depth 10). Supports multi-pattern glob/regex matching, exclude patterns, file type/size/time filters, sort order control, and symlink following. Returns text file char_count and line_count for UTF-8 files. Not restricted to working directory."
+        description = "List directory contents with enhanced filtering (max depth 10). Multi-pattern glob/regex matching (patterns use OR logic), exclude patterns, file type/size/time filters, sort order control, and symlink following. sort_by: name (default), type, size, modified - use modified with sort_order=desc to list newest files first. offset (default 0) skips matched entries after sorting; combine it with max_entries to page through large listings and read the [Next page] footer. Text output (default) renders a flat list when flatten=true (one path per line, directories end with '/') or a two-space indented tree otherwise, always ending with a [Summary: N files, M dirs, truncated: bool] footer; statistics and the structured entry list are only available via output_format=\"json\" (legacy compat fallback). Not restricted to working directory."
     )]
     async fn dir_list(
         &self,
@@ -225,7 +225,7 @@ impl McpHandler {
 
     #[tool(
         name = "Read",
-        description = "Read a text file or image. Mode guide: 'auto' (generic text/image auto-detect); 'text' (plain text with line range/offset); 'media' (base64 image for vision models; BMP/TIFF/ICO auto-converted to PNG when decodable, SVG/AVIF/HEIC return conversion guidance, images over 8 MB are rejected with guidance). Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) are handled by the Office tool: call Office with operation=\"read\". Batch mode via 'paths' parameter. Not restricted to working directory."
+        description = "Read a text file or image with format auto-detection. mode: auto (default), text, or media. Text mode: start_line is 1-based (default 1; negative reads from the end, e.g. -100, abs value cap 500), end_line is inclusive (default 500), line_numbers default true, highlight_line spotlights one displayed line, offset_chars is an alternative to start_line, and column_offset continues a line that the truncation footer reports as cut; max_chars defaults to 15000 and is capped at 500000; page through large files by adjusting start_line/end_line; output_format=\"json\" restores the legacy JSON structure. Media mode: base64 image for vision models (BMP/TIFF/ICO auto-converted to PNG when decodable; SVG/AVIF/HEIC return conversion guidance instead of an image; single images over 8 MB are rejected with guidance). Batch mode via 'paths'. Not restricted to working directory."
     )]
     async fn file_read(
         &self,
@@ -237,7 +237,7 @@ impl McpHandler {
 
     #[tool(
         name = "Grep",
-        description = "Search pattern in files with enhanced filtering (max depth 10). Supports regex, case-sensitive, whole-word, multiline modes. Searches office documents (DOCX/PPTX/XLSX/PDF/IPYNB) text content. File filtering via include/exclude glob patterns. Not restricted to working directory."
+        description = "Search pattern in files with enhanced filtering (max depth 10). Supports regex (use_regex), whole-word, multiline modes. case_sensitive default: true. max_results plus offset page through large result sets (use offset=N to see more; a pagination hint is appended in text form). output_mode=count reports per-file match counts. Searches office documents (DOCX/PPTX/XLSX/PDF/IPYNB) text content (search_binary default: true). File filtering via glob (deprecated alias: file_pattern) / include / exclude patterns and max_file_size. Plain text output by default; output_format=\"json\" returns the legacy pretty-JSON structure. Not restricted to working directory."
     )]
     async fn file_search(
         &self,
@@ -249,7 +249,7 @@ impl McpHandler {
 
     #[tool(
         name = "Edit",
-        description = "Edit text files. Text modes: string_replace (default), line_replace, insert, delete, patch. In string_replace the old_string is taken verbatim from the Read output view (LF line endings, even for CRLF files); occurrence: 1=first (default), 2=second, 0=all. line_replace/insert/delete use 1-based line numbers. Office documents (DOCX/PPTX/XLSX/PDF) are handled by the Office tool: call Office with operation=\"insert\", \"replace_text\", \"set_cell\", or a pdf_* operation. Restricted to working directory; can create new files."
+        description = "Edit one or more text files in a single batch. Text modes: string_replace (default), line_replace, insert, delete, patch. In string_replace the old_string is taken verbatim from the Read output view (LF line endings, even for CRLF files); occurrence: 1=first (default), 2=second, 0=all. line_replace/insert/delete use 1-based line numbers. Restricted to working directory; can create new files."
     )]
     async fn file_edit(
         &self,
@@ -261,7 +261,7 @@ impl McpHandler {
 
     #[tool(
         name = "Write",
-        description = "Write text files in batch via 'files' (each item: path, content, mode). mode: new (default) creates the file and fails if it already exists, overwrite replaces existing content, append adds to the end - use 'overwrite' to update a file in place. Creating Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) is handled by the Office tool: call Office with operation=\"create\". Restricted to working directory."
+        description = "Write text files in batch via 'files' (each item: path, content, mode). mode: new (default) creates the file and fails if it already exists, overwrite replaces existing content, append adds to the end - use 'overwrite' to update a file in place. Restricted to working directory."
     )]
     async fn file_write(
         &self,
@@ -273,7 +273,7 @@ impl McpHandler {
 
     #[tool(
         name = "Office",
-        description = "Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB). operation=read extracts text/images/structure (read_mode: text|outline|images|with_images; outline lists DOCX paragraph/table indices or PPTX page/shape/notes indices; sheet_name, image_dpi, image_format); operation=create builds a new document (markdown/blocks/paragraphs/sheets/csv/slides/cells; slides take title/content/layout/elements/notes) - fails if the file exists; operation=create_from_template fills a template DOCX with markdown or blocks content; operation=insert/replace/delete/format/insert_table/insert_image/set_cell edit DOCX/PPTX/XLSX content (blocks, format_options, table_options, image_options, end_text, shape_index); operation=replace_text rewrites text (docx/pptx/xlsx); operation=add_slide/move_slide/set_notes/delete_slide manage PPTX slide structure; operation=set_properties writes DOCX/PPTX document properties; operation=merge_documents merges DOCX files (merge_paths, page_breaks); operation=pdf_delete_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_merge edit PDFs. All create/edit paths restricted to working directory; read paths unrestricted (same as Read). For cell-level ipynb editing use NotebookEdit."
+        description = "Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB). operation=read extracts text/images/structure (read_mode (family-scoped): text|outline|images|with_images|comments|info|layouts|paragraph|search; outline lists DOCX paragraph/table indices or PPTX page/shape/notes indices; comments lists DOCX comments with author/date/anchor; info reports document properties and stats (docx/pptx/xlsx/ipynb) or PDF metadata; layouts lists the PPTX master/layout inventory; paragraph reads one DOCX paragraph by paragraph_index with its style/heading facts; search reports find_text matches with match_case/whole_word as paragraph_index or slide_index+shape_index plus position/context; sheet_name, image_dpi, image_format, password for encrypted PDFs, page_index to read a single page of a PDF); operation=create builds a new document (markdown/blocks/paragraphs/sheets/csv/slides/cells; slides take title/content/layout/elements/notes) - fails if the file exists; operation=create_from_template fills a template DOCX with markdown or blocks content; operation=insert/replace/delete/format/insert_table/insert_image edit DOCX/PPTX content and set_cell edits DOCX/XLSX cell values (blocks, format_options, table_options, image_options with the insertion-time rotation/crop/grayscale transform, end_text, shape_index; replace also needs find_text (shape_index only narrows the search); insert with location=\"placeholder\" fills a p:ph placeholder named by element_type); operation=replace_text rewrites text (docx/pptx/xlsx); operation=add_slide/move_slide/set_notes/delete_slide manage PPTX slide structure (add_slide takes title/content like create, plus layout/elements/source_slide_index/notes; delete removes the shape addressed by shape_index or element_type+table_index, never the slide itself; set_notes replaces the whole notes text; chart_data replaces the data of an existing chart through operation=set_chart_data with slide_index+shape_index; the chart type and the series/point counts must match, and pie/doughnut/bubble accept a single series only; each series name becomes that series' title/legend text and the workbook header, and an optional series color writes its fill); operation=set_properties writes DOCX/PPTX document properties or PDF Info (creator/producer/creation_date/modification_date for PDF); operation=merge_documents merges DOCX files (merge_paths, page_breaks) and pdf_merge keeps the pages of 'path' and appends merge_paths after them; operation=pdf_delete_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_merge/pdf_rotate_page/pdf_insert_page/pdf_move_page/pdf_extract_pages edit PDFs (password decrypts an encrypted input and the output is not encrypted; rotation, page_indices, output_path/output_dir, to_index with page_index or page_indices for pdf_move_page, pdf_insert_text position_x/position_y/font_size/color/font_file). All create/edit paths restricted to working directory; read paths unrestricted (same as Read). Parameters are scoped to their operation: passing one to an operation that does not consume it returns an explicit error. For cell-level ipynb editing use NotebookEdit."
     )]
     async fn office_tool(
         &self,
@@ -296,20 +296,8 @@ impl McpHandler {
     }
 
     #[tool(
-        name = "FileStat",
-        description = "Get metadata for one or more files or directories. Use mode=\"exist\" for lightweight existence check. For regular files: returns is_text, char_count, line_count, encoding (UTF-8), size, permissions, timestamps. For office documents (DOCX/PPTX/PDF/XLSX): additionally returns document_stats with document_type, page/slide/sheet count, embedded image count, and text character count to help decide whether to use text or image reading mode. Use FileStat before Read to choose the optimal mode (e.g., if PDF has many images, use pdf_images; if PPTX has many slides but few images, use ppt_text). Not restricted to working directory."
-    )]
-    async fn file_stat(
-        &self,
-        params: Parameters<file_stat::FileStatParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let working_dir = self.get_working_dir().await;
-        tool_result(file_stat::file_stat(params, &working_dir).await)
-    }
-
-    #[tool(
         name = "Git",
-        description = "Run git commands (status, diff, log, show, branch, tag, blame, init, add, commit, config, checkout, merge, reset, stash, remote, clone, fetch, pull, push) with or without a system git install: engine=auto (default) uses system git when available and falls back to the built-in libgit2 engine; engine=libgit2 or engine=system forces one engine. Reads use rev/path filters, max_count, format/stat/cached and blame line ranges. Writes are opt-in (--git-allow-write / MCP_GIT_ALLOW_WRITE / config.json \"git_allow_write\") and always run on the built-in engine: init, add (paths/all), commit (message, all, author_name/author_email; completes an in-progress merge with both parents), branch and tag create/delete (name/create/delete/force/start_point), config (get/set repository-level user.name and user.email; core.autocrlf readable), checkout (target, create, start_point, force), merge (rev; sub_action start|continue|abort; a conflict keeps MERGE_HEAD and is finished by commit or merge continue), reset (rev, mode soft|mixed|hard), stash (sub_action list|push|pop|apply|show|drop; a conflicted pop keeps the stash entry for a later drop). Network actions are opt-in too (--git-allow-network / MCP_GIT_ALLOW_NETWORK / \"git_allow_network\") and accept only https remotes or local paths (fetch/pull/push local endpoints must be inside the working directory; clone sources may be any local path): clone (url/dest/branch), fetch, pull (remote/branch/ff_only), push (remote/refspecs/force), remote (list/add). Every https URL passes the SSRF check and, when git_allowed_hosts is set, the host allow-list; auth{username,password} credentials are never echoed. Read paths are unrestricted; write paths must stay inside the working directory."
+        description = "Run git commands (status, diff, log, show, branch, tag, blame, init, add, commit, config, checkout, merge, reset, stash, remote, clone, fetch, pull, push) with or without a system git install: engine=auto (default) uses system git when available and falls back to the built-in libgit2 engine; engine=libgit2 or engine=system forces one engine. Reads use rev/path filters, max_count, format/stat/cached and blame line ranges; the system engine maps the same structured parameters (rev, cached, format, stat, context_lines, max_chars, all), and an unresolvable rev or path is an explicit error. Writes are opt-in (--git-allow-write / MCP_GIT_ALLOW_WRITE / config.json \"git_allow_write\") and always run on the built-in engine: init, add (paths/all), commit (message, all, author_name/author_email; completes an in-progress merge with both parents), branch and tag create/delete (name/create/delete/force/start_point), config (get/set repository-level user.name and user.email; core.autocrlf readable), checkout (target, create, start_point, force), merge (rev; sub_action start|continue|abort; a conflict keeps MERGE_HEAD and is finished by commit or merge continue), reset (rev, mode soft|mixed|hard), stash (sub_action list|push|pop|apply|show|drop; a conflicted pop keeps the stash entry for a later drop). Network actions are opt-in too (--git-allow-network / MCP_GIT_ALLOW_NETWORK / \"git_allow_network\") and accept only https remotes or local paths (fetch/pull/push local endpoints must be inside the working directory; clone sources may be any local path): clone (url/dest/branch), fetch, pull (remote/branch/ff_only), push (remote/refspecs/force), remote (list/add). Every https URL passes the SSRF check and, when git_allowed_hosts is set, the host allow-list; auth{username,password} credentials are never echoed. Read paths are unrestricted; write paths must stay inside the working directory."
     )]
     async fn git_ops(
         &self,
@@ -329,7 +317,7 @@ impl McpHandler {
 
     #[tool(
         name = "Bash",
-        description = "Execute shell command with optional working_dir, stdin, max_output_chars, and async_mode. Use Monitor tool for async commands."
+        description = "Execute shell commands (cmd/powershell/pwsh on Windows; sh/bash/zsh on Unix). Disabled by default (enabled by the coding, system_admin and full_power presets). Prefer dedicated tools first: cat/head/tail -> Read, sed -> Edit, echo > file -> Write, find -> Glob, grep -> Grep. Synchronous runs obey timeout (default 30, max 300); when that timeout elapses the command is not killed - it is converted into a background command tracked by Monitor. Long-running commands: set async_mode=true and poll the Monitor tool (completion is never pushed automatically); disable_timeout=true applies no process timeout (async_mode only) and exempts the state from idle cleanup; description labels a background task in Monitor responses. max_output_chars (default 50000) caps output. Supports stdin, env vars, custom shell path, and working_dir/cwd."
     )]
     async fn execute_command(
         &self,
@@ -353,7 +341,7 @@ impl McpHandler {
 
     #[tool(
         name = "ExecutePython",
-        description = "Execute Python code for calculations, data processing, and logic evaluation. Set __result for return value. All Python standard library modules are available."
+        description = "Execute Python code or a .py script in an embedded RustPython interpreter (no CPython dependency). Provide exactly one of code (max 10000 characters) or script_path (a .py file, max 1 MiB, executed as __main__); args become sys.argv[1:] (sys.argv[0] is the script path or \"-c\"); stdin feeds sys.stdin (empty by default, so input() raises EOFError). timeout is in seconds (default 30, clamped to 1-300); the deprecated timeout_ms alias is still accepted and timeout wins. working_dir must stay inside the server working directory and becomes the interpreter working directory (relative paths and os.chdir are confined to it); env adds per-call variables and os.environ is an interpreter-local overlay that never modifies the server process. Assign __result to return a value (code mode also evaluates a trailing expression); returns mode/result/stdout/stderr/exit_code, with stdout and stderr each truncated at max_output_chars (default 50000). All Python standard library modules plus 48 bundled third-party pure-Python distribution packages are frozen into the binary; requests works out of the box (the interpreter's own materialized CA bundle is readable as a read-only asset, while writes stay confined to the working directory); in sandbox mode (no filesystem access) every bundled package works except anyio, aiofiles, loguru and dotenv, which need filesystem access enabled. The process working directory and environment are never modified."
     )]
     async fn execute_python(
         &self,
@@ -387,7 +375,7 @@ impl McpHandler {
 
     #[tool(
         name = "NoteStorage",
-        description = "The AI assistant's short-term memory scratchpad. Creates, lists, reads, updates, deletes, searches, and appends notes. Supports export to JSON and import from JSON. Notes are stored only in memory and auto-expire after 30 minutes."
+        description = "The AI assistant's short-term memory scratchpad. Creates, lists, reads, updates, deletes, searches, and appends notes. Supports export to JSON and import from JSON. Notes are stored only in memory and auto-expire after 30 minutes of inactivity."
     )]
     async fn note_storage(
         &self,
@@ -777,6 +765,7 @@ mod tests {
             allowed_hosts: None,
             disable_allowed_hosts: false,
             git_allowed_hosts: None,
+            allowed_origins: None,
             git_allow_write: false,
             git_allow_network: false,
             preset: "minimal".to_string(),
@@ -787,6 +776,7 @@ mod tests {
             web_search_provider: "duckduckgo".to_string(),
             moonshot_search_url: None,
             moonshot_api_key: None,
+            pdf_render_engine: None,
         }
     }
 

@@ -1,9 +1,9 @@
 use crate::mcp::tools::{
     TOOL_NAME_ARCHIVE, TOOL_NAME_ASK_USER, TOOL_NAME_BASH, TOOL_NAME_DIFF, TOOL_NAME_EDIT,
-    TOOL_NAME_EXECUTE_PYTHON, TOOL_NAME_FILE_OPS, TOOL_NAME_FILE_STAT, TOOL_NAME_GIT,
-    TOOL_NAME_GLOB, TOOL_NAME_GREP, TOOL_NAME_MONITOR, TOOL_NAME_NOTEBOOK_EDIT,
-    TOOL_NAME_NOTE_STORAGE, TOOL_NAME_OFFICE, TOOL_NAME_READ, TOOL_NAME_SYSTEM_INFO,
-    TOOL_NAME_TASK, TOOL_NAME_WEB_FETCH, TOOL_NAME_WEB_SEARCH, TOOL_NAME_WRITE,
+    TOOL_NAME_EXECUTE_PYTHON, TOOL_NAME_FILE_OPS, TOOL_NAME_GIT, TOOL_NAME_GLOB, TOOL_NAME_GREP,
+    TOOL_NAME_MONITOR, TOOL_NAME_NOTEBOOK_EDIT, TOOL_NAME_NOTE_STORAGE, TOOL_NAME_OFFICE,
+    TOOL_NAME_READ, TOOL_NAME_SYSTEM_INFO, TOOL_NAME_TASK, TOOL_NAME_WEB_FETCH,
+    TOOL_NAME_WEB_SEARCH, TOOL_NAME_WRITE,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -43,7 +43,6 @@ static PRESETS: LazyLock<Vec<ToolPreset>> = LazyLock::new(|| {
                 TOOL_NAME_READ.to_string(),
                 TOOL_NAME_GLOB.to_string(),
                 TOOL_NAME_GREP.to_string(),
-                TOOL_NAME_FILE_STAT.to_string(),
                 TOOL_NAME_GIT.to_string(),
                 TOOL_NAME_EXECUTE_PYTHON.to_string(),
                 TOOL_NAME_NOTE_STORAGE.to_string(),
@@ -62,7 +61,6 @@ static PRESETS: LazyLock<Vec<ToolPreset>> = LazyLock::new(|| {
                 TOOL_NAME_GLOB.to_string(),
                 TOOL_NAME_GREP.to_string(),
                 TOOL_NAME_FILE_OPS.to_string(),
-                TOOL_NAME_FILE_STAT.to_string(),
                 TOOL_NAME_BASH.to_string(),
                 TOOL_NAME_EXECUTE_PYTHON.to_string(),
                 TOOL_NAME_SYSTEM_INFO.to_string(),
@@ -87,7 +85,6 @@ static PRESETS: LazyLock<Vec<ToolPreset>> = LazyLock::new(|| {
                 TOOL_NAME_OFFICE.to_string(),
                 TOOL_NAME_GLOB.to_string(),
                 TOOL_NAME_GREP.to_string(),
-                TOOL_NAME_FILE_STAT.to_string(),
                 TOOL_NAME_EXECUTE_PYTHON.to_string(),
                 TOOL_NAME_SYSTEM_INFO.to_string(),
                 TOOL_NAME_WEB_FETCH.to_string(),
@@ -110,7 +107,6 @@ static PRESETS: LazyLock<Vec<ToolPreset>> = LazyLock::new(|| {
                 TOOL_NAME_GLOB.to_string(),
                 TOOL_NAME_GREP.to_string(),
                 TOOL_NAME_FILE_OPS.to_string(),
-                TOOL_NAME_FILE_STAT.to_string(),
                 TOOL_NAME_BASH.to_string(),
                 TOOL_NAME_EXECUTE_PYTHON.to_string(),
                 TOOL_NAME_SYSTEM_INFO.to_string(),
@@ -131,7 +127,6 @@ static PRESETS: LazyLock<Vec<ToolPreset>> = LazyLock::new(|| {
                 TOOL_NAME_READ.to_string(),
                 TOOL_NAME_GLOB.to_string(),
                 TOOL_NAME_GREP.to_string(),
-                TOOL_NAME_FILE_STAT.to_string(),
                 TOOL_NAME_WEB_SEARCH.to_string(),
                 TOOL_NAME_WEB_FETCH.to_string(),
                 TOOL_NAME_NOTE_STORAGE.to_string(),
@@ -143,7 +138,7 @@ static PRESETS: LazyLock<Vec<ToolPreset>> = LazyLock::new(|| {
         ),
         ToolPreset::new(
             "full_power",
-            "Full power: all 21 tools enabled",
+            "Full power: all 20 tools enabled",
             vec![
                 TOOL_NAME_GLOB.to_string(),
                 TOOL_NAME_READ.to_string(),
@@ -152,7 +147,6 @@ static PRESETS: LazyLock<Vec<ToolPreset>> = LazyLock::new(|| {
                 TOOL_NAME_WRITE.to_string(),
                 TOOL_NAME_OFFICE.to_string(),
                 TOOL_NAME_FILE_OPS.to_string(),
-                TOOL_NAME_FILE_STAT.to_string(),
                 TOOL_NAME_GIT.to_string(),
                 TOOL_NAME_BASH.to_string(),
                 TOOL_NAME_SYSTEM_INFO.to_string(),
@@ -203,7 +197,7 @@ mod tests {
     #[test]
     fn test_full_power_has_all_tools() {
         let full = get_preset("full_power").unwrap();
-        assert_eq!(full.tools_enabled.len(), 21);
+        assert_eq!(full.tools_enabled.len(), 20);
     }
 
     /// §10 preset-membership lock: Office is write-capable, so it belongs to

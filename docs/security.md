@@ -13,7 +13,7 @@ Rust MCP Server implements multiple layers of security to protect against malici
 │  Layer 1: Working Directory Restriction                     │
 │  └── All file ops restricted to configured directory        │
 ├─────────────────────────────────────────────────────────────┤
-│  Layer 2: Dangerous Command Blacklist (20 patterns)         │
+│  Layer 2: Dangerous Command Blacklist (22 patterns)         │
 │  └── Blocks rm, format, dd, fork bomb, etc.                 │
 ├─────────────────────────────────────────────────────────────┤
 │  Layer 3: Script Execution Heuristic Detection              │
@@ -39,7 +39,7 @@ Rust MCP Server implements multiple layers of security to protect against malici
 │      WebUI endpoints                                        │
 ├─────────────────────────────────────────────────────────────┤
 │  Layer 10: CORS Restriction                                 │
-│  └── Origins limited to localhost / 127.0.0.1 / ::1         │
+│  └── Origins limited to localhost / 127.0.0.1 / ::1 + null  │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -47,7 +47,7 @@ Rust MCP Server implements multiple layers of security to protect against malici
 
 ### 1. Working Directory Restriction
 
-Write operations (Write, Edit, Office create/edit, FileOps, Bash, ExecutePython, Archive, Diff, NotebookEdit, and the `Git` tool's write/network actions) are restricted to a configurable working directory to prevent unauthorized modification of sensitive system files. Read-only tools (Glob, Read, Office read, Grep, FileStat, NoteStorage) and the `Git` tool's read actions can access any path on the filesystem.
+Write operations (Write, Edit, Office create/edit, FileOps, Bash, ExecutePython, Archive, Diff, NotebookEdit, and the `Git` tool's write/network actions) are restricted to a configurable working directory to prevent unauthorized modification of sensitive system files. Read-only tools (Glob, Read, Office read, Grep, NoteStorage) and the `Git` tool's read actions can access any path on the filesystem. PDF edits decrypt an encrypted input in memory; the produced file is never encrypted (Section 15).
 
 **Note on `Git`**: Read actions are not restricted to the working directory (same as the other read-only tools). Write and network actions are **off by default** and gated by `git_allow_write` / `git_allow_network`; when enabled, write paths (`repo_path`, `paths`, and the repository root discovered from them) must stay inside the working directory, and checkout/merge/reset-hard refuse to write through a pre-existing directory symlink or junction that resolves outside the working tree. Network remotes are https or local paths only, checked with the Web tools' SSRF rules plus the optional `git_allowed_hosts` allow-list, and credentials are never echoed or persisted. Details in Section 14.
 
@@ -121,7 +121,7 @@ The `Bash` tool blocks 20 dangerous command patterns by default.
 
 ### 3. Command Review Model (Blacklist + Script Heuristics)
 
-The Bash command review relies on two heuristic defense lines — the **dangerous command blacklist (20 patterns)** and the **script execution heuristic chain** — each backed by the **two-step confirmation** mechanism (see Section 4) when hit. Following a user-approved decision (aligned with a weakening of the command-injection defense line), the command injection pattern detection chain has been removed: shell operators, command substitution, and redirection metacharacters no longer trigger confirmation, and commands containing them generally execute directly.
+The Bash command review relies on two heuristic defense lines — the **dangerous command blacklist (22 patterns)** and the **script execution heuristic chain** — each backed by the **two-step confirmation** mechanism (see Section 4) when hit. Following a user-approved decision (aligned with a weakening of the command-injection defense line), the command injection pattern detection chain has been removed: shell operators, command substitution, and redirection metacharacters no longer trigger confirmation, and commands containing them generally execute directly.
 
 **Executed directly (no confirmation):**
 
@@ -139,7 +139,7 @@ echo $(whoami)
 
 **Still require two-step confirmation:**
 
-1. Dangerous command blacklist (20 patterns): command starts with a blacklist prefix (e.g. `rm -rf /`, `eval $(whoami)`) or matches a pure-substring pattern (e.g. fork bomb)
+1. Dangerous command blacklist (22 patterns): command starts with a blacklist prefix (e.g. `rm -rf /`, `eval $(whoami)`) or matches a pure-substring pattern (e.g. fork bomb)
 2. Script execution heuristic chain: interpreter/script-file wrappers (`sh evil.sh`, `cmd /C evil.bat`, `source file`, `. file`, commands starting with backticks) and evasion forms (bare tabs, wide Unicode whitespace, `$IFS`)
 
 **Known boundary (stated as-is):** The blacklist is mostly anchored by matching the command's **leading prefix** (a few pure-substring patterns, such as the fork bomb, are not position-limited). A dangerous primitive appearing **not in first position** in a command string — e.g. `echo ok; rm -rf /`, `cat a | rm -rf /`, `echo $(rm -rf /)` — is not caught by the blacklist, and the injection-confirmation fallback has been removed along with the detection chain; this exposure is an accepted design trade-off approved by the user. Mitigations remain: every command is recorded in the [AUDIT] audit log; Bash is disabled by default (not enabled by the minimal preset, and included in the default `--disable-tools`); tools can be toggled from the WebUI at any time; enabling `--allow-dangerous-commands` is an explicit administrator action.
@@ -219,7 +219,7 @@ Prevents long-running commands from hanging.
 - **Default:** 30 seconds
 - **Maximum:** 300 seconds (5 minutes)
 - **Configuration:** Per-command timeout parameter
-- **Behavior:** Child process is killed on timeout, not just detached
+- **Behavior:** A **synchronous** command that hits its timeout is not killed: it is converted into a background command tracked by `Monitor` (output produced before the timeout is preserved, and the process keeps its identity so `Monitor wait` reports the real exit code). `async_mode=true` applies the timeout to the background command, and `disable_timeout=true` (async only) applies no process timeout while exempting the state from idle cleanup
 
 ### 8. Output & Content Size Limits
 
@@ -230,21 +230,34 @@ Prevents memory exhaustion from large outputs or files.
 - **Media images:** 8MB per-image limit (oversized images return actionable guidance instead of an image part the client would drop); general file read limit 100MB
 - **Web fetch:** 50MB per-response limit (WebFetch); larger responses are rejected
 - **Web article extraction:** text-mode article extraction for HTML bodies has an 8 MB input gate; above it extraction is skipped and the page falls back to whole-page plain-text stripping (a failed extraction falls back the same way)
-- **Python code:** 10,000 characters maximum
+- **Read text:** `max_chars` defaults to 15,000 and is capped at 500,000 characters (requests above the cap are clamped and reported in the status line)
+- **Python code:** 10,000 characters maximum; `script_path` files are capped at 1 MiB and must be `.py`
+- **PDF fonts/images:** an explicit `font_file` is capped at 64 MiB and markdown images referenced by PDF creation are capped at 8 MiB (both are read only after a metadata size check)
 - **Shell command:** 10,000 characters maximum
 - **Markdown inline parser:** Maximum recursion depth of 50 to prevent stack overflow DoS
 
 ### 9. Python Sandbox
 
-The `ExecutePython` tool runs user code in a RustPython interpreter with sandboxing.
+The `ExecutePython` tool runs user code in a RustPython interpreter with sandboxing. Filesystem access is toggled per server via the WebUI/API.
 
-**Sandbox features:**
-- `builtins.open` and `_io.open` / `_io.FileIO` are replaced with blocked stubs when filesystem access is disabled
-- `os` module filesystem functions (`listdir`, `mkdir`, `remove`, `rename`, `stat`, `walk`, etc.) are replaced with blocked stubs in sandbox mode
+**sandbox mode (filesystem access disabled, the default):**
+- `builtins.open`, `_io.open`/`io.open`, `_io.FileIO` and the `os`/`nt`/`posix` filesystem functions (`listdir`, `mkdir`, `remove`, `rename`, `stat`, `walk`, …) raise `OSError`
 - `subprocess` and `ctypes` are blocked as a security baseline
-- When filesystem access is enabled via WebUI, `open()` and `os` filesystem functions are wrapped to restrict paths to the working directory
-- Symlinks are resolved via `os.path.realpath` before path prefix validation to prevent symlink escapes
-- Execution timeout is enforced by a Rust watchdog thread that sends `KeyboardInterrupt` after the timeout expires
+- the metadata predicates `os.path.{exists,isfile,isdir,lexists,islink,isjunction}` and `pathlib.Path.{exists,is_dir,is_file}` **return `False`** — the same answer as "not accessible", so they cannot be used as an existence oracle (the read/write primitives above still raise)
+
+**filesystem access enabled:**
+- the wrapped entry points are limited to the working directory; symlinks are resolved via `os.path.realpath` before the prefix check
+- relative paths resolve against the interpreter working directory (`working_dir`, itself required to stay inside the server working directory); out-of-tree metadata predicates return `False` (no information leak)
+- `os.chdir` rejects targets outside the tree and never changes the process working directory
+- `lexists`/`islink` additionally require the parent directory to resolve inside the tree (dangling-link semantics preserved)
+
+**Pre-existing boundary (unchanged by 0.6.0):** with filesystem access enabled, `os.open` and `pathlib.Path.open` are **not** wrapped, so absolute paths handed to them can still reach outside the working directory. The predicates were tightened in 0.6.0 (they previously bypassed both the wrapper and the sandbox); the write primitives above remain a known, documented limitation.
+
+**Subprocesses are not reviewed:** with filesystem access enabled, `subprocess`/`os.system` can start arbitrary processes that are **not** covered by the Bash dangerous-command review and whose working directory and writes are not restricted by this server. `env`/`os.environ` are a per-call overlay: the server process environment is never modified, and `os.environ` is visible only to that execution.
+
+**Other runtime facts:** `script_path` is read-only, canonicalized, must be a `.py` file of at most 1 MiB, and its directory is prepended to `sys.path` (so it can import sibling modules); tracebacks may echo source lines from that file. The compatibility shim suite (`MCP_PYTHON_NO_SHIM=1` disables it) only bridges VM gaps and does not widen the interception surface. Frozen third-party libraries do not change what is intercepted; their non-`.py` data files are served from an in-binary table (the CA bundle is additionally materialized to a per-process temp path that only the Rust-side TLS stack reads).
+
+**Execution timeout** is enforced by a Rust watchdog: after the timeout the call returns an error, the execution thread is not force-terminated, and repeated timeouts can accumulate threads (new executions are refused once 3 stuck threads are counted).
 
 **Important: Network access is NOT restricted in sandbox mode**
 - Sandbox mode (`allow_fs_access = false`) only restricts filesystem access, not network access. Standard library modules such as `socket`, `urllib`, `http.client`, `ftplib`, and `ssl` remain fully available.
@@ -300,6 +313,8 @@ All other endpoints—including sensitive `GET` endpoints such as `/api/v1/confi
 
 The WebUI CORS layer is restricted to `localhost`, `127.0.0.1`, and `::1` origins (both `http` and `https`). The fallback to `AllowOrigin::any()` was removed entirely to prevent cross-origin attacks from untrusted domains.
 
+The MCP endpoint (`/mcp`) uses the same explicit-list approach and never emits `*`: the WebUI port, the MCP port and the loopback aliases in both schemes, plus the literal `null` origin that browsers send for **opaque origins** (`file://` pages, sandboxed iframes, `data:` URLs). `--allowed-origins` / `MCP_ALLOWED_ORIGINS` / `config.json "allowed_origins"` can extend the list, but only with loopback origins (`http(s)://localhost|127.0.0.1|[::1]`, any port) — any other entry is ignored with a warning. The preflight response lists the allowed request headers explicitly (`accept`, `authorization`, `content-type`, `mcp-protocol-version`, `mcp-session-id`) because `*` does not cover `Authorization`.
+
 ### 14. Git Write/Network Actions
 
 `Git` read actions keep the read-tool rule (no working-directory restriction). Write and network actions are **opt-in**: both are disabled by default, and until the matching gate is on every call returns guidance naming the three switches (`--git-allow-write` / `MCP_GIT_ALLOW_WRITE` / `config.json "git_allow_write"`, and the `--git-allow-network` / `MCP_GIT_ALLOW_NETWORK` / `"git_allow_network"` equivalents). Writes and network transfers always run on the built-in libgit2 engine.
@@ -312,18 +327,26 @@ The WebUI CORS layer is restricted to `localhost`, `127.0.0.1`, and `::1` origin
 
 **Behaviour differences:** libgit2 does not execute client-side hooks, external diff/merge drivers, or LFS smudge/clean filters, so no repository-configured command is run by the engine (a clipped LFS repository yields pointer files). The engine sets `GIT_CONFIG_NOSYSTEM=1`, so system-level git config is not read; the variable is process-wide and is inherited by child processes started later through `Bash`, which therefore also lose system-level git config visibility. `merge`/`pull` conflicts keep `MERGE_HEAD` until `commit` or `merge sub_action=continue` (or `sub_action=abort`); a conflicted `stash pop` keeps the stash entry.
 
+### 15. PDF Processing
+
+- **Encrypted input:** `password` may be supplied for `read` (PDF) and for every `pdf_*` operation plus `set_properties` on a PDF. Missing/wrong passwords and unsupported encryption produce an explicit state (required / incorrect / unsupported security handler / unsupported version / malformed encryption dictionary) instead of silently empty output. The password is never echoed in results, previews, or logs, and is not persisted to `config.json`.
+- **Output is never encrypted:** editing a password-protected PDF decrypts it in memory and rebuilds the file, so the produced PDF carries no `/Encrypt` dictionary; the operation preview states this explicitly.
+- **Write pre-flight:** every PDF edit validates the non-empty result, re-reads the serialized bytes in memory, and only then writes atomically — a failed validation leaves the original file byte-identical (page operations additionally keep the page tree (`/Count`, `/Parent`) consistent).
+- **Fonts and images:** `pdf_insert_text` embeds a font subset (TrueType/glyf outlines only — CFF/OpenType-outline fonts are rejected with guidance) and fails loudly when a requested glyph is missing rather than emitting `.notdef`. An explicit `font_file` must stay inside the working directory and is capped at 64 MiB; markdown images referenced by PDF creation are capped at 8 MiB.
+- **Process-wide side effect:** at startup the server sets `PDFRS_UNICODE_FONT_PATH` once (unless the operator already set it) so the PDF creation pipeline can locate a CJK font. The variable is inherited by child processes started later (Bash/Python/Git); it holds a font path, not a secret.
+- **Failure surfaces:** encrypted PDFs are reported per operation (Grep's office-text path discloses nothing and returns empty text for them, which is a documented boundary); PDF page-index/parameter misuse is rejected before any write.
+
 ## Tool Classification
 
 ### Safe Tools
-These tools are generally safe (read-only or non-destructive). The `minimal` preset enables 8 of them by default. Read-only file tools are not restricted to the working directory:
+These tools are generally safe (read-only or non-destructive). The `minimal` preset enables 7 of them by default. Read-only file tools are not restricted to the working directory:
 - `Glob` - Directory listing (no working directory restriction)
 - `Read` - File reading (no working directory restriction; media mode includes the 8MB single-image gate and format normalization)
 - `Grep` - File content search (no working directory restriction)
 - `WebFetch` - URL content fetching (with SSRF protection; redirects are followed manually with per-hop re-validation and re-pinning)
-- `FileStat` - File/directory metadata and path existence check (no working directory restriction)
 - `Git` - Git repository operations: read actions are unrestricted (same as the other read-only tools); write and network actions are opt-in (`git_allow_write`/`git_allow_network`, both default false), restricted to the working directory, and see Section 14
 - `SystemInfo` - Comprehensive system information (OS, CPU, memory, disks, network interfaces, temperature); on legacy Windows versions prior to Windows 10, disk, network, and temperature data are omitted
-- `ExecutePython` - Python code execution. All standard library modules are available. Filesystem access is toggleable via WebUI.
+- `ExecutePython` - Python code execution in an embedded RustPython interpreter (no CPython dependency); standard library plus 48 frozen third-party pure-Python distributions. Filesystem access is toggleable via WebUI/API; sandbox mode blocks the filesystem primitives and returns `False` from the metadata predicates (Section 9). Network access is not restricted in either mode.
 - `Diff` - Compare text, files, or directories (read-only, file/dir modes restricted to working directory)
 - `NoteStorage` - In-memory temporary scratchpad for AI short-term memory (auto-clears after 30min)
 - `Task` - Create, list, update, and delete tasks with title, description, priority, and tags
@@ -362,7 +385,7 @@ These tools require caution. All but `Git` are disabled by default; `Git` keeps 
    # Use a more restrictive preset or none
    ./rust-mcp-server --preset none
    ```
-    - The `minimal` preset enables only safe, read-only tools (8 tools)
+    - The `minimal` preset enables only safe, read-only tools (7 tools)
     - Only switch to higher presets (`coding`, `data_analysis`, `system_admin`, `research`, `full_power`) as needed
    - Enable `Bash` only in trusted environments
 

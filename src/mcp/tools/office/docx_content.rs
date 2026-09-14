@@ -65,8 +65,10 @@ pub enum ContentBlock {
         headers: Option<Vec<String>>,
         #[schemars(description = "Data rows (arrays of cell texts)")]
         rows: Vec<Vec<String>>,
+        // Boxed so the enum stays small (clippy::large_enum_variant); the JSON
+        // shape and the schemars schema are unchanged.
         #[schemars(description = "Table presentation options")]
-        options: Option<TableOptions>,
+        options: Option<Box<TableOptions>>,
     },
     /// Inline image; sizes are inches (aspect ratio kept when only one is set).
     Image {
@@ -163,6 +165,44 @@ pub struct TableOptions {
         description = "Merge a rectangular cell region (0-based, inclusive); the region's text moves into the top-left cell"
     )]
     pub merge: Option<MergeSpec>,
+    // ---- round 6 (r6-office-23): F-O4a table depth ----
+    #[schemars(
+        description = "Shade alternate rows (rows 2, 4, ... counted from 1; the fill comes from alternating_fill, default F2F2F2)"
+    )]
+    pub alternating_rows: Option<bool>,
+    #[schemars(
+        description = "Alternate-row fill, \"RRGGBB\" (default F2F2F2); providing it enables the alternate-row shading"
+    )]
+    pub alternating_fill: Option<String>,
+    #[schemars(description = "Table layout: fixed (default) | autofit")]
+    pub layout: Option<String>,
+    #[schemars(
+        description = "Overall table width in inches (written to w:tblW as dxa; the unset default keeps the existing width/pct). With the cell branch (row_index/col_index) it is written to that cell's w:tcW instead."
+    )]
+    pub width: Option<f64>,
+    #[schemars(
+        description = "Cell padding per side in inches (sides that are not given become 0; mutually exclusive with cell_padding)"
+    )]
+    pub cell_margins: Option<CellMarginsSpec>,
+    #[schemars(
+        description = "Fill of the cell addressed with row_index/col_index (cell formatting of target=\"table\" only)"
+    )]
+    pub cell_fill: Option<String>,
+}
+
+/// Four-sided cell padding in inches (each side optional; sides that are not
+/// given become 0 when the margins are applied).
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CellMarginsSpec {
+    #[schemars(description = "Top padding in inches")]
+    pub top: Option<f64>,
+    #[schemars(description = "Bottom padding in inches")]
+    pub bottom: Option<f64>,
+    #[schemars(description = "Left padding in inches")]
+    pub left: Option<f64>,
+    #[schemars(description = "Right padding in inches")]
+    pub right: Option<f64>,
 }
 
 /// Rectangular cell merge region (0-based, inclusive coordinates).
@@ -208,7 +248,13 @@ const HEADING_SIZES: [usize; 9] = [32, 28, 26, 24, 22, 20, 18, 16, 14];
 /// Code block shading fill (same value as the markdown converter).
 const CODE_FILL: &str = "F0F0F0";
 /// Default header row fill for tables.
+/// docx-rs default page size (A4 portrait, twips) — used when the caller did
+/// not pass the document's current size and no `page_size` was requested.
+const DEFAULT_PAGE_SIZE_TWIPS: (u32, u32) = (11906, 16838);
+
 const DEFAULT_HEADER_FILL: &str = "D9E2F3";
+/// Default alternate-row fill (F-O4a; the fill of rows 2, 4, ... counted from 1).
+const DEFAULT_ALTERNATING_FILL: &str = "F2F2F2";
 /// Default table border color.
 const DEFAULT_BORDER_COLOR: &str = "808080";
 /// Bullet glyphs cycled across list levels.
@@ -707,7 +753,7 @@ fn block_to_children(
         } => Ok(vec![DocumentChild::Table(Box::new(build_table(
             headers.as_deref(),
             rows,
-            options.as_ref(),
+            options.as_deref(),
         )?))]),
         ContentBlock::Image {
             path,
@@ -862,6 +908,11 @@ fn build_table(
             None => None,
         };
     let column_widths = column_widths(options, columns)?;
+    validate_table_options(options)?;
+    let table_layout = match options.and_then(|options| non_empty(options.layout.as_deref())) {
+        Some(value) => Some(parse_table_layout(value)?),
+        None => None,
+    };
 
     let mut table = Table::new(Vec::new());
     if let Some(headers) = headers {
@@ -902,11 +953,24 @@ fn build_table(
     if let Some(padding) = options.and_then(|options| options.cell_padding) {
         let dxa = inches_to_dxa(padding)?;
         table = table.margins(TableCellMargins::new().margin(dxa, dxa, dxa, dxa));
+    } else if let Some(margins) = options.and_then(|options| options.cell_margins.as_ref()) {
+        table = table.margins(cell_margins(margins)?);
     }
     if let Some(widths) = column_widths {
         table = table.layout(TableLayoutType::Fixed).set_grid(widths);
     } else {
         table = table.width(5000, WidthType::Pct);
+    }
+    // F-O4a: the explicitly given layout/width apply after the defaults, so
+    // they supersede them (an absent field keeps the default unchanged).
+    if let Some(layout) = table_layout {
+        table = table.layout(layout);
+    }
+    if let Some(width) = options.and_then(|options| options.width) {
+        table = table.width(inches_to_dxa(width)?, WidthType::Dxa);
+    }
+    if let Some(fill) = alternating_row_fill(options)? {
+        apply_alternating_row_fill(&mut table, &fill);
     }
     if let Some(merge) = options.and_then(|options| options.merge.as_ref()) {
         apply_merge(&mut table, merge)?;
@@ -967,48 +1031,191 @@ fn column_widths(
     Ok(Some(dxa))
 }
 
+/// F-O4a cross-field validation shared by every `TableOptions` application
+/// site (new table, existing table, addressed cell). `cell_padding` and
+/// `cell_margins` are two spellings of the same table-level property, so
+/// giving both fails loudly instead of one being silently dropped.
+fn validate_table_options(options: Option<&TableOptions>) -> Result<(), String> {
+    let Some(options) = options else {
+        return Ok(());
+    };
+    if options.cell_padding.is_some() && options.cell_margins.is_some() {
+        return Err(
+            "table options.cell_padding and table options.cell_margins are mutually exclusive: cell_margins sets the four sides independently."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Parses the `layout` value of [`TableOptions`].
+fn parse_table_layout(value: &str) -> Result<TableLayoutType, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "fixed" => Ok(TableLayoutType::Fixed),
+        "autofit" => Ok(TableLayoutType::Autofit),
+        other => Err(format!(
+            "Invalid table layout '{other}': use fixed | autofit."
+        )),
+    }
+}
+
+/// Maps `cell_margins` (four independent sides in inches) onto the docx-rs
+/// margins structure. `TableCellMargins::margin` takes `(top, right, bottom,
+/// left)`; sides that are not given become 0.
+fn cell_margins(margins: &CellMarginsSpec) -> Result<TableCellMargins, String> {
+    let side = |value: Option<f64>| match value {
+        Some(value) => inches_to_dxa(value),
+        None => Ok(0),
+    };
+    Ok(TableCellMargins::new().margin(
+        side(margins.top)?,
+        side(margins.right)?,
+        side(margins.bottom)?,
+        side(margins.left)?,
+    ))
+}
+
+/// Fill of the alternate rows (rows 2, 4, ... counted from 1), when
+/// `alternating_rows` is enabled; an explicit `alternating_fill` enables it.
+fn alternating_row_fill(options: Option<&TableOptions>) -> Result<Option<String>, String> {
+    let Some(options) = options else {
+        return Ok(None);
+    };
+    let enabled = options
+        .alternating_rows
+        .unwrap_or(options.alternating_fill.is_some());
+    if !enabled {
+        return Ok(None);
+    }
+    Ok(Some(
+        normalize_color(options.alternating_fill.as_deref())?
+            .unwrap_or_else(|| DEFAULT_ALTERNATING_FILL.to_string()),
+    ))
+}
+
+/// Shades the alternate rows (0-based odd indices — rows 2, 4, ... counted
+/// from 1, mirroring the W library's `apply_alternating_row_shading`).
+fn apply_alternating_row_fill(table: &mut Table, fill: &str) {
+    for (index, row) in table.rows.iter_mut().enumerate() {
+        if index % 2 == 0 {
+            continue;
+        }
+        let TableChild::TableRow(row) = row;
+        for cell in row.cells.iter_mut() {
+            let TableRowChild::TableCell(cell) = cell;
+            cell.property = cell
+                .property
+                .clone()
+                .shading(Shading::new().fill(fill).shd_type(ShdType::Clear));
+        }
+    }
+}
+
+/// Applies the cell-scoped subset of `TableOptions` to one addressed cell
+/// (F-O4a: `format` with `row_index`/`col_index`). The supported fields are
+/// `cell_fill | border | vertical_align | width`; every table-level field
+/// fails loudly instead of being silently dropped.
+pub(crate) fn apply_table_options_to_cell(
+    cell: &mut TableCell,
+    options: &TableOptions,
+) -> Result<(), String> {
+    for (field, present) in [
+        ("style", options.style.is_some()),
+        ("header", options.header.is_some()),
+        ("header_fill", options.header_fill.is_some()),
+        ("column_widths", options.column_widths.is_some()),
+        ("align", options.align.is_some()),
+        ("cell_padding", options.cell_padding.is_some()),
+        ("merge", options.merge.is_some()),
+        ("alternating_rows", options.alternating_rows.is_some()),
+        ("alternating_fill", options.alternating_fill.is_some()),
+        ("layout", options.layout.is_some()),
+        ("cell_margins", options.cell_margins.is_some()),
+    ] {
+        if present {
+            return Err(format!(
+                "table options.{field} applies to the whole table: cell formatting (row_index/col_index) supports cell_fill | border | vertical_align | width."
+            ));
+        }
+    }
+    if let Some(fill) = normalize_color(options.cell_fill.as_deref())? {
+        *cell = cell
+            .clone()
+            .shading(Shading::new().fill(fill.as_str()).shd_type(ShdType::Clear));
+    }
+    match border_spec_action(options.border.as_ref(), false)? {
+        BorderAction::Keep => {}
+        BorderAction::Clear => *cell = cell.clone().clear_all_border(),
+        BorderAction::Set {
+            border_type,
+            color,
+            size,
+        } => {
+            *cell = cell
+                .clone()
+                .set_borders(cell_borders(border_type, &color, size));
+        }
+    }
+    if let Some(value) = non_empty(options.vertical_align.as_deref()) {
+        *cell = cell.clone().vertical_align(parse_vertical_align(value)?);
+    }
+    if let Some(width) = options.width {
+        *cell = cell.clone().width(inches_to_dxa(width)?, WidthType::Dxa);
+    }
+    Ok(())
+}
+
 fn apply_table_borders(mut table: Table, border: Option<&BorderSpec>) -> Result<Table, String> {
-    match table_border_action(border, true)? {
-        TableBorderAction::Keep => {}
-        TableBorderAction::Clear => table = table.clear_all_border(),
-        TableBorderAction::Set(borders) => table = table.set_borders(*borders),
+    match border_spec_action(border, true)? {
+        BorderAction::Keep => {}
+        BorderAction::Clear => table = table.clear_all_border(),
+        BorderAction::Set {
+            border_type,
+            color,
+            size,
+        } => table = table.set_borders(table_borders(border_type, &color, size)),
     }
     Ok(table)
 }
 
 /// What a `TableOptions.border` spec asks for.
-enum TableBorderAction {
-    /// Leave the table's current borders untouched.
+enum BorderAction {
+    /// Leave the current borders untouched (no spec was given).
     Keep,
-    /// Remove all borders (`border.style="none"`).
+    /// Remove the borders (`border.style="none"`).
     Clear,
-    /// Apply an explicit border set to all six edges.
-    Set(Box<TableBorders>),
+    /// Apply this border to every edge.
+    Set {
+        border_type: BorderType,
+        color: String,
+        size: usize,
+    },
 }
 
 /// Parses a border spec. `default_single` reproduces the "new tables get
 /// single borders when the option is absent" behaviour of [`build_table`];
-/// edits of existing tables keep their borders when the option is absent.
-fn table_border_action(
+/// edits of existing tables and cells keep their borders when the option is
+/// absent.
+fn border_spec_action(
     border: Option<&BorderSpec>,
     default_single: bool,
-) -> Result<TableBorderAction, String> {
+) -> Result<BorderAction, String> {
     let Some(border) = border else {
         return if default_single {
-            Ok(TableBorderAction::Set(Box::new(table_borders(
-                BorderType::Single,
-                DEFAULT_BORDER_COLOR,
-                4,
-            ))))
+            Ok(BorderAction::Set {
+                border_type: BorderType::Single,
+                color: DEFAULT_BORDER_COLOR.to_string(),
+                size: 4,
+            })
         } else {
-            Ok(TableBorderAction::Keep)
+            Ok(BorderAction::Keep)
         };
     };
     let style = non_empty(border.style.as_deref())
         .unwrap_or("single")
         .to_ascii_lowercase();
     if style == "none" {
-        return Ok(TableBorderAction::Clear);
+        return Ok(BorderAction::Clear);
     }
     let border_type = match style.as_str() {
         "single" => BorderType::Single,
@@ -1023,11 +1230,30 @@ fn table_border_action(
     let color = normalize_color(border.color.as_deref())?
         .unwrap_or_else(|| DEFAULT_BORDER_COLOR.to_string());
     let size = border.size.unwrap_or(4);
-    Ok(TableBorderAction::Set(Box::new(table_borders(
+    Ok(BorderAction::Set {
         border_type,
-        &color,
+        color,
         size,
-    ))))
+    })
+}
+
+/// The same border spec applied to the four edges of one cell.
+fn cell_borders(border_type: BorderType, color: &str, size: usize) -> TableCellBorders {
+    let mut borders = TableCellBorders::with_empty();
+    for position in [
+        TableCellBorderPosition::Top,
+        TableCellBorderPosition::Left,
+        TableCellBorderPosition::Bottom,
+        TableCellBorderPosition::Right,
+    ] {
+        borders = borders.set(
+            TableCellBorder::new(position)
+                .border_type(border_type)
+                .color(color.to_string())
+                .size(size),
+        );
+    }
+    borders
 }
 
 /// The same border spec applied to all six table edges.
@@ -1051,21 +1277,36 @@ fn table_borders(border_type: BorderType, color: &str, size: usize) -> TableBord
     borders
 }
 
-/// Applies `TableOptions` to an **existing** table (F-D4/F-D6). Absent options
-/// leave the corresponding table aspect untouched; a merge is applied last so
-/// the coordinate checks see the unmerged grid.
+/// Applies `TableOptions` to an **existing** table (F-D4/F-D6/F-O4a). Absent
+/// options leave the corresponding table aspect untouched; a merge is applied
+/// last so the coordinate checks see the unmerged grid.
 pub(crate) fn apply_table_options_to_table(
     table: &mut Table,
     options: &TableOptions,
 ) -> Result<(), String> {
+    validate_table_options(Some(options))?;
+    if options.cell_fill.is_some() {
+        return Err(
+            "table options.cell_fill addresses one cell: it is only used by cell formatting (operation=\"format\" with row_index/col_index)."
+                .to_string(),
+        );
+    }
     if let Some(style) = non_empty(options.style.as_deref()) {
         table.property = table.property.clone().style(style);
     }
-    match table_border_action(options.border.as_ref(), false)? {
-        TableBorderAction::Keep => {}
-        TableBorderAction::Clear => table.property = table.property.clone().clear_all_border(),
-        TableBorderAction::Set(borders) => {
-            table.property = table.property.clone().set_borders(*borders)
+    match border_spec_action(options.border.as_ref(), false)? {
+        BorderAction::Keep => {}
+        BorderAction::Clear => table.property = table.property.clone().clear_all_border(),
+        BorderAction::Set {
+            border_type,
+            color,
+            size,
+        } => {
+            table.property =
+                table
+                    .property
+                    .clone()
+                    .set_borders(table_borders(border_type, &color, size))
         }
     }
     if let Some(padding) = options.cell_padding {
@@ -1074,6 +1315,17 @@ pub(crate) fn apply_table_options_to_table(
             .property
             .clone()
             .set_margins(TableCellMargins::new().margin(dxa, dxa, dxa, dxa));
+    } else if let Some(margins) = options.cell_margins.as_ref() {
+        table.property = table.property.clone().set_margins(cell_margins(margins)?);
+    }
+    if let Some(layout) = non_empty(options.layout.as_deref()) {
+        table.property = table.property.clone().layout(parse_table_layout(layout)?);
+    }
+    if let Some(width) = options.width {
+        table.property = table
+            .property
+            .clone()
+            .width(inches_to_dxa(width)?, WidthType::Dxa);
     }
     if let Some(widths) = options.column_widths.as_ref() {
         let dxa = existing_table_column_widths(table, widths)?;
@@ -1140,6 +1392,9 @@ pub(crate) fn apply_table_options_to_table(
                 }
             }
         }
+    }
+    if let Some(fill) = alternating_row_fill(Some(options))? {
+        apply_alternating_row_fill(table, &fill);
     }
     if let Some(merge) = options.merge.as_ref() {
         apply_merge(table, merge)?;
@@ -1267,14 +1522,17 @@ pub(crate) fn apply_merge(table: &mut Table, merge: &MergeSpec) -> Result<(), St
     Ok(())
 }
 
-fn table_row(table: &Table, index: usize) -> Result<&TableRow, String> {
+/// Row entry of a table by index (shared with the edit face's merged-cell
+/// addressing, M-3).
+pub(crate) fn table_row(table: &Table, index: usize) -> Result<&TableRow, String> {
     match table.rows.get(index) {
         Some(TableChild::TableRow(row)) => Ok(row),
         None => Err(format!("table row {} not found", index)),
     }
 }
 
-fn table_row_mut(table: &mut Table, index: usize) -> Result<&mut TableRow, String> {
+/// Mutable half of [`table_row`].
+pub(crate) fn table_row_mut(table: &mut Table, index: usize) -> Result<&mut TableRow, String> {
     match table.rows.get_mut(index) {
         Some(TableChild::TableRow(row)) => Ok(row),
         None => Err(format!("table row {} not found", index)),
@@ -1284,6 +1542,665 @@ fn table_row_mut(table: &mut Table, index: usize) -> Result<&mut TableRow, Strin
 // ============================================================================
 // Images
 // ============================================================================
+
+// ============================================================================
+// Package hygiene (D07 / D13)
+// ============================================================================
+
+/// Builds the DOCX package bytes and drops the parts the writer leaves behind.
+///
+/// `docx-rs` always writes `word/comments.xml` and `word/commentsExtended.xml`
+/// but only adds the relationship of `comments.xml` when the document really has
+/// comments (`zipper/mod.rs:187-193` vs `documents/mod.rs:1198/1275`), which
+/// leaves two unreachable parts in every generated file — the reason
+/// `read_mode=comments` could never read a produced document (D07). The empty
+/// `word/media/` directory entry the writer also emits is dropped for the same
+/// reason (D13).
+///
+/// Dropping a part also drops the relationships that pointed at it (N01): the
+/// writer's `rId5 → commentsExtended.xml` is unconditional, so removing the part
+/// alone left every produced package with a dangling internal relationship that
+/// strict OPC readers reject (python-docx could not open a single file).
+///
+/// The produced package is then asked to re-emit the `xml:space="preserve"` of
+/// its field codes (D5, [`preserve_instr_text_space`]).
+pub(crate) fn pack_docx_bytes(docx: docx_rs::Docx) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    docx.build()
+        .pack(&mut std::io::Cursor::new(&mut raw))
+        .map_err(|e| tool_err!("build DOCX", e))?;
+    // `docx-rs` collects the comments of a built document *inside* `pack()`
+    // (`documents/mod.rs:1000` `update_dependencies`), so the registry is still
+    // empty up front; whether this document carries comments is therefore asked
+    // of the produced package — an empty `word/comments.xml` is the writer's
+    // no-comment shape.
+    let stripped = if comments_part_has_entries(&raw) {
+        raw
+    } else {
+        strip_zip_entries(
+            &raw,
+            &["word/comments.xml", "word/commentsExtended.xml"],
+            &["word/media/"],
+        )?
+    };
+    preserve_instr_text_space(&stripped)
+}
+
+/// True when a packaged `word/comments.xml` carries at least one `<w:comment>`
+/// (the wrapper alone is `<w:comments …/>`).
+fn comments_part_has_entries(data: &[u8]) -> bool {
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(data)) else {
+        return false;
+    };
+    let Ok(mut file) = archive.by_name("word/comments.xml") else {
+        return false;
+    };
+    let mut text = String::new();
+    if std::io::Read::read_to_string(&mut file, &mut text).is_err() {
+        return false;
+    }
+    text.contains("<w:comment ")
+}
+
+/// Re-emits `xml:space="preserve"` on the `<w:instrText>` elements whose
+/// instruction text starts or ends with whitespace (D5).
+///
+/// Word writes the attribute exactly for that shape (` TOC \o "1-3" \h \z \u `,
+/// ` PAGE \* MERGEFORMAT `); the `docx-rs` model carries the instruction text
+/// only (`RunChild::InstrTextString` → `InstrText::Unsupported`), so an
+/// attribute read from a Word-authored package is gone by the time the model is
+/// written back. The pass therefore works on the produced package and re-emits
+/// the attribute the text calls for; a text without surrounding whitespace is
+/// left alone (the writer's own field codes stay byte-identical), and a package
+/// that needs no change is returned byte-identical.
+fn preserve_instr_text_space(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
+        .map_err(|e| tool_err!("open DOCX package", e))?;
+    // First sweep: which XML parts really change? Reading them costs nothing
+    // next to a repack, and an untouched package must stay byte-identical.
+    let mut patched: Vec<(String, Vec<u8>)> = Vec::new();
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| tool_err!("read DOCX package entry", e))?;
+        let name = entry.name().to_string();
+        if !name.ends_with(".xml") {
+            continue;
+        }
+        let mut text = String::new();
+        // A part that is not UTF-8 XML is left untouched (nothing is proven).
+        if std::io::Read::read_to_string(&mut entry, &mut text).is_err() {
+            continue;
+        }
+        let with_attribute = add_instr_text_space(&text);
+        if with_attribute != text {
+            patched.push((name, with_attribute.into_bytes()));
+        }
+    }
+    if patched.is_empty() {
+        return Ok(data.to_vec());
+    }
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options: zip::write::FileOptions<'_, ()> =
+        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| tool_err!("read DOCX package entry", e))?;
+        let name = entry.name().to_string();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes)
+            .map_err(|e| tool_err!(format!("read DOCX part '{}'", name), e))?;
+        if let Some((_, replacement)) = patched.iter().find(|(part, _)| part == &name) {
+            bytes = replacement.clone();
+        }
+        writer
+            .start_file(name.clone(), options)
+            .map_err(|e| tool_err!(format!("write DOCX part '{}'", name), e))?;
+        std::io::Write::write_all(&mut writer, &bytes)
+            .map_err(|e| tool_err!(format!("write DOCX part '{}'", name), e))?;
+    }
+    let cursor = writer
+        .finish()
+        .map_err(|e| tool_err!("finish DOCX package", e))?;
+    Ok(cursor.into_inner())
+}
+
+/// Adds `xml:space="preserve"` to every `<w:instrText>` element whose text
+/// starts or ends with whitespace and that does not carry the attribute yet;
+/// everything else is copied verbatim (D5).
+fn add_instr_text_space(xml: &str) -> String {
+    const OPEN: &str = "<w:instrText";
+    const CLOSE: &str = "</w:instrText>";
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let Some(tag_end) = start_tag_end(tail) else {
+            out.push_str(tail);
+            return out;
+        };
+        let tag = &tail[..tag_end];
+        let body = &tail[tag_end..];
+        let Some(close) = body.find(CLOSE) else {
+            out.push_str(tail);
+            return out;
+        };
+        let text = &body[..close];
+        if !tag.contains("xml:space") && element_text_needs_space(text) {
+            // Re-open the tag with the attribute (the tag ends with `>`).
+            out.push_str(tag.trim_end_matches('>'));
+            out.push_str(" xml:space=\"preserve\">");
+        } else {
+            out.push_str(tag);
+        }
+        out.push_str(text);
+        out.push_str(CLOSE);
+        rest = &body[close + CLOSE.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// True when an XML processor may drop whitespace the text needs: leading or
+/// trailing whitespace of element content is a hint (`xml:space="default"`),
+/// while both Word and the field-code readers need it verbatim.
+fn element_text_needs_space(text: &str) -> bool {
+    text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace)
+}
+
+/// Rewrites a ZIP package without the named entries (exact names) and the
+/// directory entries under the named prefixes; removes the matching
+/// `[Content_Types].xml` overrides **and** every relationship whose target part
+/// the pass dropped, so parts, relationships and content types stay consistent.
+fn strip_zip_entries(
+    data: &[u8],
+    drop_names: &[&str],
+    drop_dir_prefixes: &[&str],
+) -> Result<Vec<u8>, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
+        .map_err(|e| tool_err!("open DOCX package", e))?;
+    let dropped = |name: &str, is_dir: bool| {
+        drop_names.contains(&name)
+            || (is_dir && drop_dir_prefixes.iter().any(|prefix| name.starts_with(prefix)))
+    };
+    // N01: the parts that survive the pass, so a relationship can be checked
+    // against them. Names are read in a first sweep, the content in a second, so
+    // the rewrite keeps streaming part by part. The set stores ASCII-case-folded
+    // names, the form `resolve_part_name` returns (OPC part-name comparison, D4).
+    let mut parts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|e| tool_err!("read DOCX package entry", e))?;
+        let name = entry.name().to_string();
+        if !entry.is_dir() && !dropped(&name, false) {
+            parts.insert(name.to_ascii_lowercase());
+        }
+    }
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options: zip::write::FileOptions<'_, ()> =
+        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| tool_err!("read DOCX package entry", e))?;
+        let name = entry.name().to_string();
+        if dropped(&name, entry.is_dir()) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes)
+            .map_err(|e| tool_err!(format!("read DOCX part '{}'", name), e))?;
+        if name == "[Content_Types].xml" {
+            bytes = strip_content_type_overrides(&bytes, drop_names)?;
+        } else if name.ends_with(".rels") {
+            bytes = strip_dangling_relationships(&bytes, &name, &parts)?;
+        }
+        writer
+            .start_file(name.clone(), options)
+            .map_err(|e| tool_err!(format!("write DOCX part '{}'", name), e))?;
+        std::io::Write::write_all(&mut writer, &bytes)
+            .map_err(|e| tool_err!(format!("write DOCX part '{}'", name), e))?;
+    }
+    let cursor = writer
+        .finish()
+        .map_err(|e| tool_err!("finish DOCX package", e))?;
+    Ok(cursor.into_inner())
+}
+
+/// Removes `<Override PartName="/…">` entries for the dropped parts.
+fn strip_content_type_overrides(data: &[u8], drop_names: &[&str]) -> Result<Vec<u8>, String> {
+    let xml = String::from_utf8(data.to_vec()).map_err(|e| tool_err!("decode content types", e))?;
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml.as_str();
+    while let Some(start) = rest.find("<Override") {
+        let Some(end) = rest[start..].find("/>") else { break };
+        let end = start + end + 2;
+        let element = &rest[start..end];
+        let dropped = drop_names
+            .iter()
+            .any(|name| element.contains(&format!("PartName=\"/{name}\"")));
+        out.push_str(&rest[..start]);
+        if !dropped {
+            out.push_str(element);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    Ok(out.into_bytes())
+}
+
+/// Removes every `<Relationship>` of one `.rels` part whose internal target is
+/// not a part of the package (N01).
+///
+/// An internal relationship must resolve to a part (OPC); a dangling one makes
+/// the package inconsistent even though Word repairs it silently. Targets are
+/// resolved the way OPC defines it — percent-decoded and ASCII-case-folded
+/// against `parts` (D4). External targets (`TargetMode="External"`), elements
+/// whose attributes cannot be read and elements that are not self-closing are
+/// left untouched — this pass only removes what it proved dead.
+fn strip_dangling_relationships(
+    data: &[u8],
+    rels_name: &str,
+    parts: &std::collections::HashSet<String>,
+) -> Result<Vec<u8>, String> {
+    let Some(base) = rels_base_dir(rels_name) else {
+        return Ok(data.to_vec());
+    };
+    let xml =
+        String::from_utf8(data.to_vec()).map_err(|e| tool_err!("decode DOCX relationships", e))?;
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml.as_str();
+    while let Some(start) = rest.find("<Relationship") {
+        // `<Relationships …>` (the container element) shares the prefix and is
+        // not a relationship; its tag name must end right here.
+        let after = &rest[start + "<Relationship".len()..];
+        let element_starts = after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/');
+        if !element_starts {
+            let skip = start + "<Relationship".len();
+            out.push_str(&rest[..skip]);
+            rest = &rest[skip..];
+            continue;
+        }
+        let Some(end) = element_end(&rest[start..]) else {
+            break;
+        };
+        let end = start + end;
+        let element = &rest[start..end];
+        out.push_str(&rest[..start]);
+        if !relationship_is_dangling(element, base, parts) {
+            out.push_str(element);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    Ok(out.into_bytes())
+}
+
+/// Folder a `.rels` part resolves its targets against: the folder of the part
+/// that owns it (`word/_rels/document.xml.rels` → `word/`, `_rels/.rels` → the
+/// package root). `None` when the name is not a `_rels` part.
+fn rels_base_dir(rels_name: &str) -> Option<&str> {
+    rels_name.rfind("_rels/").map(|cut| &rels_name[..cut])
+}
+
+/// True when the relationship addresses a part that is not in the package.
+///
+/// `TargetMode="External"` is never dangling; a missing or unreadable `Target`
+/// attribute is left to the writer rather than guessed at.
+fn relationship_is_dangling(
+    element: &str,
+    base: &str,
+    parts: &std::collections::HashSet<String>,
+) -> bool {
+    if attribute(element, "TargetMode") == Some("External") {
+        return false;
+    }
+    let Some(target) = attribute(element, "Target") else {
+        return false;
+    };
+    match resolve_part_name(base, target) {
+        Some(name) => !parts.contains(&name),
+        // A target that walks out of the package root cannot resolve.
+        None => true,
+    }
+}
+
+/// Resolves one internal relationship target against `base` (`None`: the target
+/// leaves the package root). A leading `/` makes the target package-absolute.
+///
+/// OPC compares part names after URI decoding and ASCII case folding (the ZIP
+/// entry name is the decoded name, the target a URI reference), so
+/// `Target="media/Logo%20A.PNG"` resolves to the part `media/logo a.png`
+/// instead of being dropped as dangling (D4). The returned name is folded, and
+/// `parts` holds folded names for the same reason.
+fn resolve_part_name(base: &str, target: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(target).decode_utf8_lossy();
+    let joined = match decoded.strip_prefix('/') {
+        Some(absolute) => absolute.to_string(),
+        None => format!("{base}{decoded}"),
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in joined.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            other => segments.push(other),
+        }
+    }
+    Some(segments.join("/").to_ascii_lowercase())
+}
+
+/// Value of `name="…"` inside one XML element (`None` when absent).
+fn attribute<'a>(element: &'a str, name: &str) -> Option<&'a str> {
+    let start = element.find(&format!("{name}=\""))? + name.len() + 2;
+    let end = start + element[start..].find('"')?;
+    Some(&element[start..end])
+}
+
+/// End offset (exclusive) of the start tag that begins at offset 0, scanning
+/// past attribute values in both quote styles so a `>` inside one cannot end the
+/// tag early (an early end would truncate the `Target` read and could make the
+/// pass cut half an element).
+fn start_tag_end(text: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (offset, byte) in text.bytes().enumerate() {
+        match byte {
+            b'"' | b'\'' => match quote {
+                Some(open) if open == byte => quote = None,
+                None => quote = Some(byte),
+                _ => {}
+            },
+            b'>' if quote.is_none() => return Some(offset + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// End offset (exclusive) of a **self-closing** element starting at offset 0
+/// (`None` for anything else, including an element with a separate closing tag).
+///
+/// The rewrite removes an element by cutting its byte range, so it may only
+/// touch a shape it can cut completely: dropping the start tag of
+/// `<Relationship …></Relationship>` would leave the closing tag behind and
+/// break the XML. Such an element — and everything after it, because its end is
+/// unknown — is left untouched (fail-open, D4). Single-quoted attributes are
+/// never read by [`attribute`], so those elements are never dropped either.
+fn element_end(text: &str) -> Option<usize> {
+    let end = start_tag_end(text)?;
+    if text[..end].trim_end().ends_with("/>") {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+/// Dangling internal relationships of a package (`"<rels part> → <target>"`,
+/// N01 test aid) — the reader-side counterpart of
+/// [`strip_dangling_relationships`], written without its helpers so a bug in
+/// them cannot hide here. It mirrors the OPC name rules of D4: targets are
+/// percent-decoded and compared ASCII-case-insensitively against the part names.
+#[cfg(test)]
+pub(crate) fn dangling_relationships(data: &[u8]) -> Vec<String> {
+    let mut archive = match zip::ZipArchive::new(std::io::Cursor::new(data.to_vec())) {
+        Ok(archive) => archive,
+        Err(e) => return vec![format!("unreadable package: {e}")],
+    };
+    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rels: Vec<(String, String)> = Vec::new();
+    for index in 0..archive.len() {
+        let mut file = match archive.by_index(index) {
+            Ok(file) => file,
+            Err(e) => return vec![format!("unreadable entry: {e}")],
+        };
+        let name = file.name().to_string();
+        if name.ends_with(".rels") {
+            let mut text = String::new();
+            if std::io::Read::read_to_string(&mut file, &mut text).is_err() {
+                return vec![format!("unreadable relationship part {name}")];
+            }
+            rels.push((name.clone(), text));
+        }
+        names.insert(name.to_ascii_lowercase());
+    }
+
+    let mut out = Vec::new();
+    for (name, xml) in rels {
+        let base = match name.rfind("_rels/") {
+            Some(cut) => name[..cut].to_string(),
+            None => continue,
+        };
+        let mut rest = xml.as_str();
+        while let Some(start) = rest.find("<Relationship") {
+            let Some(offset) = rest[start..].find("/>") else {
+                break;
+            };
+            let element = &rest[start..start + offset];
+            rest = &rest[start + offset + 2..];
+            if element.contains(r#"TargetMode="External""#) {
+                continue;
+            }
+            let target = element
+                .split("Target=\"")
+                .nth(1)
+                .and_then(|tail| tail.split('"').next())
+                .unwrap_or_default();
+            let decoded = percent_encoding::percent_decode_str(target).decode_utf8_lossy();
+            let joined = match decoded.strip_prefix('/') {
+                Some(absolute) => absolute.to_string(),
+                None => format!("{base}{decoded}"),
+            };
+            let mut segments: Vec<&str> = Vec::new();
+            let mut escaped = false;
+            for segment in joined.split('/') {
+                match segment {
+                    "" | "." => {}
+                    ".." => escaped |= segments.pop().is_none(),
+                    other => segments.push(other),
+                }
+            }
+            let resolved = segments.join("/").to_ascii_lowercase();
+            if escaped || !names.contains(&resolved) {
+                out.push(format!("{name} → {target}"));
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Markdown images (D05)
+// ============================================================================
+
+/// Private-use sentinels marking one embedded image inside the parsed text.
+/// The markdown pipeline is text-only, so an `![alt](path)` occurrence is
+/// rewritten to this token before parsing and expanded into a real picture run
+/// afterwards. Both characters are outside every script, so they cannot occur
+/// in a user's markdown by accident.
+const IMAGE_TOKEN_START: char = '\u{E000}';
+const IMAGE_TOKEN_END: char = '\u{E001}';
+
+/// Markdown → DOCX children with the `![alt](path)` images really embedded.
+///
+/// Returns the children plus one warning per image that could not be embedded
+/// (missing file, unsupported format, or a path outside the working directory);
+/// a failing image never disappears silently and never blocks the rest of the
+/// document (D05).
+pub(crate) fn markdown_to_children_with_images(
+    markdown: &str,
+    working_dir: &Path,
+) -> Result<(Vec<DocumentChild>, Vec<String>), String> {
+    let mut rewritten = String::with_capacity(markdown.len());
+    let mut pictures: Vec<Option<Pic>> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut in_fence = false;
+
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            rewritten.push_str(line);
+            continue;
+        }
+        if in_fence {
+            rewritten.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        while let Some(start) = rest.find("![") {
+            let Some(alt_end_rel) = rest[start + 2..].find("](") else {
+                break;
+            };
+            let alt_end = start + 2 + alt_end_rel;
+            let Some(url_end_rel) = rest[alt_end + 2..].find(')') else {
+                break;
+            };
+            let url_end = alt_end + 2 + url_end_rel;
+            let alt = &rest[start + 2..alt_end];
+            let url = rest[alt_end + 2..url_end].trim();
+            rewritten.push_str(&rest[..start]);
+            match load_image_pic(url, None, None, working_dir) {
+                Ok(pic) => {
+                    rewritten.push(IMAGE_TOKEN_START);
+                    rewritten.push_str(&pictures.len().to_string());
+                    rewritten.push(IMAGE_TOKEN_END);
+                    pictures.push(Some(pic));
+                }
+                Err(e) => {
+                    warnings.push(format!(
+                        "markdown image '{}' ({}) was not embedded: {}",
+                        if alt.trim().is_empty() { url } else { alt },
+                        url,
+                        e
+                    ));
+                    pictures.push(None);
+                }
+            }
+            rest = &rest[url_end + 1..];
+        }
+        rewritten.push_str(rest);
+    }
+
+    let mut children =
+        crate::utils::markdown_to_docx::markdown_to_docx_children_full(&rewritten);
+    for child in &mut children {
+        expand_image_tokens_in_child(child, &pictures);
+    }
+    Ok((children, warnings))
+}
+
+fn expand_image_tokens_in_child(child: &mut DocumentChild, pictures: &[Option<Pic>]) {
+    match child {
+        DocumentChild::Paragraph(para) => {
+            let expanded: Vec<ParagraphChild> = para
+                .children
+                .drain(..)
+                .flat_map(|inner| expand_image_tokens_in_paragraph_child(inner, pictures))
+                .collect();
+            para.children = expanded;
+        }
+        DocumentChild::Table(table) => {
+            for row_child in &mut table.rows {
+                #[allow(irrefutable_let_patterns)]
+                if let TableChild::TableRow(row) = row_child {
+                    for cell_child in &mut row.cells {
+                        #[allow(irrefutable_let_patterns)]
+                        if let TableRowChild::TableCell(cell) = cell_child {
+                            for content in &mut cell.children {
+                                if let TableCellContent::Paragraph(para) = content {
+                                    let expanded: Vec<ParagraphChild> = para
+                                        .children
+                                        .drain(..)
+                                        .flat_map(|inner| {
+                                            expand_image_tokens_in_paragraph_child(inner, pictures)
+                                        })
+                                        .collect();
+                                    para.children = expanded;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_image_tokens_in_paragraph_child(
+    child: ParagraphChild,
+    pictures: &[Option<Pic>],
+) -> Vec<ParagraphChild> {
+    let ParagraphChild::Run(run) = child else {
+        return vec![child];
+    };
+    if !run.children.iter().any(|inner| match inner {
+        RunChild::Text(text) => text.text.contains(IMAGE_TOKEN_START),
+        _ => false,
+    }) {
+        return vec![ParagraphChild::Run(run)];
+    }
+    let property = run.run_property.clone();
+    let mut pieces: Vec<ParagraphChild> = Vec::new();
+    let mut pending: Vec<RunChild> = Vec::new();
+    let flush = |pending: &mut Vec<RunChild>, pieces: &mut Vec<ParagraphChild>| {
+        if pending.is_empty() {
+            return;
+        }
+        let mut piece = Run::new();
+        piece.run_property = property.clone();
+        piece.children = std::mem::take(pending);
+        pieces.push(ParagraphChild::Run(Box::new(piece)));
+    };
+    for inner in run.children {
+        let RunChild::Text(text) = inner else {
+            pending.push(inner);
+            continue;
+        };
+        let mut cursor = 0usize;
+        let value = text.text;
+        while let Some(open) = value[cursor..].find(IMAGE_TOKEN_START) {
+            let open = cursor + open;
+            if open > cursor {
+                pending.push(RunChild::Text(Text::new(&value[cursor..open])));
+            }
+            let Some(close_rel) = value[open..].find(IMAGE_TOKEN_END) else {
+                break;
+            };
+            let close = open + close_rel;
+            let index: Option<usize> = value[open + IMAGE_TOKEN_START.len_utf8()..close]
+                .parse()
+                .ok();
+            match index.and_then(|index| pictures.get(index)).and_then(Option::as_ref) {
+                Some(pic) => {
+                    flush(&mut pending, &mut pieces);
+                    // The paragraph is the placeholder the markdown renderer
+                    // produced; reuse it for the picture run.
+                    pieces.push(ParagraphChild::Run(Box::new(
+                        Run::new().add_image(pic.clone()),
+                    )));
+                }
+                None => {
+                    pending.push(RunChild::Text(Text::new("[Image]")))
+                }
+            }
+            cursor = close + IMAGE_TOKEN_END.len_utf8();
+        }
+        if cursor < value.len() {
+            pending.push(RunChild::Text(Text::new(&value[cursor..])));
+        }
+    }
+    flush(&mut pending, &mut pieces);
+    pieces
+}
 
 /// Reads an image (working-directory restricted) into a `Pic`, converting
 /// inches to EMU. Kept in sync with `insert_image`'s format list.
@@ -1321,7 +2238,7 @@ pub(crate) fn load_image_pic(
 
 /// Target size in EMU: explicit sides are honored, a single side keeps the
 /// original aspect ratio, and no size falls back to the pixel size at 96 DPI.
-fn image_emu(
+pub(crate) fn image_emu(
     px_w: u32,
     px_h: u32,
     width: Option<f64>,
@@ -1607,28 +2524,43 @@ pub(crate) fn apply_paragraph_format(
 pub(crate) fn apply_document_format(
     docx: &mut Docx,
     spec: &DocumentFormatSpec,
+    current_page_size: Option<(u32, u32)>,
 ) -> Result<(), String> {
-    if let Some(size) = non_empty(spec.page_size.as_deref()) {
-        let (width, height) = page_size_twips(size)?;
-        docx.document.section_property.page_size = PageSize::new().size(width, height);
-    }
-    if let Some(orientation) = non_empty(spec.orientation.as_deref()) {
-        let orient = match orientation.to_ascii_lowercase().as_str() {
-            "portrait" => PageOrientationType::Portrait,
-            "landscape" => PageOrientationType::Landscape,
-            other => {
-                return Err(format!(
-                    "Invalid orientation '{}': use portrait | landscape.",
-                    other
-                ))
-            }
+    // D11: `w:orient` alone is a label — Word lays the page out from
+    // `w:pgSz/@w:w`/`@w:h`, so the requested orientation decides which of the
+    // two axes is the width. Normalizing with min/max keeps the call
+    // idempotent: asking for landscape twice yields the same page.
+    let wanted_size = non_empty(spec.page_size.as_deref());
+    let wanted_orientation = non_empty(spec.orientation.as_deref());
+    if wanted_size.is_some() || wanted_orientation.is_some() {
+        let base = match wanted_size {
+            Some(size) => page_size_twips(size)?,
+            None => current_page_size.unwrap_or(DEFAULT_PAGE_SIZE_TWIPS),
         };
-        docx.document.section_property.page_size = docx
-            .document
-            .section_property
-            .page_size
-            .clone()
-            .orient(orient);
+        let (short, long) = (base.0.min(base.1), base.0.max(base.1));
+        let landscape = match wanted_orientation {
+            Some(orientation) => match orientation.to_ascii_lowercase().as_str() {
+                "landscape" => Some(true),
+                "portrait" => Some(false),
+                other => {
+                    return Err(format!(
+                        "Invalid orientation '{}': use portrait | landscape.",
+                        other
+                    ))
+                }
+            },
+            None => None,
+        };
+        let (width, height, orient) = match landscape {
+            Some(true) => (long, short, Some(PageOrientationType::Landscape)),
+            Some(false) => (short, long, Some(PageOrientationType::Portrait)),
+            None => (base.0, base.1, None),
+        };
+        let size = PageSize::new().size(width, height);
+        docx.document.section_property.page_size = match orient {
+            Some(orient) => size.orient(orient),
+            None => size,
+        };
     }
     if let Some(margins) = spec.margins.as_ref() {
         let margin = &mut docx.document.section_property.page_margin;
@@ -2150,6 +3082,44 @@ mod tests {
     }
 
     #[test]
+    fn test_build_table_applies_depth_options() {
+        let options: TableOptions = serde_json::from_str(
+            r#"{"header":true,"header_fill":"AABBCC","alternating_rows":true,"alternating_fill":"F2F2F2","layout":"autofit","width":6.0,"cell_margins":{"top":0.05,"bottom":0.1,"left":0.15,"right":0.2}}"#,
+        )
+        .expect("table options");
+        let headers = vec!["H1".to_string(), "H2".to_string()];
+        let rows = vec![
+            vec!["a".to_string(), "b".to_string()],
+            vec!["c".to_string(), "d".to_string()],
+        ];
+        let table = build_table(Some(&headers), &rows, Some(&options)).expect("table builds");
+        let document = zip_entry(&pack(Docx::new().add_table(table)), "word/document.xml")
+            .expect("document.xml");
+        assert!(document.contains(r#"w:type="autofit""#), "{document}");
+        assert!(document.contains(r#"w:tblW w:w="8640""#), "{document}");
+        let margins = &document[document.find("<w:tblCellMar>").expect("margins")..];
+        assert!(
+            margins.contains(r#"<w:top w:w="72" w:type="dxa" />"#),
+            "{margins}"
+        );
+        assert!(
+            margins.contains(r#"<w:left w:w="216" w:type="dxa" />"#),
+            "{margins}"
+        );
+        assert!(
+            margins.contains(r#"<w:bottom w:w="144" w:type="dxa" />"#),
+            "{margins}"
+        );
+        assert!(
+            margins.contains(r#"<w:right w:w="288" w:type="dxa" />"#),
+            "{margins}"
+        );
+        assert_eq!(document.matches("AABBCC").count(), 2, "{document}");
+        // Rows 2 and 4 counted from 1: only the second row is banded.
+        assert_eq!(document.matches("F2F2F2").count(), 2, "{document}");
+    }
+
+    #[test]
     fn test_table_border_none_clears_borders() {
         let table = build_table(
             Some(&["h1".to_string()]),
@@ -2585,7 +3555,7 @@ mod tests {
         )
         .expect("document spec");
         let mut docx = Docx::new();
-        apply_document_format(&mut docx, &spec).expect("format applies");
+        apply_document_format(&mut docx, &spec, None).expect("format applies");
         let data = pack(docx);
         let document = zip_entry(&data, "word/document.xml").expect("document.xml");
         assert!(document.contains(r#"w:orient="landscape""#), "{document}");
@@ -2596,7 +3566,7 @@ mod tests {
         assert!(document.contains(r#"w:right="1701""#), "{document}");
 
         let bad: DocumentFormatSpec = serde_json::from_str(r#"{"page_size":"a3"}"#).expect("spec");
-        let err = apply_document_format(&mut Docx::new(), &bad).expect_err("unknown size");
+        let err = apply_document_format(&mut Docx::new(), &bad, None).expect_err("unknown size");
         assert!(err.contains("Invalid page_size 'a3'"), "{err}");
     }
 
@@ -2610,7 +3580,7 @@ mod tests {
         .expect("document spec");
         let mut docx = Docx::new();
         ensure_docx_styles(&mut docx, &[]);
-        apply_document_format(&mut docx, &spec).expect("document furniture applies");
+        apply_document_format(&mut docx, &spec, None).expect("document furniture applies");
         let data = pack(docx);
 
         let document = zip_entry(&data, "word/document.xml").expect("document.xml");
@@ -2659,12 +3629,223 @@ mod tests {
         let spec: DocumentFormatSpec =
             serde_json::from_str(r#"{"margins":{"top":1.0}}"#).expect("spec");
         let mut docx = Docx::new();
-        apply_document_format(&mut docx, &spec).expect("margins only");
+        apply_document_format(&mut docx, &spec, None).expect("margins only");
         let data = pack(docx);
         assert!(zip_entry(&data, "word/header1.xml").is_none());
         assert!(zip_entry(&data, "word/footer1.xml").is_none());
         let document = zip_entry(&data, "word/document.xml").expect("document.xml");
         assert!(!document.contains("w:headerReference"), "{document}");
         assert!(!document.contains("w:pgNumType"), "{document}");
+    }
+
+    // ---- N01: relationship hygiene of the write exit ----
+
+    /// Every relationship of a produced package resolves to a part of it.
+    ///
+    /// The writer's unconditional `rId5 → commentsExtended.xml` used to survive
+    /// the part-dropping pass (D07), so every produced file was an inconsistent
+    /// OPC package that python-docx refused to open.
+    #[test]
+    fn test_n01_packed_package_has_no_dangling_relationship() {
+        let data = pack_docx_bytes(
+            Docx::new().add_paragraph(Paragraph::new().add_run(Run::new().add_text("Body"))),
+        )
+        .expect("pack");
+        assert_eq!(dangling_relationships(&data), Vec::<String>::new());
+        let rels = zip_entry(&data, "word/_rels/document.xml.rels").expect("rels");
+        assert!(!rels.contains("comments.xml"), "{rels}");
+        assert!(!rels.contains("commentsExtended.xml"), "{rels}");
+    }
+
+    /// A document that really carries comments keeps both parts and both
+    /// relationships: nothing is stripped, so nothing may be dropped either.
+    #[test]
+    fn test_n01_comment_documents_keep_their_relationship_targets() {
+        let comment = Comment::new(1)
+            .author("Alice")
+            .date("2026-01-02T03:04:05Z")
+            .add_paragraph(Paragraph::new().add_run(Run::new().add_text("Remark")));
+        let docx = Docx::new().add_paragraph(
+            Paragraph::new()
+                .add_run(Run::new().add_text("The "))
+                .add_comment_start(comment)
+                .add_run(Run::new().add_text("quick brown"))
+                .add_comment_end(1),
+        );
+        let data = pack_docx_bytes(docx).expect("pack");
+        assert_eq!(dangling_relationships(&data), Vec::<String>::new());
+        assert!(zip_entry(&data, "word/comments.xml").is_some());
+        assert!(zip_entry(&data, "word/commentsExtended.xml").is_some());
+    }
+
+    /// The relationship rewrite is name-agnostic: a nested `.rels` part, a
+    /// relative `../` target, a package-absolute target and an external target
+    /// are each resolved the way OPC defines it.
+    #[test]
+    fn test_n01_relationship_targets_resolve_per_opc_rules() {
+        let mut parts = std::collections::HashSet::new();
+        for name in ["word/media/image1.png", "word/styles.xml"] {
+            parts.insert(name.to_string());
+        }
+
+        // A nested part resolves against its own folder.
+        let header = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="…/image" Target="media/image1.png" />"#,
+            r#"<Relationship Id="rId2" Type="…/image" Target="media/gone.png" />"#,
+            r#"</Relationships>"#,
+        );
+        let rewritten = strip_dangling_relationships(
+            header.as_bytes(),
+            "word/_rels/header1.xml.rels",
+            &parts,
+        )
+        .expect("rewrite");
+        let rewritten = String::from_utf8(rewritten).expect("utf8");
+        assert!(rewritten.contains("media/image1.png"), "{rewritten}");
+        assert!(!rewritten.contains("gone.png"), "{rewritten}");
+
+        // Package-absolute targets, `../` targets and external targets.
+        let document = concat!(
+            r#"<Relationships xmlns="…">"#,
+            r#"<Relationship Id="rId1" Type="…/styles" Target="/word/styles.xml" />"#,
+            r#"<Relationship Id="rId2" Type="…/image" Target="../word/media/image1.png" />"#,
+            r#"<Relationship Id="rId3" Type="…/hyperlink" Target="https://example.com/x" TargetMode="External" />"#,
+            r#"<Relationship Id="rId4" Type="…/image" Target="../../outside.png" />"#,
+            r#"</Relationships>"#,
+        );
+        let rewritten = strip_dangling_relationships(
+            document.as_bytes(),
+            "word/_rels/document.xml.rels",
+            &parts,
+        )
+        .expect("rewrite");
+        let rewritten = String::from_utf8(rewritten).expect("utf8");
+        for kept in ["/word/styles.xml", "../word/media/image1.png", "example.com"] {
+            assert!(rewritten.contains(kept), "{kept} missing from {rewritten}");
+        }
+        assert!(!rewritten.contains("outside.png"), "{rewritten}");
+        assert_eq!(attribute(&rewritten, "Target"), Some("/word/styles.xml"));
+        assert_eq!(rels_base_dir("_rels/.rels"), Some(""));
+        assert_eq!(rels_base_dir("word/_rels/document.xml.rels"), Some("word/"));
+        assert_eq!(rels_base_dir("word/document.xml"), None);
+    }
+
+    // ---- D4: OPC part-name rules of the relationship rewrite ----
+
+    /// A target that is percent-encoded or differs from the part name in ASCII
+    /// case must resolve to the part (OPC compares decoded, case-folded names)
+    /// and never be dropped as dangling; a target that only looks similar still
+    /// is, and `../` / package-absolute / external targets keep their meaning.
+    #[test]
+    fn test_d4_relationship_targets_follow_opc_name_rules() {
+        // `parts` holds the folded names `strip_zip_entries` records.
+        let mut parts = std::collections::HashSet::new();
+        for name in [
+            "word/media/logo a.png",
+            "word/media/image1.png",
+            "word/styles.xml",
+        ] {
+            parts.insert(name.to_ascii_lowercase());
+        }
+        let xml = concat!(
+            r#"<Relationships xmlns="…">"#,
+            r#"<Relationship Id="rId1" Type="…/image" Target="media/logo%20a.png" />"#,
+            r#"<Relationship Id="rId2" Type="…/image" Target="Media/IMAGE1.PNG" />"#,
+            r#"<Relationship Id="rId3" Type="…/styles" Target="/WORD/Styles.XML" />"#,
+            r#"<Relationship Id="rId4" Type="…/image" Target="MEDIA/LOGO%20A.PNG" />"#,
+            r#"<Relationship Id="rId5" Type="…/image" Target="media/logo%2520a.png" />"#,
+            r#"<Relationship Id="rId6" Type="…/image" Target="../word/media/image1.png" />"#,
+            r#"<Relationship Id="rId7" Type="…/hyperlink" Target="https://example.com/x" TargetMode="External" />"#,
+            r#"<Relationship Id="rId8" Type="…/image" Target="../../outside.png" />"#,
+            r#"</Relationships>"#,
+        );
+        let rewritten =
+            strip_dangling_relationships(xml.as_bytes(), "word/_rels/document.xml.rels", &parts)
+                .expect("rewrite");
+        let rewritten = String::from_utf8(rewritten).expect("utf8");
+        for kept in [
+            r#"Target="media/logo%20a.png""#,
+            r#"Target="Media/IMAGE1.PNG""#,
+            r#"Target="/WORD/Styles.XML""#,
+            r#"Target="MEDIA/LOGO%20A.PNG""#,
+            r#"Target="../word/media/image1.png""#,
+            "example.com",
+        ] {
+            assert!(rewritten.contains(kept), "{kept} missing from {rewritten}");
+        }
+        // `%2520` decodes to the literal `%20`, which is not a part name, and a
+        // target that walks out of the package reaches no part either.
+        assert!(!rewritten.contains("%2520"), "{rewritten}");
+        assert!(!rewritten.contains("outside.png"), "{rewritten}");
+    }
+
+    /// A dangling element may only be cut when its full range is known: a `>`
+    /// inside a single-quoted attribute must not truncate it (half an element
+    /// would be written back), and an element with a separate closing tag ends
+    /// the pass instead of leaving `</Relationship>` orphaned.
+    #[test]
+    fn test_d4_relationship_rewrite_only_cuts_self_closing_elements() {
+        let mut parts = std::collections::HashSet::new();
+        parts.insert("word/styles.xml".to_string());
+        let xml = concat!(
+            r#"<Relationships xmlns="…">"#,
+            r#"<Relationship Id="rId1" Type="…/styles" Target="/word/styles.xml" />"#,
+            r#"<Relationship Id="rId2" Type="…/image" Target="media/gone.png" Label='a>b' />"#,
+            r#"<Relationship Id="rId3" Type="…/image" Target="media/gone.png"></Relationship>"#,
+            r#"<Relationship Id="rId4" Type="…/image" Target="media/gone.png" />"#,
+            r#"</Relationships>"#,
+        );
+        let rewritten =
+            strip_dangling_relationships(xml.as_bytes(), "word/_rels/document.xml.rels", &parts)
+                .expect("rewrite");
+        let rewritten = String::from_utf8(rewritten).expect("utf8");
+        // rId2 is dangling with a `Label='a>b'`: the whole element goes, and the
+        // `>` inside the single-quoted value never ends it early.
+        assert!(!rewritten.contains("b' />"), "{rewritten}");
+        assert!(!rewritten.contains("rId2"), "{rewritten}");
+        // Fail-open from rId3 on: its end is unknown, so it stays and the pass
+        // stops (rId4 is still there, not half-removed).
+        assert!(rewritten.contains(r#"Target="/word/styles.xml""#), "{rewritten}");
+        assert!(
+            rewritten.contains(r#"Target="media/gone.png"></Relationship>"#),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains(r#"<Relationship Id="rId4""#), "{rewritten}");
+    }
+
+    // ---- D5: `xml:space` of the field codes across the writer ----
+
+    /// A `<w:instrText>` whose text carries surrounding whitespace gets
+    /// `xml:space="preserve"` back (Word's own criterion) although the model
+    /// only carries the text; a code without surrounding whitespace stays
+    /// attribute-free (no blanket injection).
+    #[test]
+    fn test_d5_instr_text_space_preserve_is_reemitted() {
+        let field = |text: &str| {
+            let run = Run::new()
+                .add_field_char(FieldCharType::Begin, false)
+                .add_instr_text(InstrText::Unsupported(text.to_string()))
+                .add_field_char(FieldCharType::Separate, false)
+                .add_text("1")
+                .add_field_char(FieldCharType::End, false);
+            Docx::new().add_paragraph(Paragraph::new().add_run(run))
+        };
+
+        let data = pack_docx_bytes(field(" PAGE  \\* MERGEFORMAT ")).expect("pack");
+        let document = zip_entry(&data, "word/document.xml").expect("document.xml");
+        assert!(
+            document.contains(
+                r#"<w:instrText xml:space="preserve"> PAGE  \* MERGEFORMAT </w:instrText>"#
+            ),
+            "{document}"
+        );
+
+        let data = pack_docx_bytes(field("PAGE")).expect("pack");
+        let document = zip_entry(&data, "word/document.xml").expect("document.xml");
+        assert!(
+            document.contains("<w:instrText>PAGE</w:instrText>"),
+            "{document}"
+        );
     }
 }

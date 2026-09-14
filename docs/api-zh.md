@@ -34,7 +34,7 @@ Authorization: Bearer <token>
   "tools": [
     {
       "name": "Read",
-      "description": "读取文本文件或图片。text 模式：start_line 为 1-based（默认 1；负值从文件末尾倒数，如 -100，绝对值上限 500），end_line 含端（默认 500），line_numbers 默认 true，offset_chars 可替代 start_line；用 start_line/end_line 分页读取大文件；output_format=\"json\" 恢复旧版 JSON 结构。media 模式：返回 Base64 图片供视觉模型使用（BMP/TIFF/ICO 可解码时自动转 PNG；SVG/AVIF/HEIC 返回转换指引而非图片块；单图超过 8 MB 拒绝并给出指引）。办公文档（DOCX/PPTX/XLSX/PDF/IPYNB）由 Office 工具处理：调用 Office 并设置 operation=\"read\"。可用 paths 批量读取。不受工作目录限制。",
+      "description": "读取文本文件或图片（自动识别格式）。mode：auto（默认）/text/media。text 模式：start_line 为 1-based（默认 1；负值从文件末尾倒数，如 -100，绝对值上限 500），end_line 含端（默认 500），line_numbers 默认 true，highlight_line 高亮某一显示行，offset_chars 可替代 start_line，column_offset 续读截断提示所标记的行；max_chars 默认 15000、上限 500000；用 start_line/end_line 分页读取大文件；output_format=\"json\" 恢复旧版 JSON 结构。media 模式：返回 Base64 图片供视觉模型使用（BMP/TIFF/ICO 可解码时自动转 PNG；SVG/AVIF/HEIC 返回转换指引而非图片块；单图超过 8 MB 拒绝并给出指引）。可用 paths 批量读取。不受工作目录限制。",
       "enabled": true,
       "call_count": 42,
       "is_calling": false,
@@ -43,7 +43,7 @@ Authorization: Bearer <token>
     },
     {
       "name": "Bash",
-      "description": "在指定工作目录中执行 Shell 命令，支持 stdin、max_output_chars 和 async_mode。使用 Monitor 工具处理异步命令。",
+      "description": "执行 Shell 命令（Windows 上 cmd/powershell/pwsh；Unix 上 sh/bash/zsh）。默认禁用（coding/system_admin/full_power 预设启用）。优先使用专用工具：cat/head/tail → Read、sed → Edit、echo > file → Write、find → Glob、grep → Grep。同步命令受 timeout 约束（默认 30，上限 300）；一旦超时，进程不会被杀，而是转换为由 Monitor 跟踪的后台命令。async_mode 下 timeout 是看门狗：到点杀进程树，但超时前已产生的输出保留，终态显示 \"timed out (killed by the timeout watchdog)\"；disable_timeout=true 不施加进程超时（仅 async_mode）且免于空闲清理；description 为后台任务标签，Monitor 响应中回显。非法 shell 名会被显式拒绝（错误中列出本平台合法取值）。max_output_chars（默认 50000）限制输出。支持 stdin、env 变量、自定义 shell 路径与 working_dir/cwd。",
       "enabled": false,
       "call_count": 5,
       "is_calling": false,
@@ -61,7 +61,7 @@ Authorization: Bearer <token>
     },
     {
       "name": "Office",
-      "description": "创建、读取和编辑办公文档（DOCX/PPTX/XLSX/PDF/IPYNB）。operation 全集 22 项。operation=read 提取文本/图片/结构清单（read_mode: text|outline|images|with_images、sheet_name、image_dpi、image_format）；operation=create 新建文档（DOCX：blocks 或 markdown；XLSX：sheets/csv；PPTX：slides 含 elements/notes；IPYNB：cells；PDF：markdown）——目标已存在则失败；operation=create_from_template 用 blocks 或 markdown 内容填充模板 DOCX；operation=insert/replace/replace_text/delete/format/insert_table/insert_image/set_cell 编辑 DOCX/PPTX/XLSX（支持 format_options/table_options/image_options 与 DOCX 块替换 location=block_below/block_between）；operation=add_slide/move_slide/set_notes/delete_slide 编辑 PPTX 页面结构；operation=set_properties 写 docx/pptx 核心属性；operation=merge_documents 把 DOCX 源合并进目标；operation=pdf_delete_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_merge 编辑 PDF。所有 create/edit 路径限制在工作目录内；read 路径不受限（与 Read 相同）。ipynb 单元格级编辑请用 NotebookEdit。",
+      "description": "创建、读取和编辑办公文档（DOCX/PPTX/XLSX/PDF/IPYNB）。operation=read 提取文本/图片/结构（read_mode（按族作用域）：text|outline|images|with_images|comments|info|layouts|paragraph|search；outline = DOCX 段落/表格索引或 PPTX 逐页形状/备注索引；comments = DOCX 批注（作者/日期/锚定段落）；info = 文档属性与统计（docx/pptx/xlsx/ipynb）或 PDF 元数据；layouts = PPTX 母版/布局清单；paragraph = 按 paragraph_index 读单个 DOCX 段落（含样式/标题信息）；search = 按 find_text + match_case/whole_word 查找，docx 报 paragraph_index、pptx 报 slide_index+shape_index 与 position/context；sheet_name、image_dpi、image_format、password（加密 PDF）、page_index（只读 PDF 单页文本））；operation=create 新建文档（markdown/blocks/paragraphs/sheets/csv/slides/cells；slides 含 title/content/layout/elements/notes）——目标已存在则失败；operation=create_from_template 用 markdown/blocks 填充模板 DOCX；operation=insert/replace/delete/format/insert_table/insert_image 编辑 DOCX/PPTX 内容，set_cell 编辑 DOCX/XLSX 单元格值（blocks、format_options、table_options、image_options 含插入时 rotation/crop/grayscale 变换、end_text、shape_index；replace 仍需 find_text 定位文本（shape_index 只把搜索收窄到该形状）；insert 配 location=\"placeholder\" 填充 element_type 指定的 p:ph 占位符）；operation=replace_text 重写文本（docx/pptx/xlsx）；operation=add_slide/move_slide/set_notes/delete_slide 管理 PPTX 页面结构（add_slide 接受 title/content（与 create 的页内容同义）以及 layout/elements/source_slide_index/notes；delete 删除 shape_index 或 element_type+table_index 指定的形状，绝不删整页；set_notes 整体替换该页备注；chart_data 经 operation=set_chart_data 配 slide_index+shape_index 替换既有图表数据；要求图表类型与系列数/点数一致，pie/doughnut/bubble 仅接受单系列；每个系列名替换该系列的标题/图例文本与工作簿表头，可选 color 写系列填充）；operation=set_properties 写 DOCX/PPTX 文档属性或 PDF Info（PDF：title/author/subject/keywords/creator/producer/creation_date/modification_date）；operation=merge_documents 合并 DOCX（merge_paths、page_breaks），pdf_merge 保留 path 自身页并把 merge_paths 依序追加其后；operation=pdf_delete_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_merge/pdf_rotate_page/pdf_insert_page/pdf_move_page/pdf_extract_pages 编辑 PDF（password 解密加密输入，输出不加密；rotation、page_indices、output_path/output_dir、pdf_move_page 的 to_index 配 page_index 或 page_indices、pdf_insert_text 的 position_x/position_y/font_size/color/font_file）。所有 create/edit 路径限制在工作目录内；read 路径不受限（与 Read 相同）。参数按 operation 作用域：传给不消费该参数的 operation 会显式报错。ipynb 单元格级编辑请用 NotebookEdit。",
       "enabled": false,
       "call_count": 0,
       "is_calling": false,
@@ -70,7 +70,7 @@ Authorization: Bearer <token>
     },
     {
       "name": "Diff",
-      "description": "比较文本、文件或目录差异。输出格式：unified（标准 @@ 块，默认）、inline_unified（紧凑行内）、side_by_side、summary、inline。支持 git_diff_file、ignore_blank_lines 和可配置 context_lines。",
+      "description": "比较文本、文件或目录差异。输出格式：unified（标准 @@ 块，默认）、inline_unified（紧凑行内）、side_by_side、summary、inline（词级）。支持 git_diff_file、ignore_blank_lines 和可配置 context_lines。与 HEAD 比较。",
       "enabled": true,
       "call_count": 0,
       "is_calling": false,
@@ -79,7 +79,7 @@ Authorization: Bearer <token>
     },
     {
       "name": "NoteStorage",
-      "description": "用于 AI 短期记忆的内存临时便签本",
+      "description": "AI 助手的短期记忆便签本：创建、列出、读取、更新、删除、搜索与追加便签；支持导出/导入 JSON（导入仅还原 title/content/tags/category：导出的 id 与时间戳不保留，每个导入便签获得新 id 与当前时间戳）。便签仅存于内存，空闲 30 分钟后自动过期。",
       "enabled": true,
       "call_count": 0,
       "is_calling": false,
@@ -186,32 +186,32 @@ Authorization: Bearer <token>
   {
     "name": "minimal",
     "description": "Minimal safe mode: read-only, computation, and sandboxed Python tools only",
-    "tool_count": 8
+    "tool_count": 7
   },
   {
     "name": "coding",
     "description": "Coding & development: full file operations, git, commands, Python with FS access, Archive, Office, NotebookEdit",
-    "tool_count": 19
+    "tool_count": 18
   },
   {
     "name": "data_analysis",
     "description": "Data analysis: Python with FS access, web tools, file reading/writing, Diff, Archive, Office, NotebookEdit",
-    "tool_count": 15
+    "tool_count": 14
   },
   {
     "name": "system_admin",
     "description": "System administration: system info, processes, commands, Python with FS access, file operations, Archive, Office, Monitor",
-    "tool_count": 18
+    "tool_count": 17
   },
   {
     "name": "research",
     "description": "Research & documentation: web search, content fetching, file reading, notes, task tracking, user elicitation, NotebookEdit",
-    "tool_count": 10
+    "tool_count": 9
   },
   {
     "name": "full_power",
-    "description": "Full power: all 21 tools enabled",
-    "tool_count": 21
+    "description": "Full power: all 20 tools enabled",
+    "tool_count": 20
   }
 ]
 ```
@@ -239,12 +239,12 @@ Authorization: Bearer <token>
 **持久化：** 预设名称和生成的 `disable_tools` 列表会保存到 `config.json`。若持久化失败，端点返回 `500 Internal Server Error`。
 
 **可用预设：**
-- `minimal`: 安全只读工具 + 沙箱 Python（8 个，`ExecutePython` 无文件系统访问）
-- `coding`: 开发相关工具，包含文件编辑、任务管理和命令执行（19 个，`ExecutePython` 可文件系统访问）
-- `data_analysis`: 数据分析工具，包含 Python、差异比较、归档和网络工具（15 个，`ExecutePython` 可文件系统访问）
-- `system_admin`: 系统管理工具，包含系统信息、进程、命令和文件操作（18 个，`ExecutePython` 可文件系统访问）
-- `research`: 研究与文档处理工具，包含网页搜索、网页抓取和文件读取（10 个，`ExecutePython` 无文件系统访问）
-- `full_power`: 启用全部 21 个工具（`ExecutePython` 可文件系统访问）
+- `minimal`: 安全只读工具 + 沙箱 Python（7 个，`ExecutePython` 无文件系统访问）
+- `coding`: 开发相关工具，包含文件编辑、任务管理和命令执行（18 个，`ExecutePython` 可文件系统访问）
+- `data_analysis`: 数据分析工具，包含 Python、差异比较、归档和网络工具（14 个，`ExecutePython` 可文件系统访问）
+- `system_admin`: 系统管理工具，包含系统信息、进程、命令和文件操作（17 个，`ExecutePython` 可文件系统访问）
+- `research`: 研究与文档处理工具，包含网页搜索、网页抓取和文件读取（9 个，`ExecutePython` 无文件系统访问）
+- `full_power`: 启用全部 20 个工具（`ExecutePython` 可文件系统访问）
 
 ### 服务器状态
 #### GET /api/v1/status
@@ -425,7 +425,7 @@ Authorization: Bearer <token>
 ```json
 {
   "name": "rust-mcp-server",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A high-performance MCP server with WebUI control panel"
 }
 ```
@@ -536,7 +536,7 @@ MCP 服务通过 streamable HTTP（stateless + JSON 响应，无 `Mcp-Session-Id
     "tools": [
       {
         "name": "Read",
-        "description": "读取文本文件或图片。text 模式：1-based 行号（负值从末尾倒数）、offset_chars、max_chars、line_numbers、highlight_line；media 模式返回 Base64 图片供视觉模型使用（BMP/TIFF/ICO 可解码时自动转 PNG；SVG/AVIF/HEIC 返回转换指引；单图超过 8 MB 拒绝）。办公文档请用 Office 工具（operation=\"read\"）。",
+        "description": "读取文本文件或图片（自动识别格式）。mode：auto（默认）/text/media。text 模式：start_line 为 1-based（默认 1；负值从文件末尾倒数，如 -100，绝对值上限 500），end_line 含端（默认 500），line_numbers 默认 true，highlight_line 高亮某一显示行，offset_chars 可替代 start_line，column_offset 续读截断提示所标记的行；max_chars 默认 15000、上限 500000；用 start_line/end_line 分页读取大文件；output_format=\"json\" 恢复旧版 JSON 结构。media 模式：返回 Base64 图片供视觉模型使用（BMP/TIFF/ICO 可解码时自动转 PNG；SVG/AVIF/HEIC 返回转换指引而非图片块；单图超过 8 MB 拒绝并给出指引）。可用 paths 批量读取。不受工作目录限制。",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -545,7 +545,8 @@ MCP 服务通过 streamable HTTP（stateless + JSON 响应，无 `Mcp-Session-Id
             "start_line": {"type": "integer", "description": "起始行，1-based（1 = 第一行，默认：1）；负值从文件末尾倒数（绝对值上限 500），不能与 end_line/offset_chars 组合；0 非法"},
             "end_line": {"type": "integer", "description": "结束行，1-based 且含端（默认：500），必须 >= start_line"},
             "offset_chars": {"type": "integer", "description": "字符偏移量，作为 start_line 的替代"},
-            "max_chars": {"type": "integer", "description": "最大返回字符数（默认：15000）"},
+            "max_chars": {"type": "integer", "description": "最大返回字符数（默认：15000，上限 500000）"},
+            "column_offset": {"type": "integer", "description": "首个显示行内的 0-based 字符偏移（仅向前读取）；用于续读截断提示标记为被切断的行；不能与负 start_line 或 offset_chars 组合"},
             "line_numbers": {"type": "boolean", "description": "每行前添加 1-based 行号（默认：true）"},
             "highlight_line": {"type": "integer", "description": "要高亮的行号（1-based，与显示行号一致）"},
             "output_format": {"type": "string", "description": "输出格式：\"text\"（默认，纯文本 + 页脚提示）或 \"json\"（旧版 JSON 结构，兼容回退）；media 模式不适用"},
@@ -572,7 +573,7 @@ MCP 服务通过 streamable HTTP（stateless + JSON 响应，无 `Mcp-Session-Id
       },
       {
         "name": "Edit",
-        "description": "编辑文本文件。文本模式：string_replace（默认）、line_replace、insert、delete、patch。string_replace 的 old_string 直接取自 Read 输出视图（LF 行尾）；occurrence：1=第一次（默认）、2=第二次、0=全部。line_replace/insert/delete 使用 1-based 行号。办公文档（DOCX/PPTX/XLSX/PDF）由 Office 工具处理：调用 Office 并设置 operation=\"insert\"/\"replace_text\"/\"set_cell\" 或 pdf_* 操作。限制在工作目录内；可创建新文件。",
+        "description": "在一个批次中编辑一个或多个文本文件。文本模式：string_replace（默认）、line_replace、insert、delete、patch。string_replace 的 old_string 直接取自 Read 输出视图（LF 行尾，即使原文件是 CRLF）；occurrence：1=第一次（默认）、2=第二次、0=全部。line_replace/insert/delete 使用 1-based 行号。限制在工作目录内；可创建新文件。",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -599,14 +600,14 @@ MCP 服务通过 streamable HTTP（stateless + JSON 响应，无 `Mcp-Session-Id
       },
       {
         "name": "Office",
-        "description": "创建、读取和编辑办公文档（DOCX/PPTX/XLSX/PDF/IPYNB）。operation 全集 22 项（原 17 项 + add_slide、move_slide、set_notes、set_properties、merge_documents）；create/edit 路径限制在工作目录内，read 不受限。默认禁用。",
+        "description": "创建、读取和编辑办公文档（DOCX/PPTX/XLSX/PDF/IPYNB）。operation=read 提取文本/图片/结构（read_mode（按族作用域）：text|outline|images|with_images|comments|info|layouts|paragraph|search；outline = DOCX 段落/表格索引或 PPTX 逐页形状/备注索引；comments = DOCX 批注（作者/日期/锚定段落）；info = 文档属性与统计（docx/pptx/xlsx/ipynb）或 PDF 元数据；layouts = PPTX 母版/布局清单；paragraph = 按 paragraph_index 读单个 DOCX 段落（含样式/标题信息）；search = 按 find_text + match_case/whole_word 查找，docx 报 paragraph_index、pptx 报 slide_index+shape_index 与 position/context；sheet_name、image_dpi、image_format、password（加密 PDF）、page_index（只读 PDF 单页文本））；operation=create 新建文档（markdown/blocks/paragraphs/sheets/csv/slides/cells；slides 含 title/content/layout/elements/notes）——目标已存在则失败；operation=create_from_template 用 markdown/blocks 填充模板 DOCX；operation=insert/replace/delete/format/insert_table/insert_image 编辑 DOCX/PPTX 内容，set_cell 编辑 DOCX/XLSX 单元格值（blocks、format_options、table_options、image_options 含插入时 rotation/crop/grayscale 变换、end_text、shape_index；replace 仍需 find_text 定位文本（shape_index 只把搜索收窄到该形状）；insert 配 location=\"placeholder\" 填充 element_type 指定的 p:ph 占位符）；operation=replace_text 重写文本（docx/pptx/xlsx）；operation=add_slide/move_slide/set_notes/delete_slide 管理 PPTX 页面结构（add_slide 接受 title/content（与 create 的页内容同义）以及 layout/elements/source_slide_index/notes；delete 删除 shape_index 或 element_type+table_index 指定的形状，绝不删整页；set_notes 整体替换该页备注；chart_data 经 operation=set_chart_data 配 slide_index+shape_index 替换既有图表数据；要求图表类型与系列数/点数一致，pie/doughnut/bubble 仅接受单系列；每个系列名替换该系列的标题/图例文本与工作簿表头，可选 color 写系列填充）；operation=set_properties 写 DOCX/PPTX 文档属性或 PDF Info（PDF：title/author/subject/keywords/creator/producer/creation_date/modification_date）；operation=merge_documents 合并 DOCX（merge_paths、page_breaks），pdf_merge 保留 path 自身页并把 merge_paths 依序追加其后；operation=pdf_delete_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_merge/pdf_rotate_page/pdf_insert_page/pdf_move_page/pdf_extract_pages 编辑 PDF（password 解密加密输入，输出不加密；rotation、page_indices、output_path/output_dir、pdf_move_page 的 to_index 配 page_index 或 page_indices、pdf_insert_text 的 position_x/position_y/font_size/color/font_file）。所有 create/edit 路径限制在工作目录内；read 路径不受限（与 Read 相同）。参数按 operation 作用域：传给不消费该参数的 operation 会显式报错。ipynb 单元格级编辑请用 NotebookEdit。",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "operation": {"type": "string", "enum": ["read", "create", "create_from_template", "replace_text", "insert", "replace", "delete", "format", "insert_table", "insert_image", "delete_slide", "set_cell", "pdf_delete_page", "pdf_insert_image", "pdf_insert_text", "pdf_replace_text", "pdf_merge", "merge_documents", "set_properties", "add_slide", "move_slide", "set_notes"]},
+            "operation": {"type": "string", "enum": ["read", "create", "create_from_template", "insert", "replace", "delete", "format", "insert_table", "insert_image", "add_slide", "move_slide", "set_notes", "set_chart_data", "delete_slide", "set_cell", "set_properties", "replace_text", "merge_documents", "pdf_delete_page", "pdf_insert_image", "pdf_insert_text", "pdf_replace_text", "pdf_merge", "pdf_rotate_page", "pdf_insert_page", "pdf_move_page", "pdf_extract_pages"], "description": "共 27 项 operation。"},
             "file_type": {"type": "string", "enum": ["docx", "pptx", "xlsx", "pdf", "ipynb"], "description": "文件类型；read 与 create/create_from_template 必填（docx 覆盖 .doc、pptx 覆盖 .ppt、xlsx 覆盖 .xls）"},
             "path": {"type": "string", "description": "目标文件路径。read 不受工作目录限制；create/edit 受限。"},
-            "read_mode": {"type": "string", "enum": ["text", "outline", "images", "with_images"], "description": "read 模式：text（默认）| outline（仅 docx/pptx：结构清单，含段落/表格/形状索引、布局与备注）| images（docx/pptx/pdf）| with_images（仅 docx）"},
+            "read_mode": {"type": "string", "enum": ["text", "outline", "images", "with_images", "comments", "info", "layouts", "paragraph", "search"], "description": "read 模式（按族）：docx = text|with_images|images|outline|comments|info|paragraph|search；pptx = text|images|outline|info|layouts|search；xlsx/ipynb = text|info；pdf = text|images|info；doc = text|with_images|images；ppt = text|images；xls = text。outline：结构清单（段落/表格/形状索引与备注）；comments：DOCX 批注（作者/日期/锚定段落）；info：文档属性与统计（docx/pptx/xlsx/ipynb）或 PDF 元数据（format=pdf_info）；layouts：PPTX 母版/布局/占位符清单；paragraph：按 paragraph_index 读单个 DOCX 段落（样式/标题信息）；search：按 find_text + match_case/whole_word 查找，docx 报 paragraph_index、pptx 报 slide_index+shape_index"},
             "sheet_name": {"type": "string", "description": "XLS/XLSX：指定工作表名称"},
             "image_dpi": {"type": "integer", "description": "PDF/PPTX 页面渲染 DPI（默认 150）"},
             "image_format": {"type": "string", "enum": ["png", "jpg"], "description": "PDF/PPTX 渲染图片格式（默认 png）"},
@@ -620,58 +621,56 @@ MCP 服务通过 streamable HTTP（stateless + JSON 响应，无 `Mcp-Session-Id
             "template_path": {"type": "string", "description": "create_from_template 的模板 DOCX 路径（限制在工作目录内）"},
             "old_string": {"type": "string", "description": "replace_text：要替换的文本（docx/pptx 文档级；xlsx 整表重建式）"},
             "new_string": {"type": "string", "description": "replace_text：替换文本"},
-            "occurrence": {"type": "integer", "description": "replace_text：1=第一次（默认），0=全部"},
-            "find_text": {"type": "string", "description": "定位锚文本"},
-            "location": {"type": "string", "description": "相对 find_text 的位置：before | after | replace | block_below | block_between（后两者为 DOCX replace/delete 的块语义；block_between 另需 end_text）"},
-            "element_type": {"type": "string", "description": "delete 的元素类型：paragraph | table | image | heading | any"},
+            "occurrence": {"type": "integer", "description": "replace_text：1=第一次（默认），0=全部；read_mode=search：0=全部，n=第 n 个匹配"},
+            "find_text": {"type": "string", "description": "insert/replace/delete 的定位锚文本，或 read_mode=\"search\" 的查找词；read_mode=\"paragraph\" 不接受它（该模式只按 paragraph_index 定位，传入会显式报错）"},
+            "location": {"type": "string", "description": "相对 find_text 的位置：before | after | replace | block_below | block_between（后两者为 DOCX replace/delete 的块语义；block_between 另需 end_text）。location=\"placeholder\"（PPTX insert）改为填充 element_type 选定的 p:ph 占位符"},
+            "element_type": {"type": "string", "description": "delete（find_text 路径）：paragraph | table | image | heading | any；insert + location=\"placeholder\"（PPTX）：占位符类型名（title/body/ctrTitle/subTitle/obj…，可带 \"type=\" 前缀）、idx=<n> 或裸数字"},
             "format_type": {"type": "string", "description": "格式快捷式：bold | italic | heading1..6 | strikethrough（DOCX）；bold | italic | underline | strikethrough | hyperlink（PPTX）"},
             "format_options": {"type": "object", "description": "operation=format 的结构化格式（DOCX 目标 auto/text/paragraph/table/document；PPTX 目标 text/paragraph/background；target_ref 选 paragraph_index/table_index/char_range）"},
-            "table_options": {"type": "object", "description": "operation=insert_table（DOCX）表格呈现选项：style | header | header_fill | border | column_widths | align | cell_padding | merge | vertical_align"},
+            "table_options": {"type": "object", "description": "operation=insert_table：DOCX 接受 style | header | header_fill | alternating_rows | alternating_fill | border | layout | width | column_widths | align | cell_padding | cell_margins | merge | vertical_align | cell_fill；PPTX 接受子集 header | header_fill | column_widths | align | vertical_align。显式给出 column_widths 时 PPTX 表格的 ext@cx = 各列宽之和"},
             "image_path": {"type": "string", "description": "insert_image 的图片路径（限制在工作目录内）"},
-            "image_width": {"type": "number", "description": "insert_image 图片宽度（英寸；仅 DOCX 生效，PPTX 忽略）"},
-            "slide_index": {"type": "integer", "description": "PPTX：幻灯片索引（0-based）；add_slide：插入位置（缺省追加）；move_slide：源页；set_notes/delete_slide：目标页"},
-            "shape_index": {"type": "integer", "description": "PPTX：按 p:spTree 下标寻址形状（与 read_mode=outline 同一顺序），用于 format/delete/replace"},
-            "page_index": {"type": "integer", "description": "PDF：页面索引（0-based）"},
+            "image_width": {"type": "number", "description": "insert_image 图片宽度（英寸；仅 DOCX 生效，PPTX 会显式报错并指向 placement）"},
+            "slide_index": {"type": "integer", "description": "PPTX：幻灯片索引（0-based）；add_slide：插入位置（缺省追加）；move_slide：源页；set_notes/delete_slide/set_chart_data：目标页"},
+            "shape_index": {"type": "integer", "description": "PPTX：按 p:spTree 下标寻址形状（与 read_mode=outline 同一顺序）：format/delete 直接寻址该形状；replace 仍需 find_text 定位文本，shape_index 只把搜索收窄到该形状（重写整形状文本用 replace_text）"},
+            "page_index": {"type": "integer", "description": "PDF：页面索引（0-based）；read_mode=text 只读该页，并作为 pdf_rotate_page/pdf_insert_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_delete_page/pdf_move_page 的目标/插入位置"},
             "table_index": {"type": "integer", "description": "表格索引（0-based，set_cell/delete 用）"},
-            "row_index": {"type": "integer", "description": "set_cell：行索引（0-based）"},
-            "col_index": {"type": "integer", "description": "set_cell：列索引（0-based）"},
+            "row_index": {"type": "integer", "description": "set_cell / format target=table（DOCX）：行索引（0-based；DOCX 按栅格列解析合并区域。set_cell 按原始单元格序寻址）"},
+            "col_index": {"type": "integer", "description": "set_cell / format target=table（DOCX）：列索引（0-based，按栅格列计数）"},
             "cell_text": {"type": "string", "description": "set_cell：新单元格文本"},
-            "merge_paths": {"type": "array", "items": {"type": "string"}, "description": "源文件路径：pdf_merge 为 PDF、merge_documents 为 DOCX（每项受限）"},
+            "merge_paths": {"type": "array", "items": {"type": "string"}, "description": "源文件路径：pdf_merge 为 PDF（保留 path 的页面顺序，追加在其页面之后）、merge_documents 为 DOCX（每项受限）"},
             "page_breaks": {"type": "boolean", "description": "merge_documents：每个追加的源文档前是否插分页（缺省 true）"},
             "end_text": {"type": "string", "description": "replace/delete 配 location=block_between：终止锚文本"},
-            "properties": {"type": "object", "description": "set_properties：要写入的文档属性（docx/pptx）：title/author/subject/keywords/comments（core.xml）与 category（app.xml）；create 亦读取 properties.author 作为 creator"},
-            "image_options": {"type": "object", "description": "insert_image（DOCX）：尺寸/对齐覆盖，如 {\"height\":2,\"align\":\"center\"}"},
+            "properties": {"type": "object", "description": "set_properties：DOCX/PPTX 文档属性（title/author/subject/keywords/comments 写 core.xml，category 写 app.xml）；PDF 写 Info（title/author/subject/keywords/creator/producer/creation_date/modification_date）；create 亦读取 properties.author 作为 creator"},
+            "image_options": {"type": "object", "description": "insert_image（DOCX）：尺寸/对齐覆盖（{height, width, align}）加**插入时**变换 {rotation（90 的倍数）、crop {x, y, width, height}（源图像像素）、grayscale}。源文件从不修改；PPTX 会拒绝 image_options 并指向 placement"},
             "elements": {"type": "array", "items": {"type": "object"}, "description": "add_slide（PPTX）：幻灯片元素（text_box/table/chart/image/shape/connector/background）；图片与图表部件随页搬运"},
             "layout": {"type": "string", "description": "add_slide（PPTX）：新页布局（crate 预设名或目标 deck 自带布局名）"},
             "source_slide_index": {"type": "integer", "description": "add_slide（PPTX）：复制该既有页而非新建；与 elements/layout 互斥"},
+            "title": {"type": "string", "description": "add_slide（PPTX）：新页标题（写入布局的标题占位符，之后可用 insert location=\"placeholder\" 寻址；与 source_slide_index 互斥）"},
+            "content": {"type": "array", "items": {"type": "string"}, "description": "add_slide（PPTX）：新页要点，写入布局的正文占位符（与 source_slide_index 互斥）"},
             "to_index": {"type": "integer", "description": "move_slide（PPTX）：目标位置（0-based）"},
-            "notes": {"type": "string", "description": "add_slide/set_notes（PPTX）：演讲者备注；set_notes 传空串清空"}
+            "notes": {"type": "string", "description": "add_slide/set_notes（PPTX）：演讲者备注；set_notes 传空串清空，写入为**整体替换**该页备注（无追加形态）"},
+            "paragraph_index": {"type": "integer", "description": "DOCX 段落索引（0-based，与 read_mode=outline 的 [pN] 同序）：insert/replace/delete/format，以及 read_mode=paragraph；与 find_text 互斥"},
+            "placement": {"type": "object", "description": "PPTX insert_image/insert_table 几何 {left, top, width, height}（英寸）；未给的分量保持固定缺省值"},
+            "chart_data": {"type": "object", "description": "set_chart_data（PPTX）：{categories, series:[{name, values, color?}]} 替换 slide_index+shape_index 所寻址图表的数据。要求图表类型与系列数/点数一致，pie/doughnut/bubble 仅接受单系列；每个系列名替换该系列标题/图例文本与工作簿表头，可选 color 写入系列填充。校验不通过时不写入任何内容"},
+            "match_case": {"type": "boolean", "description": "read_mode=search：区分大小写（默认 false）"},
+            "whole_word": {"type": "boolean", "description": "read_mode=search：仅整词匹配（默认 false）"},
+            "password": {"type": "string", "description": "加密 PDF 输入（read/pdf_* 操作与 PDF 的 set_properties）。响应、preview 与日志中绝不回显"},
+            "rotation": {"type": "integer", "description": "pdf_rotate_page：旋转角度"},
+            "page_indices": {"type": "array", "items": {"type": "integer"}, "description": "pdf_delete_page/pdf_extract_pages/pdf_move_page：0-based 页码（多页）；pdf_move_page 按给定顺序作为整块移动到 to_index"},
+            "output_path": {"type": "string", "description": "pdf_extract_pages：单文件输出路径（与 output_dir 互斥）"},
+            "output_dir": {"type": "string", "description": "pdf_extract_pages：拆分输出目录（每页 {stem}_page_{n}.pdf，绝不覆盖）"},
+            "position_x": {"type": "number", "description": "pdf_insert_text：x 坐标（PDF 点，默认 72）"},
+            "position_y": {"type": "number", "description": "pdf_insert_text：y 坐标（PDF 点，默认 700）"},
+            "font_size": {"type": "number", "description": "pdf_insert_text：字号（默认 12）"},
+            "color": {"type": "string", "description": "pdf_insert_text：文字颜色 RRGGBB"},
+            "font_file": {"type": "string", "description": "pdf_insert_text：字体文件（限制在工作目录内；仅 TrueType/glyf 轮廓，≤64 MiB）"}
           },
           "required": ["operation", "path"]
         }
       },
       {
-        "name": "FileStat",
-        "description": "获取文件/目录元数据，或检查路径是否存在（mode: full/exist）",
-        "inputSchema": {
-          "type": "object",
-          "properties": {
-            "paths": {
-              "type": "array",
-              "items": {"type": "string"}
-            },
-            "mode": {
-              "type": "string",
-              "enum": ["full", "exist"]
-            }
-          },
-          "required": ["paths"]
-        }
-      },
-
-      {
         "name": "Git",
-        "description": "运行 git 命令（status、diff、log、show、branch、tag、blame、init、add、commit、config、checkout、merge、reset、stash、remote、clone、fetch、pull、push），无论是否安装系统 git：engine=auto（默认）装有系统 git 时走系统 git、否则回落内置 libgit2 引擎；engine=libgit2 / engine=system 强制单一引擎。读操作支持 rev/path 过滤、max_count、format/stat/cached 与 blame 行区间。写与网络操作需显式开启（git_allow_write / git_allow_network，默认均 false）且一律走内置引擎。网络远端仅 https 或本地路径（过 SSRF 校验；可选 git_allowed_hosts 白名单）；读路径不受限，写路径必须在工作目录内。",
+        "description": "运行 git 命令（status、diff、log、show、branch、tag、blame、init、add、commit、config、checkout、merge、reset、stash、remote、clone、fetch、pull、push），无论是否安装系统 git：engine=auto（默认）装有系统 git 时走系统 git、否则回落内置 libgit2 引擎；engine=libgit2 / engine=system 强制单一引擎。读操作支持 rev/path 过滤、max_count、format/stat/cached 与 blame 行区间；system 引擎映射同一套结构化参数（rev、cached、format、stat、context_lines、max_chars、all），rev 或路径无法解析一律显式报错。写操作需显式开启（--git-allow-write / MCP_GIT_ALLOW_WRITE / config.json 的 \"git_allow_write\"）且一律走内置引擎：init、add（paths/all）、commit（message、all、author_name/author_email；可续作进行中的 merge，写入双亲）、branch 与 tag 的建删（name/create/delete/force/start_point）、config（get/set 仓库级 user.name 与 user.email；core.autocrlf 可读）、checkout（target、create、start_point、force）、merge（rev；sub_action start|continue|abort；冲突保留 MERGE_HEAD，用 commit 或 merge continue 收尾）、reset（rev、mode soft|mixed|hard）、stash（sub_action list|push|pop|apply|show|drop；冲突的 pop 保留 stash 条目待后续 drop）。网络操作同样需显式开启（--git-allow-network / MCP_GIT_ALLOW_NETWORK / \"git_allow_network\"），且只接受 https 远端或本地路径（fetch/pull/push 的本地端点必须在工作目录内；clone 源可为任意本地路径）：clone（url/dest/branch）、fetch、pull（remote/branch/ff_only）、push（remote/refspecs/force）、remote（list/add）。每个 https URL 先过 SSRF 校验，设置了 git_allowed_hosts 时再按主机白名单；auth{username,password} 凭据绝不回显。读路径不受限；写路径必须在工作目录内。",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -723,19 +722,26 @@ MCP 服务通过 streamable HTTP（stateless + JSON 响应，无 `Mcp-Session-Id
       },
       {
         "name": "ExecutePython",
-        "description": "执行 Python 代码，用于精确计算、数据处理和逻辑评估。将返回值赋给 __result。所有 Python 标准库模块均可使用。文件系统访问可通过 WebUI 切换。",
+        "description": "在嵌入式 RustPython 解释器中执行 Python 代码或 .py 脚本（无 CPython 依赖）。code（≤10000 字符）与 script_path（.py 文件，≤1 MiB，按 __main__ 执行）二选一；args 成为 sys.argv[1:]（sys.argv[0] 为脚本路径或 \"-c\"）；stdin 送入 sys.stdin（缺省为空，input() 抛 EOFError）。timeout 单位为秒（默认 30，clamp 1-300）；旧名 timeout_ms 仍接受且 timeout 优先。working_dir 必须位于服务器工作目录内，并成为解释器工作目录（相对路径与 os.chdir 均受其约束）；env 仅本次调用可见，os.environ 为解释器本地覆盖层，不修改服务器进程。用 __result 返回值（code 模式末行表达式也会自动求值）；返回 mode/result/stdout/stderr/exit_code，stdout 与 stderr 各自按 max_output_chars（默认 50000）截断。除标准库外，二进制内冻结 48 个第三方纯 Python 发行包；requests 开箱可用（解释器自有的物化 CA 包可按只读资产读取，写仍限制在工作目录内）；sandbox 模式（未开文件系统访问）下除 anyio、aiofiles、loguru、dotenv 之外均可用，这四者需开启文件系统访问。进程工作目录与环境变量永不修改。",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "code": {"type": "string", "description": "要执行的 Python 代码"},
-            "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 30000, "default": 5000}
+            "code": {"type": "string", "description": "要执行的 Python 代码（≤10000 字符）。将返回值赋给 __result；code 模式末行表达式也会自动求值。与 script_path 互斥"},
+            "script_path": {"type": "string", "description": "以 __main__ 执行的 .py 脚本路径（≤1 MiB，只读；相对路径以 working_dir 为基准）。与 code 互斥"},
+            "args": {"type": "array", "items": {"type": "string"}, "description": "sys.argv[1:]；sys.argv[0] 为脚本路径（script 模式）或 \"-c\"（code 模式）"},
+            "stdin": {"type": "string", "description": "送入 sys.stdin 的内容；缺省时 sys.stdin 为空，input() 抛 EOFError"},
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 300, "default": 30, "description": "执行超时秒数（默认 30，上限 300）"},
+            "timeout_ms": {"type": "integer", "description": "已弃用的毫秒别名；两者同时给出时 timeout 优先"},
+            "working_dir": {"type": "string", "description": "解释器工作目录（必须位于服务器工作目录内；相对路径与 os.chdir 均受其约束）"},
+            "env": {"type": "object", "description": "仅本次执行可见的环境变量；os.environ 为解释器本地覆盖层，服务器进程环境永不修改"},
+            "max_output_chars": {"type": "integer", "default": 50000, "description": "stdout/stderr 各自截断前保留的最大字符数（默认 50000）"}
           },
-          "required": ["code"]
+          "required": []
         }
       },
       {
         "name": "AskUser",
-        "description": "向用户提问（MCP elicitation）。需要客户端声明 elicitation.form 能力，否则立即失败；默认禁用（在 --disable-tools 默认列表中）。",
+        "description": "向用户提问，支持可选 timeout 与 default_value；经 MCP elicitation 支持多选。需要客户端 elicitation 支持：未声明 elicitation.form 能力的客户端会立即失败。",
         "inputSchema": {
           "type": "object",
           "properties": {

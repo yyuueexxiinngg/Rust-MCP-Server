@@ -1,5 +1,6 @@
 //! 解压防护参数：由原 archive.rs 的四个常量迁移而来，默认值不变，可由
-//! `ArchiveParams` 的 `max_uncompressed` / `max_entries` 覆盖。
+//! `ArchiveParams` 的 `max_uncompressed` / `max_entries` / `max_compression_ratio`
+//! 覆盖（比值门 0 = 只关闭该门，其余三道门保持生效，见 `Guard::from_params`）。
 
 use super::ArchiveParams;
 
@@ -46,6 +47,10 @@ impl Guard {
         if let Some(max_entries) = params.max_entries {
             guard.max_entries = max_entries as usize;
         }
+        if let Some(max_ratio) = params.max_compression_ratio {
+            // ARCNET-03: 0 = 关闭比值门（其余两道门保持生效）。
+            guard.max_ratio = max_ratio;
+        }
         guard
     }
 }
@@ -71,6 +76,7 @@ mod tests {
             overwrite: None,
             exclude: None,
             timeout_secs: None,
+            max_compression_ratio: None,
         }
     }
 
@@ -88,9 +94,13 @@ mod tests {
         let mut p = params();
         p.max_uncompressed = Some(42);
         p.max_entries = Some(7);
+        p.max_compression_ratio = Some(0);
         let guard = Guard::from_params(&p);
         assert_eq!(guard.max_total, 42);
         assert_eq!(guard.max_entries, 7);
         assert_eq!(guard.max_entry, 100_000_000);
+        assert_eq!(guard.max_ratio, 0, "0 disables the ratio gate");
+        p.max_compression_ratio = Some(250);
+        assert_eq!(Guard::from_params(&p).max_ratio, 250);
     }
 }

@@ -60,10 +60,25 @@ fn is_sensitive_process_name(name: &str) -> bool {
     SENSITIVE_PROCESS_NAMES.iter().any(|s| lower.contains(s))
 }
 
+/// Section names accepted by `SystemInfoParams.sections` (E-SYS-06).
+///
+/// `system`, `cpu` and `memory` name the always-returned core block (os / cpu /
+/// memory / swap / uptime) and therefore behave as no-ops; `disks`, `network`,
+/// `temperature` and `processes` select the optional heavy blocks.
+const SYSTEM_INFO_SECTIONS: &[&str] = &[
+    "system",
+    "cpu",
+    "memory",
+    "disks",
+    "network",
+    "temperature",
+    "processes",
+];
+
 #[derive(Debug, Deserialize, JsonSchema, Clone, PartialEq, Eq)]
 pub struct SystemInfoParams {
     #[schemars(
-        description = "Sections to include: system, cpu, memory, disks, network, temperature, processes. Default: all sections enabled. On Windows 7, disk/network/temperature are skipped for compatibility."
+        description = "Sections to include: system, cpu, memory, disks, network, temperature, processes. Default: all sections enabled. The core block (os/cpu/memory/swap/uptime) is always returned; 'system', 'cpu' and 'memory' are accepted names for it, while disks/network/temperature/processes select the optional heavy blocks. Unknown names are rejected. On Windows 7, disk/network/temperature are skipped for compatibility."
     )]
     pub sections: Option<Vec<String>>,
     #[schemars(description = "Maximum number of processes to return (default: 50)")]
@@ -199,6 +214,20 @@ pub async fn system_info(params: Parameters<SystemInfoParams>) -> Result<CallToo
     let sections_raw = params.sections;
     let sections_lower: Option<Vec<String>> =
         sections_raw.map(|v| v.iter().map(|s| s.to_lowercase()).collect());
+    // E-SYS-06: names outside the documented set used to be dropped silently,
+    // so `sections: ["bogus_section"]` looked like a successful request and
+    // returned the always-on core block. Reject them and list the valid names.
+    if let Some(ref names) = sections_lower {
+        for name in names {
+            if !SYSTEM_INFO_SECTIONS.contains(&name.as_str()) {
+                return Err(format!(
+                    "Invalid section '{}'. Valid sections: {}. The core block (os/cpu/memory/swap/uptime) is always returned; 'system', 'cpu' and 'memory' are accepted names for it.",
+                    name,
+                    SYSTEM_INFO_SECTIONS.join(", ")
+                ));
+            }
+        }
+    }
     let sections_all = sections_lower.is_none();
     let section_enabled = |name: &str| -> bool {
         sections_all
@@ -552,6 +581,58 @@ mod tests {
                 assert!(text.text.contains("disks"));
                 assert!(text.text.contains("network_interfaces"));
                 assert!(text.text.contains("interface_ips"));
+            }
+        }
+    }
+
+    /// E-SYS-06: an unknown section name is an explicit error instead of a
+    /// silently ignored filter, and the message names every valid value.
+    #[tokio::test]
+    async fn esys06_unknown_section_is_rejected() {
+        let params = SystemInfoParams {
+            sections: Some(vec!["bogus_section".to_string()]),
+            process_limit: None,
+            process_sort: None,
+        };
+        let err = system_info(Parameters(params))
+            .await
+            .expect_err("unknown section must be rejected");
+        assert!(err.contains("bogus_section"), "{}", err);
+        for name in SYSTEM_INFO_SECTIONS {
+            assert!(err.contains(name), "missing '{}' in: {}", name, err);
+        }
+    }
+
+    /// E-SYS-06: every documented name (including the case-insensitive and
+    /// core-block forms) stays accepted, and the core block is always returned.
+    #[tokio::test]
+    async fn esys06_documented_sections_accepted_core_always_present() {
+        for sections in [
+            vec!["system"],
+            vec!["CPU"],
+            vec!["memory"],
+            vec!["disks"],
+            vec!["network", "processes"],
+            vec![],
+        ] {
+            let params = SystemInfoParams {
+                sections: Some(sections.iter().map(|s| s.to_string()).collect()),
+                process_limit: Some(1),
+                process_sort: Some("name".to_string()),
+            };
+            let result = system_info(Parameters(params))
+                .await
+                .unwrap_or_else(|e| panic!("sections {:?} rejected: {}", sections, e));
+            let text = result.content[0].as_text().unwrap().text.clone();
+            // Core block is always present regardless of the filter.
+            assert!(text.contains("os_name"), "sections {:?}", sections);
+            assert!(text.contains("cpu_count"), "sections {:?}", sections);
+            assert!(text.contains("memory_total_mb"), "sections {:?}", sections);
+            assert!(text.contains("swap_total_mb"), "sections {:?}", sections);
+            // Heavy blocks follow the filter.
+            if sections.is_empty() {
+                assert!(text.contains("\"disks\": []"), "{}", text);
+                assert!(!text.contains("\"processes\""), "{}", text);
             }
         }
     }

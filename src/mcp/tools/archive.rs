@@ -82,6 +82,10 @@ pub struct ArchiveParams {
         description = "Operation timeout in seconds (default: 600; 0 = no timeout). On timeout the operation is aborted and files may be incomplete"
     )]
     pub timeout_secs: Option<u64>,
+    #[schemars(
+        description = "For extract: override the zip compression-ratio gate (default: 100; 0 = no ratio limit). Raise it to extract legitimate archives whose entries exceed the default ratio; the entry-size and total-size gates stay in force"
+    )]
+    pub max_compression_ratio: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -340,6 +344,7 @@ fn validate_param_scope(p: &ArchiveParams, op: &str) -> Result<(), String> {
     let scoped = [
         ("include", p.include.is_some(), "extract"),
         ("overwrite", p.overwrite.is_some(), "extract"),
+        ("max_compression_ratio", p.max_compression_ratio.is_some(), "extract"),
         ("list_limit", p.list_limit.is_some(), "list"),
         ("exclude", p.exclude.is_some(), "create"),
     ];
@@ -582,6 +587,7 @@ mod tests {
             overwrite: None,
             exclude: None,
             timeout_secs: None,
+            max_compression_ratio: None,
         }
     }
 
@@ -704,6 +710,7 @@ mod tests {
             overwrite: None,
             exclude: None,
             timeout_secs: None,
+            max_compression_ratio: None,
         });
         let result = archive(create_params, working_dir).await;
         assert!(result.is_ok(), "Create failed: {:?}", result);
@@ -725,6 +732,7 @@ mod tests {
             overwrite: None,
             exclude: None,
             timeout_secs: None,
+            max_compression_ratio: None,
         });
         let result = archive(list_params, working_dir).await;
         assert!(result.is_ok());
@@ -812,6 +820,7 @@ mod tests {
             overwrite: None,
             exclude: None,
             timeout_secs: None,
+            max_compression_ratio: None,
         });
         let result = archive(extract_params, working_dir).await;
         assert!(result.is_err(), "Expected ZIP bomb to be rejected");
@@ -926,6 +935,7 @@ mod tests {
             overwrite: None,
             exclude: None,
             timeout_secs: None,
+            max_compression_ratio: None,
         });
         let result = archive(extract_params, working_dir).await;
         assert!(
@@ -967,6 +977,7 @@ mod tests {
             overwrite: None,
             exclude: None,
             timeout_secs: None,
+            max_compression_ratio: None,
         });
         let result = archive(extract_params, working_dir).await;
         assert!(
@@ -1037,8 +1048,8 @@ mod tests {
         let src = work.path().join("data.bin");
         std::fs::write(&src, &payload).unwrap();
 
-        for (format, ext) in [("gz", "gz"), ("xz", "xz"), ("bz2", "bz2"), ("zst", "zst")] {
-            let archive_path = work.path().join(format!("data.bin.{}", ext));
+        for format in ["gz", "xz", "bz2", "zst"] {
+            let archive_path = work.path().join(format!("data.bin.{}", format));
             let dest = work.path().join(format!("out-{}", format));
             create(
                 work.path(),
@@ -1055,10 +1066,9 @@ mod tests {
             let json = result_text(&listed);
             let meta: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(meta[0]["size"].as_u64().unwrap(), payload.len() as u64);
-            assert_eq!(
-                meta[0]["name"].as_str().unwrap(),
-                format!("data.bin.{}", ext)
-            );
+            // ARCNET-05: the listed entry name is the extracted-output name
+            // (the archive name with its compression suffix stripped).
+            assert_eq!(meta[0]["name"].as_str().unwrap(), "data.bin");
 
             extract(work.path(), &archive_path, &dest, None)
                 .await

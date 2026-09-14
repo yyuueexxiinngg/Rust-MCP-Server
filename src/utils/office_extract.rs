@@ -2,6 +2,7 @@ use crate::utils::image_utils::{detect_mime_from_bytes, get_image_dimensions};
 use crate::utils::office_format::{is_old_format, OfficeFormat};
 use crate::utils::office_render::OfficePageImage;
 use ppt_rs::oxml::slide::ParsedSlide;
+use ppt_rs::oxml::xmlchemy::{XmlElement, XmlParser};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 
@@ -58,25 +59,181 @@ pub fn extract_docx_markdown(data: &[u8]) -> Result<String, String> {
         .enumerate()
         .map(|(i, (id, _, _, _))| (id.clone(), i))
         .collect();
+    let mut ctx = DocxMarkdownCtx {
+        heading_map: &heading_map,
+        image_map: &image_map,
+        hyperlinks: docx_hyperlink_targets(data),
+        number_formats: docx_number_formats(&docx),
+        list_counters: HashMap::new(),
+    };
 
-    render_document_children_markdown(&docx.document.children, &mut md, &heading_map, &image_map);
+    render_document_children_markdown(&docx.document.children, &mut md, &mut ctx);
 
     Ok(md.trim().to_string())
+}
+
+/// Read-side state of the DOCX → markdown renderer.
+///
+/// Two lookups cannot be derived from the parsed paragraph tree itself: the
+/// number format of a list level (D08 — the XML distinguishes bullets from
+/// ordered lists, the model only carries `numId`/`ilvl`) and the target of an
+/// external hyperlink (D09 — the reader fills `rid` but leaves the writer-only
+/// `path` empty).
+struct DocxMarkdownCtx<'a> {
+    heading_map: &'a HashMap<String, usize>,
+    image_map: &'a HashMap<String, usize>,
+    /// `rId → Target` of the `.../hyperlink` relationships of
+    /// `word/_rels/document.xml.rels`.
+    hyperlinks: HashMap<String, String>,
+    /// `(numId, ilvl) → w:numFmt` value (`bullet`, `decimal`, `lowerLetter`, ...).
+    number_formats: HashMap<(usize, usize), String>,
+    /// Running ordered-list counters, keyed like `number_formats`: one counter
+    /// per `numId`/`ilvl` pair, so a second list restarting the same definition
+    /// continues where the definition left off — the same rule Word applies.
+    list_counters: HashMap<(usize, usize), usize>,
+}
+
+impl DocxMarkdownCtx<'_> {
+    /// D08: the marker a `w:numPr` paragraph renders with. A `bullet` level is
+    /// unordered (`- `), `none` renders no marker at all, every other format
+    /// counts up (`1. `, `2. `, ...).
+    fn list_marker(&mut self, num_id: usize, level: usize) -> String {
+        let format = self
+            .number_formats
+            .get(&(num_id, level))
+            .map(String::as_str)
+            .unwrap_or("decimal");
+        match format {
+            "bullet" => "- ".to_string(),
+            "none" => String::new(),
+            _ => {
+                let counter = self.list_counters.entry((num_id, level)).or_insert(0);
+                *counter += 1;
+                format!("{}. ", counter)
+            }
+        }
+    }
+}
+
+/// `(numId, ilvl) → w:numFmt` of every list definition the document carries.
+///
+/// `w:num` maps `numId → abstractNumId`; a `w:lvlOverride/w:lvl` of the
+/// numbered instance supersedes the abstract level it overrides.
+fn docx_number_formats(docx: &docx_rs::Docx) -> HashMap<(usize, usize), String> {
+    let mut abstract_levels: HashMap<usize, HashMap<usize, String>> = HashMap::new();
+    for abstract_num in &docx.numberings.abstract_nums {
+        let levels = abstract_num
+            .levels
+            .iter()
+            .map(|level| (level.level, level.format.val.clone()))
+            .collect();
+        abstract_levels.insert(abstract_num.id, levels);
+    }
+
+    let mut formats = HashMap::new();
+    for numbering in &docx.numberings.numberings {
+        if let Some(levels) = abstract_levels.get(&numbering.abstract_num_id) {
+            for (level, format) in levels {
+                formats.insert((numbering.id, *level), format.clone());
+            }
+        }
+        for override_ in &numbering.level_overrides {
+            if let Some(level) = &override_.override_level {
+                formats.insert((numbering.id, override_.level), level.format.val.clone());
+            }
+        }
+    }
+    formats
+}
+
+/// D09: `rId → URL` of the hyperlink relationships of
+/// `word/_rels/document.xml.rels`.
+///
+/// A package without that part (or without any hyperlink relationship) yields
+/// an empty map — the renderer then falls back to the bare link text, exactly
+/// as it did before.
+fn docx_hyperlink_targets(data: &[u8]) -> HashMap<String, String> {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
+        return HashMap::new();
+    };
+    let Ok(mut entry) = archive.by_name("word/_rels/document.xml.rels") else {
+        return HashMap::new();
+    };
+    let mut xml = String::new();
+    if entry.read_to_string(&mut xml).is_err() {
+        return HashMap::new();
+    }
+    hyperlink_relationships(&xml)
+}
+
+/// `<Relationship Type=".../hyperlink" Id="rIdN" Target="url"/>` entries of a
+/// `.rels` part, as `rId → Target`.
+fn hyperlink_relationships(rels_xml: &str) -> HashMap<String, String> {
+    const OPEN: &str = "<Relationship";
+    let mut out = HashMap::new();
+    let mut pos = 0;
+    while let Some(offset) = rels_xml[pos..].find(OPEN) {
+        let start = pos + offset;
+        let after = start + OPEN.len();
+        pos = after;
+        if !rels_xml[after..].starts_with(|c: char| c.is_whitespace()) {
+            continue;
+        }
+        let Some(end) = rels_xml[start..].find('>').map(|i| start + i + 1) else {
+            break;
+        };
+        let element = &rels_xml[start..end];
+        let (Some(id), Some(rel_type), Some(target)) = (
+            rels_attribute(element, "Id"),
+            rels_attribute(element, "Type"),
+            rels_attribute(element, "Target"),
+        ) else {
+            continue;
+        };
+        if rel_type.ends_with("/hyperlink") {
+            out.insert(id, target);
+        }
+    }
+    out
+}
+
+/// The value of one attribute of an XML element (`name="value"`, single quotes
+/// accepted); the name must match whole, so `Id=` does not hit `rId=`.
+fn rels_attribute(element: &str, name: &str) -> Option<String> {
+    let mut rest = element;
+    while let Some(position) = rest.find(name) {
+        let after = &rest[position + name.len()..];
+        let whole_name = position == 0
+            || !rest[..position].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
+        if whole_name {
+            if let Some(value) = after.trim_start().strip_prefix('=') {
+                let value = value.trim_start();
+                let quote = value.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let inner = &value[1..];
+                    if let Some(end) = inner.find(quote) {
+                        return Some(inner[..end].to_string());
+                    }
+                }
+            }
+        }
+        rest = after;
+    }
+    None
 }
 
 fn render_document_children_markdown(
     children: &[docx_rs::DocumentChild],
     out: &mut String,
-    heading_map: &HashMap<String, usize>,
-    image_map: &HashMap<String, usize>,
+    ctx: &mut DocxMarkdownCtx,
 ) {
     for child in children {
         match child {
             docx_rs::DocumentChild::Paragraph(para) => {
-                render_paragraph_markdown(para, out, heading_map, image_map);
+                render_paragraph_markdown(para, out, ctx);
             }
             docx_rs::DocumentChild::Table(table) => {
-                render_table_markdown(table, out, image_map);
+                render_table_markdown(table, out, ctx);
             }
             docx_rs::DocumentChild::Section(_section) => {
                 out.push_str("\n---\n\n");
@@ -94,8 +251,7 @@ fn render_document_children_markdown(
 fn render_paragraph_markdown(
     para: &docx_rs::Paragraph,
     out: &mut String,
-    heading_map: &HashMap<String, usize>,
-    image_map: &HashMap<String, usize>,
+    ctx: &mut DocxMarkdownCtx,
 ) {
     let style_id = para
         .property
@@ -104,7 +260,7 @@ fn render_paragraph_markdown(
         .map(|s| s.val.clone())
         .unwrap_or_default();
 
-    let heading_level = heading_map.get(&style_id).copied();
+    let heading_level = ctx.heading_map.get(&style_id).copied();
     let is_numbered = para.property.numbering_property.is_some();
 
     // Check for horizontal rule: paragraph with borders set, no significant text
@@ -140,24 +296,29 @@ fn render_paragraph_markdown(
         }
         let level_actual = level.min(6);
         let hashes = "#".repeat(level_actual);
-        let formatted = paragraph_formatted_text(para, image_map);
+        let formatted = paragraph_formatted_text(para, ctx);
         out.push_str(&format!("{} {}\n\n", hashes, formatted.trim()));
     } else if is_numbered {
-        let formatted = paragraph_formatted_text(para, image_map);
+        let formatted = paragraph_formatted_text(para, ctx);
         if formatted.trim().is_empty() {
             return;
         }
         // Get the numbering level from the numbering property for indentation
-        let num_level = para
-            .property
-            .numbering_property
-            .as_ref()
+        let numbering = para.property.numbering_property.as_ref();
+        let num_level = numbering
             .and_then(|np| np.level.as_ref().map(|l| l.val))
             .unwrap_or(0);
+        let num_id = numbering.and_then(|np| np.id.as_ref().map(|i| i.id));
+        // D08: the marker follows the level's `w:numFmt` — bullets stay
+        // unordered, ordered levels count up per list definition.
+        let marker = match num_id {
+            Some(num_id) => ctx.list_marker(num_id, num_level),
+            None => "1. ".to_string(),
+        };
         let indent_spaces = "    ".repeat(num_level.min(3));
-        out.push_str(&format!("{}1. {}\n", indent_spaces, formatted.trim()));
+        out.push_str(&format!("{}{}{}\n", indent_spaces, marker, formatted.trim()));
     } else {
-        let formatted = paragraph_formatted_text(para, image_map);
+        let formatted = paragraph_formatted_text(para, ctx);
         if formatted.trim().is_empty() {
             out.push('\n');
             return;
@@ -215,32 +376,37 @@ fn paragraph_raw_text(para: &docx_rs::Paragraph) -> String {
     text
 }
 
-fn paragraph_formatted_text(
-    para: &docx_rs::Paragraph,
-    image_map: &HashMap<String, usize>,
-) -> String {
+fn paragraph_formatted_text(para: &docx_rs::Paragraph, ctx: &DocxMarkdownCtx) -> String {
     let mut result = String::new();
     for child in &para.children {
         match child {
             docx_rs::ParagraphChild::Run(run) => {
-                result.push_str(&run_formatted_text(run, image_map));
+                result.push_str(&run_formatted_text(run, ctx));
             }
             docx_rs::ParagraphChild::Insert(ins) => {
                 for ic in &ins.children {
                     if let docx_rs::InsertChild::Run(run) = ic {
-                        result.push_str(&run_formatted_text(run, image_map));
+                        result.push_str(&run_formatted_text(run, ctx));
                     }
                 }
             }
             docx_rs::ParagraphChild::Hyperlink(hl) => {
                 let mut link_text = String::new();
-                let mut url = String::new();
-                if let docx_rs::HyperlinkData::External { ref path, .. } = hl.link {
-                    url = path.clone();
-                }
+                // D09: the reader fills `rid`; `path` stays empty (writer-only
+                // field), so the URL comes from the package rels.
+                let url = match &hl.link {
+                    docx_rs::HyperlinkData::External { rid, path } => {
+                        if !path.is_empty() {
+                            path.clone()
+                        } else {
+                            ctx.hyperlinks.get(rid).cloned().unwrap_or_default()
+                        }
+                    }
+                    docx_rs::HyperlinkData::Anchor { anchor } => format!("#{anchor}"),
+                };
                 for hc in &hl.children {
                     if let docx_rs::ParagraphChild::Run(run) = hc {
-                        link_text.push_str(&run_formatted_text(run, image_map));
+                        link_text.push_str(&run_formatted_text(run, ctx));
                     }
                 }
                 if !url.is_empty() {
@@ -258,7 +424,7 @@ fn paragraph_formatted_text(
     result
 }
 
-fn run_formatted_text(run: &docx_rs::Run, image_map: &HashMap<String, usize>) -> String {
+fn run_formatted_text(run: &docx_rs::Run, ctx: &DocxMarkdownCtx) -> String {
     let mut text = String::new();
     for child in &run.children {
         match child {
@@ -267,7 +433,7 @@ fn run_formatted_text(run: &docx_rs::Run, image_map: &HashMap<String, usize>) ->
                 if let Some(ref data) = d.data {
                     match data {
                         docx_rs::DrawingData::Pic(pic) => {
-                            if let Some(img_idx) = image_map.get(&pic.id) {
+                            if let Some(img_idx) = ctx.image_map.get(&pic.id) {
                                 text.push_str(&format!("{{{{IMAGE:{}}}}}", img_idx));
                             }
                         }
@@ -306,7 +472,7 @@ fn run_formatted_text(run: &docx_rs::Run, image_map: &HashMap<String, usize>) ->
 fn render_table_markdown(
     table: &docx_rs::Table,
     out: &mut String,
-    image_map: &HashMap<String, usize>,
+    ctx: &DocxMarkdownCtx,
 ) {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for row_child in &table.rows {
@@ -317,7 +483,7 @@ fn render_table_markdown(
             let mut cell_text = String::new();
             for content in &cell.children {
                 if let docx_rs::TableCellContent::Paragraph(p) = content {
-                    cell_text.push_str(&paragraph_formatted_text(p, image_map));
+                    cell_text.push_str(&paragraph_formatted_text(p, ctx));
                     cell_text.push(' ');
                 }
             }
@@ -453,7 +619,8 @@ pub const OUTLINE_MAX_ENTRIES: usize = 200;
 const OUTLINE_PREVIEW_CHARS: usize = 60;
 
 /// One top-level paragraph as the DOCX outline reports it.
-struct OutlineParagraph {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineParagraph {
     /// Index among top-level paragraphs — the same enumeration
     /// `format_options.target_ref.paragraph_index` addresses.
     index: usize,
@@ -462,6 +629,177 @@ struct OutlineParagraph {
     /// Heading level 1..9 when the style id says so.
     heading: Option<usize>,
     text: String,
+    /// D16: the paragraph carries no text but does carry something — `image`
+    /// for an embedded drawing, `page break` for `<w:br w:type="page"/>`. The
+    /// outline used to report every one of them as `(empty)`.
+    marker: Option<&'static str>,
+}
+
+impl OutlineParagraph {
+    /// 0-based index among the document's top-level paragraphs.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Style id of the paragraph (`(none)` when the paragraph carries none).
+    pub fn style(&self) -> &str {
+        &self.style
+    }
+
+    /// Heading level 1..9, or `None` for a body paragraph.
+    pub fn heading(&self) -> Option<usize> {
+        self.heading
+    }
+
+    /// Full paragraph text (newlines preserved; tables inside the paragraph are
+    /// not rendered).
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// `true` when the paragraph is a heading (a style level was detected).
+    pub fn is_heading(&self) -> bool {
+        self.heading.is_some()
+    }
+}
+
+/// Every top-level paragraph of a DOCX in document order.
+///
+/// This is the one enumeration `read_mode=outline` (`[pN]`),
+/// `read_mode=paragraph`/`read_mode=search` (F-O11), the `paragraph_index`
+/// anchor of `insert`/`replace`/`delete` and
+/// `format_options.target_ref.paragraph_index` share; paragraphs inside tables
+/// are **not** counted (tables are addressed as `[tN]`).
+fn collect_outline_paragraphs(docx: &docx_rs::Docx) -> Vec<OutlineParagraph> {
+    use docx_rs::DocumentChild;
+
+    let heading_map = docx.styles.create_heading_style_map();
+    let mut paragraphs: Vec<OutlineParagraph> = Vec::new();
+    for child in &docx.document.children {
+        if let DocumentChild::Paragraph(para) = child {
+            paragraphs.push(OutlineParagraph {
+                index: paragraphs.len(),
+                style: para
+                    .property
+                    .style
+                    .as_ref()
+                    .map(|style| style.val.clone())
+                    .unwrap_or_else(|| "(none)".to_string()),
+                heading: outline_heading_level(para, &heading_map),
+                text: paragraph_raw_text(para),
+                marker: if paragraph_has_drawing(para) {
+                    Some("image")
+                } else {
+                    None
+                },
+            });
+        }
+    }
+    paragraphs
+}
+
+/// Every top-level paragraph of a DOCX (F-O11, `read_mode=paragraph` and
+/// `read_mode=search`), using the same enumeration the outline reports.
+pub fn extract_docx_paragraphs(data: &[u8]) -> Result<Vec<OutlineParagraph>, String> {
+    let docx = docx_rs::read_docx(data).map_err(|e| format!("DOCX read error: {}", e))?;
+    Ok(collect_outline_paragraphs(&docx))
+}
+
+/// D16: top-level paragraph indexes whose `w:p` carries an explicit page break
+/// (`<w:br w:type="page"/>`), in document order.
+///
+/// `docx-rs` keeps `Break`'s type private, so the parsed model cannot tell a
+/// page break from a line break; the package part is scanned with the same
+/// enumeration the outline uses (top-level `w:p` only — table paragraphs are
+/// excluded through the `w:tbl` depth).
+pub fn page_break_paragraph_indexes(data: &[u8]) -> Vec<usize> {
+    let mut archive = match zip::ZipArchive::new(std::io::Cursor::new(data)) {
+        Ok(archive) => archive,
+        Err(_) => return Vec::new(),
+    };
+    let mut xml = String::new();
+    if let Ok(mut entry) = archive.by_name("word/document.xml") {
+        if std::io::Read::read_to_string(&mut entry, &mut xml).is_err() {
+            return Vec::new();
+        }
+    }
+    let mut result = Vec::new();
+    let mut table_depth = 0usize;
+    let mut paragraph_index: Option<usize> = None;
+    let mut paragraphs_seen = 0usize;
+    let mut has_page_break = false;
+    let mut rest = xml.as_str();
+    while let Some(start) = rest.find('<') {
+        let Some(end) = rest[start..].find('>') else { break };
+        let tag = &rest[start..start + end + 1];
+        rest = &rest[start + end + 1..];
+        let closing = tag.starts_with("</");
+        let self_closing = tag.ends_with("/>");
+        let name: &str = {
+            let inner = tag.trim_start_matches('<').trim_start_matches('/');
+            let cut = inner
+                .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+                .unwrap_or(inner.len());
+            &inner[..cut]
+        };
+        match name {
+            "w:tbl" => {
+                if closing {
+                    table_depth = table_depth.saturating_sub(1);
+                } else if !self_closing {
+                    table_depth += 1;
+                }
+            }
+            "w:p" if table_depth == 0 => {
+                if closing || self_closing {
+                    if let Some(index) = paragraph_index.take() {
+                        if has_page_break {
+                            result.push(index);
+                        }
+                        has_page_break = false;
+                    }
+                } else {
+                    paragraph_index = Some(paragraphs_seen);
+                    paragraphs_seen += 1;
+                }
+            }
+            "w:br" if paragraph_index.is_some() && tag.contains("w:type=\"page\"") => {
+                has_page_break = true;
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+/// True when the paragraph carries an embedded drawing (`w:drawing`).
+fn paragraph_has_drawing(para: &docx_rs::Paragraph) -> bool {
+    fn run_has_drawing(run: &docx_rs::Run) -> bool {
+        run.children
+            .iter()
+            .any(|child| matches!(child, docx_rs::RunChild::Drawing(_)))
+    }
+    para.children.iter().any(|child| match child {
+        docx_rs::ParagraphChild::Run(run) => run_has_drawing(run),
+        docx_rs::ParagraphChild::Insert(ins) => ins
+            .children
+            .iter()
+            .any(|c| matches!(c, docx_rs::InsertChild::Run(run) if run_has_drawing(run))),
+        docx_rs::ParagraphChild::Hyperlink(link) => link.children.iter().any(|c| match c {
+            docx_rs::ParagraphChild::Run(run) => run_has_drawing(run),
+            _ => false,
+        }),
+        _ => false,
+    })
+}
+
+/// Preview of a paragraph that may have no text but a non-text content marker
+/// (D16): `(image)` / `(page break)` instead of an unqualified `(empty)`.
+fn outline_preview_with_marker(text: &str, marker: Option<&'static str>) -> String {
+    match marker {
+        Some(marker) => format!("({marker})"),
+        None => outline_preview(text),
+    }
 }
 
 /// Blanks-collapsed, length-capped preview of one outline entry text.
@@ -583,9 +921,15 @@ pub fn extract_docx_outline(data: &[u8]) -> Result<String, String> {
     use docx_rs::*;
 
     let docx = read_docx(data).map_err(|e| format!("DOCX read error: {}", e))?;
-    let heading_map = docx.styles.create_heading_style_map();
+    let mut paragraphs = collect_outline_paragraphs(&docx);
+    // D16: mark the paragraphs that carry a page break but no text.
+    let page_breaks = page_break_paragraph_indexes(data);
+    for para in &mut paragraphs {
+        if para.marker.is_none() && page_breaks.contains(&para.index) {
+            para.marker = Some("page break");
+        }
+    }
 
-    let mut paragraphs: Vec<OutlineParagraph> = Vec::new();
     let mut tables: Vec<(usize, usize, usize, String)> = Vec::new();
     let mut toc_element = false;
     for child in &docx.document.children {
@@ -598,12 +942,6 @@ pub fn extract_docx_outline(data: &[u8]) -> Result<String, String> {
                 }) {
                     toc_element = true;
                 }
-                paragraphs.push(OutlineParagraph {
-                    index: paragraphs.len(),
-                    style: style_id.unwrap_or("(none)").to_string(),
-                    heading: outline_heading_level(para, &heading_map),
-                    text: paragraph_raw_text(para),
-                });
             }
             DocumentChild::Table(table) => {
                 let (rows, cols, header) = outline_table_info(table);
@@ -660,7 +998,7 @@ pub fn extract_docx_outline(data: &[u8]) -> Result<String, String> {
             "- [p{}] {} - \"{}\"\n",
             para.index,
             para.style,
-            outline_preview(&para.text)
+            outline_preview_with_marker(&para.text, para.marker)
         ));
     }
     if paragraphs.len() > OUTLINE_MAX_ENTRIES {
@@ -685,6 +1023,294 @@ pub fn extract_docx_outline(data: &[u8]) -> Result<String, String> {
     }
 
     Ok(out)
+}
+
+// ============================================================================
+// read_mode=comments (round 6 r6-office4e: F-O5)
+// ============================================================================
+
+/// One comment entry of `read_mode=comments` (F-O5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocxCommentEntry {
+    pub id: usize,
+    pub author: String,
+    pub date: String,
+    /// Index among top-level paragraphs (the outline `[pN]` enumeration);
+    /// `None` when the anchor is not a top-level paragraph (table-cell
+    /// anchors and orphaned ranges degrade to `null`).
+    pub paragraph_index: Option<usize>,
+    /// Summary of the text the comment range covers.
+    pub anchored_text: String,
+    /// Comment body text (paragraphs; tables inside a comment body are not
+    /// rendered — upstream docx-rs TODO).
+    pub text: String,
+}
+
+/// Result of `read_mode=comments` (F-O5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocxCommentsView {
+    pub comments: Vec<DocxCommentEntry>,
+    /// Number of comments whose anchor is not a top-level paragraph
+    /// (`paragraph_index: null`, reported in the meta note).
+    pub unanchored: usize,
+}
+
+/// Character cap of one `anchored_text` summary (mirrors the 512-char cap of
+/// the PDF info custom values).
+const COMMENT_ANCHOR_MAX_CHARS: usize = 512;
+
+/// Comment-range anchor scan state: `id → (top-level paragraph index, covered
+/// text)` plus the stack of currently open ranges.
+///
+/// Both OOXML spellings share this one state: a `w:commentRangeStart` inside a
+/// `w:p` (the common Word output) and one directly under `w:body` (the
+/// spelling docx-rs's `Docx::add_comment_start` emits). A range left open
+/// across paragraphs keeps collecting text (multi-paragraph comments); a
+/// range whose end lies in another container keeps the text collected up to
+/// the container boundary.
+#[derive(Default)]
+struct CommentAnchorScan {
+    anchors: HashMap<usize, (Option<usize>, String)>,
+    active: Vec<usize>,
+}
+
+impl CommentAnchorScan {
+    fn open(&mut self, id: usize, paragraph_index: Option<usize>) {
+        self.active.push(id);
+        let entry = self
+            .anchors
+            .entry(id)
+            .or_insert_with(|| (paragraph_index, String::new()));
+        if entry.0.is_none() {
+            entry.0 = paragraph_index;
+        }
+    }
+
+    fn close(&mut self) {
+        self.active.pop();
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        for id in &self.active {
+            self.anchors.entry(*id).or_default().1.push_str(text);
+        }
+    }
+
+    /// Walks one paragraph's children in order (directly plus one level inside
+    /// `w:hyperlink`/`w:ins`), so range text is the text between the markers.
+    fn scan_paragraph_children(
+        &mut self,
+        children: &[docx_rs::ParagraphChild],
+        paragraph_index: usize,
+    ) {
+        use docx_rs::*;
+
+        for child in children {
+            match child {
+                ParagraphChild::CommentStart(start) => self.open(start.id, Some(paragraph_index)),
+                ParagraphChild::CommentEnd(_) => self.close(),
+                ParagraphChild::Run(run) => {
+                    let text = run_plain_text(run);
+                    self.push_text(&text);
+                }
+                ParagraphChild::Hyperlink(hyperlink) => {
+                    self.scan_paragraph_children(&hyperlink.children, paragraph_index)
+                }
+                ParagraphChild::Insert(insert) => {
+                    for inner in &insert.children {
+                        match inner {
+                            InsertChild::CommentStart(start) => {
+                                self.open(start.id, Some(paragraph_index))
+                            }
+                            InsertChild::CommentEnd(_) => self.close(),
+                            InsertChild::Run(run) => {
+                                let text = run_plain_text(run);
+                                self.push_text(&text);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Plain text of one run (mirrors the run handling of `paragraph_raw_text`).
+fn run_plain_text(run: &docx_rs::Run) -> String {
+    let mut text = String::new();
+    for child in &run.children {
+        if let docx_rs::RunChild::Text(value) = child {
+            text.push_str(&value.text);
+        }
+    }
+    text
+}
+
+/// Comment body text: the paragraphs of `CommentChild`, joined by newlines
+/// (tables inside a comment body are an upstream docx-rs TODO and skipped).
+fn comment_body_text(comment: &docx_rs::Comment) -> String {
+    let mut paragraphs: Vec<String> = Vec::new();
+    for child in &comment.children {
+        if let docx_rs::CommentChild::Paragraph(paragraph) = child {
+            let text = paragraph_raw_text(paragraph);
+            if !text.trim().is_empty() {
+                paragraphs.push(text);
+            }
+        }
+    }
+    paragraphs.join("\n")
+}
+
+/// Caps `text` at `max` characters, appending `…` when it was shortened.
+fn cap_text_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut capped: String = text.chars().take(max).collect();
+    capped.push('…');
+    capped
+}
+
+/// Reads the comments of a DOCX (`read_mode=comments`, F-O5): every comment of
+/// `word/comments.xml` joined by id with its range anchor in the document body.
+///
+/// The anchor paragraph index follows the outline `[pN]` enumeration (only
+/// top-level `DocumentChild::Paragraph`), so it can be fed straight to
+/// `format_options.target_ref.paragraph_index`; anchors that are not a
+/// top-level paragraph report `paragraph_index: null`.
+pub fn extract_docx_comments(data: &[u8]) -> Result<DocxCommentsView, String> {
+    use docx_rs::*;
+
+    let docx = read_docx(data).map_err(|e| format!("DOCX read error: {}", e))?;
+    if docx.comments.inner().is_empty() {
+        return Ok(DocxCommentsView {
+            comments: Vec::new(),
+            unanchored: 0,
+        });
+    }
+
+    let total_paragraphs = docx
+        .document
+        .children
+        .iter()
+        .filter(|child| matches!(child, DocumentChild::Paragraph(_)))
+        .count();
+    let mut scan = CommentAnchorScan::default();
+    let mut paragraph_index = 0usize;
+    for child in &docx.document.children {
+        match child {
+            DocumentChild::Paragraph(paragraph) => {
+                scan.scan_paragraph_children(&paragraph.children, paragraph_index);
+                paragraph_index += 1;
+            }
+            // A body-level range starts before the next top-level paragraph.
+            DocumentChild::CommentStart(start) => {
+                let anchor = (paragraph_index < total_paragraphs).then_some(paragraph_index);
+                scan.open(start.id, anchor);
+            }
+            DocumentChild::CommentEnd(_) => scan.close(),
+            _ => {}
+        }
+    }
+
+    let mut comments = Vec::with_capacity(docx.comments.inner().len());
+    let mut unanchored = 0usize;
+    for comment in docx.comments.inner() {
+        let (paragraph_index, anchored_text) = scan
+            .anchors
+            .remove(&comment.id)
+            .unwrap_or((None, String::new()));
+        if paragraph_index.is_none() {
+            unanchored += 1;
+        }
+        comments.push(DocxCommentEntry {
+            id: comment.id,
+            author: comment.author.clone(),
+            date: comment.date.clone(),
+            paragraph_index,
+            anchored_text: cap_text_chars(&anchored_text, COMMENT_ANCHOR_MAX_CHARS),
+            text: comment_body_text(comment),
+        });
+    }
+    Ok(DocxCommentsView {
+        comments,
+        unanchored,
+    })
+}
+
+// ============================================================================
+// read_mode=info (round 6 r6-office4e: F-O6)
+// ============================================================================
+
+/// Core/extended document properties of an OOXML package (`read_mode=info`,
+/// F-O6): the `docProps/core.xml` fields plus `category` from
+/// `docProps/app.xml` (the same part/field mapping `set_properties` writes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfficePropertiesView {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub subject: Option<String>,
+    pub keywords: Option<String>,
+    pub comments: Option<String>,
+    pub category: Option<String>,
+    pub created: Option<String>,
+    pub modified: Option<String>,
+}
+
+/// Reads the document properties of an OOXML package (docx/pptx/xlsx). A
+/// missing part or field stays `None`; a blob that is not a readable ZIP
+/// package is an error.
+pub fn extract_office_properties(data: &[u8]) -> Result<OfficePropertiesView, String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(data))
+        .map_err(|e| format!("Office package read error: {}", e))?;
+    let mut view = OfficePropertiesView::default();
+
+    if let Some(xml) = read_props_part(&mut archive, "docProps/core.xml")? {
+        let root = XmlParser::parse_str(&xml)
+            .map_err(|e| format!("docProps/core.xml parse error: {}", e))?;
+        view.title = element_text(&root, "title");
+        view.author = element_text(&root, "creator");
+        view.subject = element_text(&root, "subject");
+        view.keywords = element_text(&root, "keywords");
+        view.comments = element_text(&root, "description");
+        view.created = element_text(&root, "created");
+        view.modified = element_text(&root, "modified");
+    }
+    if let Some(xml) = read_props_part(&mut archive, "docProps/app.xml")? {
+        let root = XmlParser::parse_str(&xml)
+            .map_err(|e| format!("docProps/app.xml parse error: {}", e))?;
+        view.category = element_text(&root, "Category");
+    }
+    Ok(view)
+}
+
+/// One `docProps` part as UTF-8 text (`Ok(None)` when the part is absent).
+fn read_props_part<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    part: &str,
+) -> Result<Option<String>, String> {
+    let mut file = match archive.by_name(part) {
+        Ok(file) => file,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(format!("Office package part '{}' read error: {}", part, e)),
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("Office package part '{}' decode error: {}", part, e))?;
+    Ok(Some(text))
+}
+
+/// Text of the first direct child with local name `local` (namespace prefixes
+/// are ignored); blank values become `None`.
+fn element_text(root: &XmlElement, local: &str) -> Option<String> {
+    let value = root.find(local)?.text_content();
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// 只遍历 shapes 一次：ppt-rs 0.2.25 的 `all_text()` 会把 title/body_text
@@ -833,24 +1459,280 @@ pub fn extract_xlsx_text(data: &[u8], sheet_name: Option<&str>) -> Result<String
     Ok(text.trim().to_string())
 }
 
-pub fn extract_pdf_text_with_stats(data: &[u8]) -> Result<(String, usize), String> {
-    use lopdf::Document;
-    use std::io::Cursor;
+// ============================================================================
+// PDF loading, document info and encrypted-PDF support (round 6, r6-pdf-a)
+// ============================================================================
 
-    let cursor = Cursor::new(data);
-    let doc = Document::load_from(cursor).map_err(|e| format!("PDF parse error: {}", e))?;
+/// Failure of [`load_pdf`].
+///
+/// The encryption variants correspond to the fixed error texts of the PDF
+/// feature plan (§2.5); the encryption texts pass through verbatim while parse
+/// failures keep their historical `tool_err!` wrapping at the call sites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdfLoadError {
+    /// The document is encrypted and needs a user password that was not given.
+    PasswordRequired,
+    /// A password was supplied but does not open the document.
+    IncorrectPassword,
+    /// `/Filter` names a non-standard security handler (public-key/certificate
+    /// security is not supported).
+    UnsupportedSecurityHandler,
+    /// `/V` is outside the supported set {1,2,4,5}.
+    UnsupportedVersion(i64),
+    /// The trailer carries `/Encrypt` but it is not a usable dictionary.
+    MalformedEncryptionDictionary,
+    /// Any other failure (parse errors, broken xref, ...).
+    Other(String),
+}
 
-    let page_count = doc.get_pages().len();
+impl PdfLoadError {
+    /// Final user-facing text (the encryption texts are fixed by plan §2.5).
+    pub fn message(&self) -> String {
+        match self {
+            Self::PasswordRequired => {
+                "PDF is encrypted and requires a password; pass password=\"…\".".to_string()
+            }
+            Self::IncorrectPassword => "Incorrect password for encrypted PDF.".to_string(),
+            Self::UnsupportedSecurityHandler => {
+                "Unsupported encryption: the PDF uses a non-standard security handler \
+                 (public-key/certificate security is not supported)."
+                    .to_string()
+            }
+            Self::UnsupportedVersion(version) => {
+                format!("Unsupported encryption version (V={}).", version)
+            }
+            Self::MalformedEncryptionDictionary => {
+                "PDF has a malformed encryption dictionary.".to_string()
+            }
+            Self::Other(message) => message.clone(),
+        }
+    }
+
+    /// `true` for the encryption-specific variants (their text is final).
+    pub fn is_encryption(&self) -> bool {
+        !matches!(self, Self::Other(_))
+    }
+}
+
+/// Map a lopdf load error onto [`PdfLoadError`].
+fn map_pdf_load_error(error: lopdf::Error) -> PdfLoadError {
+    match error {
+        lopdf::Error::InvalidPassword => PdfLoadError::IncorrectPassword,
+        lopdf::Error::UnsupportedSecurityHandler(_) => PdfLoadError::UnsupportedSecurityHandler,
+        other => PdfLoadError::Other(other.to_string()),
+    }
+}
+
+/// Load a PDF, decrypting it when a password is needed (plan §2.5).
+///
+/// The load is two-stage (§2.5/Δ3): a reconnaissance load without a password
+/// runs first so the `/Filter` and `/V` pre-checks execute before any password
+/// branch — a single load-with-password would map "public-key PDF + password
+/// given" onto `InvalidPassword` and make the fixed non-standard-handler text
+/// unreachable. Only a document that turns out to need a password is loaded a
+/// second time, with `password`.
+pub fn load_pdf(data: &[u8], password: Option<&str>) -> Result<lopdf::Document, PdfLoadError> {
+    use lopdf::{Document, LoadOptions, Object};
+
+    let recon = Document::load_mem(data).map_err(map_pdf_load_error)?;
+    if recon.was_encrypted() {
+        // The empty user password opened the document: the reconnaissance
+        // load is already decrypted and is the final document.
+        return Ok(recon);
+    }
+    if recon.trailer.get(b"Encrypt").is_err() {
+        return Ok(recon);
+    }
+    let encrypt = recon
+        .get_encrypted()
+        .map_err(|_| PdfLoadError::MalformedEncryptionDictionary)?;
+    if let Ok(filter) = encrypt.get(b"Filter").and_then(Object::as_name) {
+        if filter != b"Standard" {
+            return Err(PdfLoadError::UnsupportedSecurityHandler);
+        }
+    }
+    if let Ok(version) = encrypt.get(b"V").and_then(Object::as_i64) {
+        if !matches!(version, 1 | 2 | 4 | 5) {
+            return Err(PdfLoadError::UnsupportedVersion(version));
+        }
+    }
+    let Some(password) = password else {
+        return Err(PdfLoadError::PasswordRequired);
+    };
+    Document::load_mem_with_options(data, LoadOptions::with_password(password))
+        .map_err(map_pdf_load_error)
+}
+
+/// Extract the text of every page with the password-aware loader.
+pub fn extract_pdf_text_with_stats(
+    data: &[u8],
+    password: Option<&str>,
+) -> Result<(String, usize), PdfLoadError> {
+    let doc = load_pdf(data, password).map_err(|error| match error {
+        // Keep the historical "PDF parse error: ..." wording of this path.
+        PdfLoadError::Other(message) => {
+            PdfLoadError::Other(format!("PDF parse error: {}", message))
+        }
+        other => other,
+    })?;
     let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    let page_count = pages.len();
     let text = doc
         .extract_text(&pages)
-        .map_err(|e| format!("PDF text extraction error: {}", e))?;
+        .map_err(|e| PdfLoadError::Other(format!("PDF text extraction error: {}", e)))?;
 
     Ok((text.trim().to_string(), page_count))
 }
 
-fn extract_pdf_text(data: &[u8]) -> Result<String, String> {
-    extract_pdf_text_with_stats(data).map(|(text, _)| text)
+/// Extract the text of a single page (0-based `page_index`) with the
+/// password-aware loader; the second element is the total page count.
+///
+/// fullfix RUN-2B (P3-1): `read` used to accept `page_index` and silently
+/// return every page. The index is now honoured for `read_mode=text` on a PDF
+/// and an out-of-range value is reported instead of being ignored.
+pub fn extract_pdf_page_text(
+    data: &[u8],
+    password: Option<&str>,
+    page_index: usize,
+) -> Result<(String, usize), PdfLoadError> {
+    let doc = load_pdf(data, password).map_err(|error| match error {
+        // Keep the historical "PDF parse error: ..." wording of this path.
+        PdfLoadError::Other(message) => {
+            PdfLoadError::Other(format!("PDF parse error: {}", message))
+        }
+        other => other,
+    })?;
+    let mut pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    pages.sort();
+    let page_count = pages.len();
+    let Some(page_number) = pages.get(page_index).copied() else {
+        return Err(PdfLoadError::Other(format!(
+            "page_index {} out of range (0-{})",
+            page_index,
+            page_count.saturating_sub(1)
+        )));
+    };
+    let text = doc
+        .extract_text(&[page_number])
+        .map_err(|e| PdfLoadError::Other(format!("PDF text extraction error: {}", e)))?;
+    Ok((text.trim().to_string(), page_count))
+}
+
+fn extract_pdf_text(data: &[u8]) -> Result<String, String> {    match extract_pdf_text_with_stats(data, None) {
+        Ok((text, _)) => Ok(text),
+        // Plan §2.5 (P3-4): the non-Office PDF text path (Grep) has no
+        // password channel; encrypted PDFs keep their legacy silent-empty
+        // result instead of surfacing the new encryption errors.
+        Err(error) if error.is_encryption() => Ok(String::new()),
+        Err(error) => Err(error.message()),
+    }
+}
+
+/// Custom Info keys are reported through `custom`; the fixed Info names are
+/// mapped onto the `properties` block of `read_mode=info` (plan §2.4).
+const PDF_INFO_STANDARD_KEYS: [&[u8]; 8] = [
+    b"Title",
+    b"Author",
+    b"Subject",
+    b"Keywords",
+    b"Creator",
+    b"Producer",
+    b"CreationDate",
+    b"ModDate",
+];
+
+/// Maximum number of custom Info entries reported (plan §2.4).
+pub const PDF_INFO_CUSTOM_LIMIT: usize = 50;
+
+/// Character cap of one custom Info value (plan §2.4); longer values are
+/// truncated and get a `…` suffix.
+pub const PDF_INFO_VALUE_MAX_CHARS: usize = 512;
+
+/// Document information of a PDF (`read_mode=info`, plan §2.4).
+#[derive(Debug, Clone, Default)]
+pub struct PdfInfoView {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub subject: Option<String>,
+    pub keywords: Option<String>,
+    pub creator: Option<String>,
+    pub producer: Option<String>,
+    pub creation_date: Option<String>,
+    pub modification_date: Option<String>,
+    pub custom: Vec<(String, String)>,
+    pub custom_skipped: usize,
+    pub page_count: usize,
+    pub version: String,
+    pub encrypted: bool,
+}
+
+/// Resolve the trailer `/Info` entry (direct dictionary or indirect object).
+pub(crate) fn pdf_info_dictionary(doc: &lopdf::Document) -> Option<&lopdf::Dictionary> {
+    match doc.trailer.get(b"Info").ok()? {
+        lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        lopdf::Object::Dictionary(dict) => Some(dict),
+        _ => None,
+    }
+}
+
+/// Text form of one Info value; non-text objects yield `None`.
+pub(crate) fn pdf_info_text(object: &lopdf::Object) -> Option<String> {
+    match object {
+        lopdf::Object::String(_, _) => lopdf::decode_text_string(object).ok(),
+        _ => None,
+    }
+}
+
+/// Cap one custom value at [`PDF_INFO_VALUE_MAX_CHARS`], appending `…`.
+fn truncate_pdf_info_value(value: &str) -> String {
+    if value.chars().count() <= PDF_INFO_VALUE_MAX_CHARS {
+        return value.to_string();
+    }
+    let mut truncated: String = value.chars().take(PDF_INFO_VALUE_MAX_CHARS).collect();
+    truncated.push('…');
+    truncated
+}
+
+/// Read the document information of a PDF (`read_mode=info`, plan §2.4).
+pub fn extract_pdf_info(data: &[u8], password: Option<&str>) -> Result<PdfInfoView, PdfLoadError> {
+    let doc = load_pdf(data, password)?;
+    let mut view = PdfInfoView {
+        page_count: doc.get_pages().len(),
+        version: doc.version.clone(),
+        encrypted: doc.was_encrypted() || doc.is_encrypted(),
+        ..Default::default()
+    };
+    let Some(info) = pdf_info_dictionary(&doc) else {
+        return Ok(view);
+    };
+    for (key, value) in info.iter() {
+        let is_standard = PDF_INFO_STANDARD_KEYS.contains(&key.as_slice());
+        let Some(text) = pdf_info_text(value) else {
+            if !is_standard {
+                view.custom_skipped += 1;
+            }
+            continue;
+        };
+        match key.as_slice() {
+            b"Title" => view.title = Some(text),
+            b"Author" => view.author = Some(text),
+            b"Subject" => view.subject = Some(text),
+            b"Keywords" => view.keywords = Some(text),
+            b"Creator" => view.creator = Some(text),
+            b"Producer" => view.producer = Some(text),
+            b"CreationDate" => view.creation_date = Some(text),
+            b"ModDate" => view.modification_date = Some(text),
+            _ => {
+                if view.custom.len() < PDF_INFO_CUSTOM_LIMIT {
+                    view.custom.push((
+                        String::from_utf8_lossy(key).into_owned(),
+                        truncate_pdf_info_value(&text),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(view)
 }
 
 pub fn extract_ipynb_text(data: &[u8]) -> Result<String, String> {
@@ -1641,5 +2523,230 @@ mod tests {
         assert!(!is_slide_part_target("slideMasters/slideMaster1.xml"));
         assert!(!is_slide_part_target("notesSlides/notesSlide1.xml"));
         assert!(!is_slide_part_target("slideLayouts/slideLayout1.xml"));
+    }
+
+    // ---- round 6 r6-office4e: read_mode=comments (F-O5) ----
+
+    fn pack_docx(docx: docx_rs::Docx) -> Vec<u8> {
+        let mut output = Vec::new();
+        docx.build()
+            .pack(&mut Cursor::new(&mut output))
+            .expect("pack docx");
+        output
+    }
+
+    /// 段落级锚点夹具（M-5 写法 1）：范围只盖住中间 run，`anchored_text`
+    /// 必须是范围文本 "quick brown"（而非整段）。
+    fn docx_with_paragraph_comment() -> Vec<u8> {
+        use docx_rs::*;
+
+        let comment = Comment::new(1)
+            .author("Alice")
+            .date("2026-01-02T03:04:05Z")
+            .add_paragraph(Paragraph::new().add_run(Run::new().add_text("Body remark")));
+        pack_docx(
+            Docx::new().add_paragraph(
+                Paragraph::new()
+                    .add_run(Run::new().add_text("The "))
+                    .add_comment_start(comment)
+                    .add_run(Run::new().add_text("quick brown"))
+                    .add_comment_end(1)
+                    .add_run(Run::new().add_text(" fox")),
+            ),
+        )
+    }
+
+    #[test]
+    fn test_extract_docx_comments_joins_paragraph_anchor() {
+        let view = extract_docx_comments(&docx_with_paragraph_comment()).expect("comments");
+        assert_eq!(view.unanchored, 0);
+        assert_eq!(view.comments.len(), 1, "{view:?}");
+        let comment = &view.comments[0];
+        assert_eq!(comment.id, 1);
+        assert_eq!(comment.author, "Alice");
+        assert_eq!(comment.date, "2026-01-02T03:04:05Z");
+        assert_eq!(comment.paragraph_index, Some(0));
+        assert_eq!(comment.anchored_text, "quick brown");
+        assert_eq!(comment.text, "Body remark");
+    }
+
+    /// 文档级锚点夹具（M-5 写法 2）：`w:commentRangeStart/End` 直接挂在
+    /// `w:body` 下。docx-rs 的写入器只从段落/表格锚点收集批注体，因此夹具先按
+    /// 段落锚点生成，再程序化改写 zip 把两个标记移到 body 层（无外部文件）。
+    fn docx_with_body_level_comment_markers() -> Vec<u8> {
+        let data = docx_with_paragraph_comment();
+        let mut archive = zip::ZipArchive::new(Cursor::new(data)).expect("open docx");
+        let mut document = String::new();
+        Read::read_to_string(
+            &mut archive
+                .by_name("word/document.xml")
+                .expect("word/document.xml"),
+            &mut document,
+        )
+        .expect("read document.xml");
+        let start = r#"<w:commentRangeStart w:id="1" />"#;
+        let end = r#"<w:commentRangeEnd w:id="1" />"#;
+        assert!(document.contains(start), "{document}");
+        assert!(document.contains(end), "{document}");
+        let stripped = document.replace(start, "").replace(end, "");
+        let moved = stripped
+            .replacen("<w:body>", &format!("<w:body>{start}"), 1)
+            .replacen("</w:body>", &format!("{end}</w:body>"), 1);
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).expect("zip entry");
+            let name = entry.name().to_string();
+            let options =
+                zip::write::SimpleFileOptions::default().compression_method(entry.compression());
+            writer
+                .start_file(name.clone(), options)
+                .expect("start file");
+            if name == "word/document.xml" {
+                writer
+                    .write_all(moved.as_bytes())
+                    .expect("write document.xml");
+            } else {
+                std::io::copy(&mut entry, &mut writer).expect("copy entry");
+            }
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    #[test]
+    fn test_extract_docx_comments_joins_body_level_anchor() {
+        let view =
+            extract_docx_comments(&docx_with_body_level_comment_markers()).expect("comments");
+        assert_eq!(view.unanchored, 0);
+        assert_eq!(view.comments.len(), 1, "{view:?}");
+        let comment = &view.comments[0];
+        assert_eq!(comment.author, "Alice");
+        assert_eq!(comment.date, "2026-01-02T03:04:05Z");
+        // 范围起点在第一个段落之前 ⇒ 锚定段落 = 该段（索引 0），范围文本 = 整段。
+        assert_eq!(comment.paragraph_index, Some(0));
+        assert_eq!(comment.anchored_text, "The quick brown fox");
+        assert_eq!(comment.text, "Body remark");
+    }
+
+    #[test]
+    fn test_extract_docx_comments_table_anchor_degrades_to_null() {
+        use docx_rs::*;
+
+        let comment = Comment::new(2)
+            .author("Bob")
+            .date("2026-02-03T00:00:00Z")
+            .add_paragraph(Paragraph::new().add_run(Run::new().add_text("Cell remark")));
+        let table = Table::new(vec![TableRow::new(vec![TableCell::new().add_paragraph(
+            Paragraph::new()
+                .add_comment_start(comment)
+                .add_run(Run::new().add_text("cell text"))
+                .add_comment_end(2),
+        )])]);
+        let data = pack_docx(
+            Docx::new()
+                .add_paragraph(Paragraph::new().add_run(Run::new().add_text("outside")))
+                .add_table(table),
+        );
+
+        let view = extract_docx_comments(&data).expect("comments");
+        assert_eq!(view.comments.len(), 1, "{view:?}");
+        assert_eq!(view.unanchored, 1);
+        let comment = &view.comments[0];
+        assert_eq!(comment.author, "Bob");
+        assert_eq!(comment.text, "Cell remark");
+        // 表格内锚点按已声明边界退化：无顶层段落索引，不伪造。
+        assert_eq!(comment.paragraph_index, None);
+    }
+
+    #[test]
+    fn test_extract_docx_comments_without_comments_is_empty() {
+        let data = pack_docx(docx_rs::Docx::new().add_paragraph(
+            docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text("plain")),
+        ));
+        let view = extract_docx_comments(&data).expect("comments");
+        assert!(view.comments.is_empty());
+        assert_eq!(view.unanchored, 0);
+    }
+
+    /// 长范围文本按 512 字符 + `…` 截断（与 PDF info custom 值同口径）。
+    #[test]
+    fn test_extract_docx_comments_caps_long_anchor_text() {
+        use docx_rs::*;
+
+        let long = "x".repeat(600);
+        let comment = Comment::new(3)
+            .author("Carol")
+            .add_paragraph(Paragraph::new().add_run(Run::new().add_text("note")));
+        let data = pack_docx(
+            Docx::new().add_paragraph(
+                Paragraph::new()
+                    .add_comment_start(comment)
+                    .add_run(Run::new().add_text(&long))
+                    .add_comment_end(3),
+            ),
+        );
+
+        let view = extract_docx_comments(&data).expect("comments");
+        let anchor = view.comments[0].anchored_text.as_str();
+        assert_eq!(anchor.chars().count(), 513, "512 chars + ellipsis");
+        assert!(anchor.ends_with('…'), "{anchor}");
+    }
+
+    // ---- round 6 r6-office4e: read_mode=info (F-O6) ----
+
+    /// `set_properties` 的写入值必须能被 `info` 逐字段读回（同一部件/字段映射）。
+    #[test]
+    fn test_extract_office_properties_reads_written_core_and_app_parts() {
+        use crate::mcp::tools::office::edit_docx::{rewrite_document_properties, PropertyUpdates};
+        use crate::mcp::tools::office::DocProperties;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("props.docx");
+        std::fs::write(
+            &path,
+            pack_docx(docx_rs::Docx::new().add_paragraph(
+                docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text("text")),
+            )),
+        )
+        .unwrap();
+
+        let properties = DocProperties {
+            title: Some("Title".to_string()),
+            author: Some("Author".to_string()),
+            subject: Some("Subject".to_string()),
+            keywords: Some("k1,k2".to_string()),
+            comments: Some("Comments".to_string()),
+            category: Some("Category".to_string()),
+            creator: None,
+            producer: None,
+            creation_date: None,
+            modification_date: None,
+        };
+        rewrite_document_properties(
+            &path,
+            &PropertyUpdates {
+                properties: &properties,
+                timestamp: Some("2026-01-02T03:04:05Z"),
+                creator_fallback: "",
+            },
+        )
+        .expect("write properties");
+
+        let data = std::fs::read(&path).unwrap();
+        let view = extract_office_properties(&data).expect("properties");
+        assert_eq!(view.title.as_deref(), Some("Title"));
+        assert_eq!(view.author.as_deref(), Some("Author"));
+        assert_eq!(view.subject.as_deref(), Some("Subject"));
+        assert_eq!(view.keywords.as_deref(), Some("k1,k2"));
+        assert_eq!(view.comments.as_deref(), Some("Comments"));
+        assert_eq!(view.category.as_deref(), Some("Category"));
+        assert_eq!(view.created.as_deref(), Some("2026-01-02T03:04:05Z"));
+        assert_eq!(view.modified.as_deref(), Some("2026-01-02T03:04:05Z"));
+    }
+
+    #[test]
+    fn test_extract_office_properties_rejects_non_package() {
+        let err = extract_office_properties(b"not an OOXML package").unwrap_err();
+        assert!(err.contains("Office package read error"), "{err}");
     }
 }

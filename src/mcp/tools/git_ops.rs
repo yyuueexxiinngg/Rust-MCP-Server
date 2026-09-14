@@ -658,6 +658,164 @@ fn is_allowed_git_option(action: &str, opt: &str) -> bool {
     }
 }
 
+/// Validate a revision token before it is handed to the git CLI (D-01).
+///
+/// The system engine used to ignore `rev` entirely, so no validation existed.
+/// A token starting with `-` would be parsed as an option (option injection),
+/// and whitespace/control characters cannot occur in a revision: reject both
+/// instead of letting the CLI interpret user input as flags.
+fn validate_rev_token(rev: &str) -> Result<(), String> {
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || rev.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "Invalid revision '{}': a revision must not be empty or start with '-', and must not contain whitespace.",
+            rev
+        ));
+    }
+    Ok(())
+}
+
+/// Structured arguments for the system (git CLI) engine.
+///
+/// D-01/D-02/D-03: every documented structured parameter (`rev`, `cached`,
+/// `format`, `stat`, `context_lines`, `max_count`, `all`) is mapped to its CLI
+/// equivalent, so `engine=auto` behaves like the built-in engine on machines
+/// that do have a system git. Invalid values are rejected here rather than
+/// silently ignored.
+fn system_structured_args(action: &str, params: &GitOpsParams) -> Result<Vec<String>, String> {
+    let mut args: Vec<String> = Vec::new();
+    match action {
+        "status" => {
+            if let Some(format) = params.format.as_deref() {
+                match format.to_ascii_lowercase().as_str() {
+                    "default" => {}
+                    "porcelain" => args.push("--porcelain".to_string()),
+                    _ => {
+                        return Err(format!(
+                            "Invalid format '{}' for status. Use default or porcelain.",
+                            format
+                        ))
+                    }
+                }
+            }
+        }
+        "diff" => {
+            if params.cached.unwrap_or(false) {
+                args.push("--cached".to_string());
+            }
+            if params.stat.unwrap_or(false) {
+                // `--stat` needs no context, and passing `-U<n>` alongside it
+                // would make git emit the full patch in addition to the diffstat.
+                args.push("--stat".to_string());
+            } else {
+                args.push(format!(
+                    "-U{}",
+                    params.context_lines.unwrap_or(3).clamp(1, 20)
+                ));
+            }
+            if let Some(rev) = params.rev.as_deref() {
+                validate_rev_token(rev)?;
+                args.push(rev.to_string());
+            }
+        }
+        "log" => {
+            // The built-in engine's default format is oneline (D-03 side note:
+            // the CLI default medium made the two engines disagree).
+            let format = params
+                .format
+                .as_deref()
+                .map(|f| f.to_ascii_lowercase())
+                .unwrap_or_else(|| "oneline".to_string());
+            match format.as_str() {
+                "oneline" => args.push("--oneline".to_string()),
+                "medium" => args.push("--pretty=medium".to_string()),
+                _ => {
+                    return Err(format!(
+                        "Invalid format '{}' for log. Use oneline or medium.",
+                        params.format.as_deref().unwrap_or("")
+                    ))
+                }
+            }
+            args.push("-n".to_string());
+            args.push(params.max_count.unwrap_or(50).min(1000).to_string());
+            if let Some(rev) = params.rev.as_deref() {
+                validate_rev_token(rev)?;
+                args.push(rev.to_string());
+            }
+        }
+        "show" => {
+            if params.stat.unwrap_or(false) {
+                args.push("--stat".to_string());
+            } else {
+                args.push(format!(
+                    "-U{}",
+                    params.context_lines.unwrap_or(3).clamp(1, 20)
+                ));
+            }
+            let rev = params.rev.as_deref().unwrap_or("HEAD");
+            validate_rev_token(rev)?;
+            args.push(rev.to_string());
+        }
+        "branch" if params.all.unwrap_or(true) => args.push("-a".to_string()),
+        _ => {}
+    }
+    Ok(args)
+}
+
+/// Base `git` command for the system engine: no pager, repository as the working
+/// directory, global/system config disabled (no hooks or untrusted configuration
+/// from attacker-controlled repositories).
+fn git_base_command(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-pager");
+    cmd.current_dir(repo);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let null_device = if cfg!(windows) { "nul" } else { "/dev/null" };
+    cmd.env("GIT_CONFIG_GLOBAL", null_device);
+    cmd.env("GIT_CONFIG_SYSTEM", null_device);
+    cmd
+}
+
+/// Does the repository already have a commit (`HEAD` resolves)?
+///
+/// Used by `diff` to decide whether the default (documented) HEAD↔worktree
+/// comparison can be requested explicitly; an unborn HEAD has no tree to diff
+/// against, and there the plain `git diff` (index↔worktree) is the equivalent.
+async fn system_head_exists(repo: &Path) -> bool {
+    let mut cmd = git_base_command(repo);
+    cmd.arg("rev-parse").arg("--verify").arg("-q").arg("HEAD");
+    matches!(cmd.output().await, Ok(output) if output.status.success())
+}
+
+/// Does `rel_path` exist in the worktree, the index, or `rev`'s tree?
+///
+/// D-06 for the system engine: `git ls-files` covers the index, `git cat-file`
+/// the revision tree, and the worktree is checked directly.
+async fn system_path_present(repo: &Path, rev: &str, rel_path: &str, worktree: &Path) -> bool {
+    if worktree.exists() {
+        return true;
+    }
+    let mut ls_files = git_base_command(repo);
+    ls_files
+        .arg("ls-files")
+        .arg("--error-unmatch")
+        .arg("--")
+        .arg(rel_path);
+    if matches!(ls_files.output().await, Ok(output) if output.status.success()) {
+        return true;
+    }
+    let forward = rel_path.replace('\\', "/");
+    let mut cat_file = git_base_command(repo);
+    cat_file
+        .arg("cat-file")
+        .arg("-e")
+        .arg(format!("{}:{}", rev, forward));
+    matches!(cat_file.output().await, Ok(output) if output.status.success())
+}
+
 pub async fn git_ops(
     params: Parameters<GitOpsParams>,
     working_dir: &Path,
@@ -760,32 +918,27 @@ pub async fn git_ops(
     }
 
     // Build git command
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-pager");
-    cmd.current_dir(&canonical_repo);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    // Disable global and system git config to prevent hook execution and
-    // untrusted configuration in attacker-controlled repositories.
-    let null_device = if cfg!(windows) { "nul" } else { "/dev/null" };
-    cmd.env("GIT_CONFIG_GLOBAL", null_device);
-    cmd.env("GIT_CONFIG_SYSTEM", null_device);
+    let mut cmd = git_base_command(&canonical_repo);
+    // `--no-ext-diff` is a diff-specific flag; keep it out of the shared base.
+    let mut resolved_filter_path: Option<std::path::PathBuf> = None;
 
     match action.as_str() {
-        "status" => {
-            cmd.arg("status");
+        "status" | "log" | "branch" => {
+            cmd.arg(action.as_str());
         }
         "diff" => {
             cmd.arg("diff").arg("--no-ext-diff");
-        }
-        "log" => {
-            cmd.arg("log");
-            let max_count = params.max_count.map(|m| m.min(1000)).unwrap_or(50);
-            cmd.arg("-n").arg(max_count.to_string());
-        }
-        "branch" => {
-            cmd.arg("branch").arg("-a");
+            // D-02: the documented default is HEAD↔worktree (the built-in engine
+            // and `user-guide` agree on it), while a bare `git diff` compares the
+            // index with the worktree. Pass HEAD explicitly when the caller did
+            // not pick a revision — unless HEAD does not resolve yet (unborn
+            // branch), where the plain form is the equivalent comparison.
+            if params.rev.is_none()
+                && !params.cached.unwrap_or(false)
+                && system_head_exists(&canonical_repo).await
+            {
+                cmd.arg("HEAD");
+            }
         }
         "show" => {
             cmd.arg("show");
@@ -796,6 +949,13 @@ pub async fn git_ops(
                 params.action
             ));
         }
+    }
+
+    // Structured parameters (rev/cached/format/stat/context_lines/max_count/all)
+    for arg in system_structured_args(&action, &params)? {
+        // `status`/`show`/`diff` already carry their action word; the mapped
+        // arguments are appended after it in CLI order.
+        cmd.arg(arg);
     }
 
     // Add user options (with strict allow-list filtering)
@@ -831,8 +991,10 @@ pub async fn git_ops(
                         p
                     }
                 })
-                .unwrap_or(Path::new(path));
-            cmd.arg("--").arg(relative);
+                .unwrap_or(Path::new(path))
+                .to_path_buf();
+            resolved_filter_path = Some(resolved_path);
+            cmd.arg("--").arg(&relative);
         }
     }
 
@@ -884,6 +1046,30 @@ pub async fn git_ops(
         response.push_str("[stderr]\n");
         response.push_str(&sanitize_git_error(&stderr));
     }
+
+    // D-06: an empty diff for a path filter that exists nowhere (worktree,
+    // index, or the compared revision) is an explicit error — with the CLI a
+    // missing path and an unchanged path both produced empty output.
+    if action == "diff" {
+        if let (Some(path), Some(resolved)) = (params.path.as_deref(), resolved_filter_path.as_ref())
+        {
+            if response.trim().is_empty() {
+                let rev = params.rev.as_deref().unwrap_or("HEAD");
+                let present =
+                    system_path_present(&canonical_repo, rev, &path.replace('/', "\\"), resolved)
+                        .await;
+                if !present {
+                    return Err(format!(
+                        "Path '{}' does not exist in the repository (checked the worktree, the index and the compared revision '{}'); no diff was produced.",
+                        path, rev
+                    ));
+                }
+            }
+        }
+    }
+
+    // D-03: honour `max_chars` with the same contract as the built-in engine.
+    let response = git_libgit2::apply_max_chars(response, params.max_chars);
 
     Ok(CallToolResult::success(vec![
         rmcp::model::ContentBlock::text(response),
@@ -1578,5 +1764,353 @@ mod tests {
             .unwrap();
         let text = out.content[0].as_text().unwrap().text.clone();
         assert!(text.contains("On branch"), "{}", text);
+    }
+
+    // ── D-01/D-02/D-03：system 引擎结构化参数映射 ─────────────────────────
+
+    /// D-01/D-02/D-03: the argument mapper must translate every documented
+    /// structured parameter into its CLI form (pure unit test, no subprocess).
+    #[test]
+    fn d01_d02_d03_system_structured_args_mapping() {
+        // log: rev + oneline + max_count (D-01/D-03).
+        let params = GitOpsParams {
+            action: "log".to_string(),
+            rev: Some("v0.6.0".to_string()),
+            format: Some("oneline".to_string()),
+            max_count: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            system_structured_args("log", &params).unwrap(),
+            vec!["--oneline", "-n", "3", "v0.6.0"]
+        );
+        // log default format is oneline on both engines (D-03 side note).
+        let params = GitOpsParams {
+            action: "log".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            system_structured_args("log", &params).unwrap(),
+            vec!["--oneline", "-n", "50"]
+        );
+
+        // show: rev + stat (stat drops -U, see the diff arm) + context_lines.
+        let params = GitOpsParams {
+            action: "show".to_string(),
+            rev: Some("96410eb".to_string()),
+            stat: Some(true),
+            context_lines: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            system_structured_args("show", &params).unwrap(),
+            vec!["--stat", "96410eb"]
+        );
+        let params = GitOpsParams {
+            action: "show".to_string(),
+            rev: Some("96410eb".to_string()),
+            context_lines: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            system_structured_args("show", &params).unwrap(),
+            vec!["-U1", "96410eb"]
+        );
+
+        // diff: cached + stat + context clamp + rev (D-02/D-03).
+        let params = GitOpsParams {
+            action: "diff".to_string(),
+            cached: Some(true),
+            context_lines: Some(99),
+            rev: Some("HEAD~1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            system_structured_args("diff", &params).unwrap(),
+            vec!["--cached", "-U20", "HEAD~1"]
+        );
+        // context_lines below the documented floor clamps to 1.
+        let params = GitOpsParams {
+            action: "diff".to_string(),
+            context_lines: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(system_structured_args("diff", &params).unwrap(), vec!["-U1"]);
+
+        // status: porcelain mapping (D-03).
+        let params = GitOpsParams {
+            action: "status".to_string(),
+            format: Some("porcelain".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            system_structured_args("status", &params).unwrap(),
+            vec!["--porcelain"]
+        );
+        let params = GitOpsParams {
+            action: "status".to_string(),
+            format: Some("default".to_string()),
+            ..Default::default()
+        };
+        assert!(system_structured_args("status", &params).unwrap().is_empty());
+
+        // branch: all=false drops -a.
+        let params = GitOpsParams {
+            action: "branch".to_string(),
+            all: Some(false),
+            ..Default::default()
+        };
+        assert!(system_structured_args("branch", &params).unwrap().is_empty());
+
+        // Invalid values are explicit errors, never ignored.
+        for (action, params) in [
+            (
+                "status",
+                GitOpsParams {
+                    action: "status".to_string(),
+                    format: Some("bogus".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "log",
+                GitOpsParams {
+                    action: "log".to_string(),
+                    format: Some("bogus".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let err = system_structured_args(action, &params).unwrap_err();
+            assert!(err.contains("Invalid format"), "{}", err);
+        }
+    }
+
+    /// D-01: revision tokens that could act as CLI options are rejected before
+    /// they reach the git process (option injection), and normal refs pass.
+    #[test]
+    fn d01_rev_token_validation() {
+        for ok in ["HEAD", "v0.6.0", "deadbeef", "HEAD~1", "main@{2}", "refs/heads/x"] {
+            assert!(validate_rev_token(ok).is_ok(), "{}", ok);
+        }
+        for bad in ["", "-p", "--output=x", "HEAD 1", "HEAD\n1", "a\tb"] {
+            let err = validate_rev_token(bad).unwrap_err();
+            assert!(err.contains("Invalid revision"), "{} -> {}", bad, err);
+        }
+        let params = GitOpsParams {
+            action: "log".to_string(),
+            rev: Some("-p".to_string()),
+            ..Default::default()
+        };
+        assert!(system_structured_args("log", &params).is_err());
+    }
+
+    /// D-01/D-02/D-03/D-06 end-to-end on the **system** engine (skipped when the
+    /// machine has no system git): rev filters the history, cached switches to
+    /// the staged diff, format/stat/context_lines/max_chars are honoured, and a
+    /// missing path filter is an explicit error.
+    #[tokio::test]
+    async fn d01_d02_d03_d06_system_engine_end_to_end() {
+        if !system_git_available() {
+            eprintln!("skipping: no system git on this machine");
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let repo_path = temp.path().to_string_lossy().to_string();
+        init_git_repo(temp.path());
+
+        // Commit 1 (tagged), commit 2 so HEAD differs from the tag, then one
+        // staged change (file_a) and one unstaged change (file_b).
+        std::fs::write(temp.path().join("file_a.txt"), "alpha\n").unwrap();
+        std::fs::write(temp.path().join("file_b.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        run_git(temp.path(), &["add", "."]);
+        run_git(temp.path(), &["commit", "-m", "first"]);
+        run_git(temp.path(), &["tag", "v0.0.1"]);
+
+        std::fs::write(temp.path().join("file_b.txt"), "one\ntwo\nSECOND\nfour\nfive\n").unwrap();
+        run_git(temp.path(), &["add", "file_b.txt"]);
+        run_git(temp.path(), &["commit", "-m", "second"]);
+
+        std::fs::write(temp.path().join("file_a.txt"), "beta\n").unwrap();
+        run_git(temp.path(), &["add", "file_a.txt"]);
+        std::fs::write(temp.path().join("file_b.txt"), "one\ntwo\nTHIRD\nfour\nfive\n").unwrap();
+
+        let run = |action: &str, extra: GitOpsParams| {
+            let mut params = extra;
+            params.action = action.to_string();
+            params.repo_path = Some(repo_path.clone());
+            params.engine = Some("system".to_string());
+            params
+        };
+        let temp_path = temp.path().to_path_buf();
+        let call = |params: GitOpsParams| {
+            let temp_path = temp_path.clone();
+            async move {
+                match git_ops(Parameters(params), &temp_path, GitGates::default()).await {
+                    Ok(result) => Ok(result.content[0].as_text().unwrap().text.clone()),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+
+        // D-01: rev=v0.0.1 must return the tagged commit, not HEAD.
+        let tagged_sha = run_git(temp.path(), &["rev-parse", "v0.0.1"]);
+        let head_sha = run_git(temp.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(tagged_sha.trim(), head_sha.trim());
+        let log = call(run(
+            "log",
+            GitOpsParams {
+                rev: Some("v0.0.1".to_string()),
+                max_count: Some(1),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("system log with rev");
+        assert!(
+            log.contains(&tagged_sha.trim()[..7]),
+            "rev ignored? got: {}",
+            log
+        );
+        assert!(!log.contains(&head_sha.trim()[..7]), "got: {}", log);
+        // An unknown rev is an explicit error instead of a silent HEAD answer.
+        let err = call(run(
+            "log",
+            GitOpsParams {
+                rev: Some("deadbeefdeadbeef".to_string()),
+                max_count: Some(1),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("unknown rev must fail");
+        assert!(
+            err.contains("Git command failed") || err.contains("unknown revision"),
+            "{}",
+            err
+        );
+
+        // D-02: cached=true returns the staged diff (file_a), the default the
+        // worktree diff (file_b) — matching the documented HEAD↔worktree default.
+        let cached = call(run(
+            "diff",
+            GitOpsParams {
+                cached: Some(true),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("cached diff");
+        assert!(cached.contains("file_a.txt"), "{}", cached);
+        assert!(!cached.contains("file_b.txt"), "{}", cached);
+
+        let worktree = call(run("diff", GitOpsParams::default()))
+            .await
+            .expect("diff");
+        assert!(worktree.contains("file_b.txt"), "{}", worktree);
+        assert!(
+            worktree.contains("file_a.txt"),
+            "default diff must be HEAD↔worktree (staged change included): {}",
+            worktree
+        );
+
+        // D-03: status porcelain, log format, diff stat + context_lines, max_chars.
+        let porcelain = call(run(
+            "status",
+            GitOpsParams {
+                format: Some("porcelain".to_string()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("porcelain status");
+        assert!(porcelain.contains("M  file_a.txt"), "{}", porcelain);
+        assert!(porcelain.contains(" M file_b.txt"), "{}", porcelain);
+
+        let stat = call(run(
+            "diff",
+            GitOpsParams {
+                stat: Some(true),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("stat diff");
+        assert!(
+            stat.contains("file_a.txt") || stat.contains("file_b.txt"),
+            "{}",
+            stat
+        );
+        assert!(!stat.contains("@@"), "stat must not be a patch: {}", stat);
+        assert!(
+            stat.contains("insertion") || stat.contains("changed"),
+            "{}",
+            stat
+        );
+
+        let u1 = call(run(
+            "diff",
+            GitOpsParams {
+                context_lines: Some(1),
+                path: Some("file_b.txt".to_string()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("U1 diff");
+        assert!(u1.contains("@@ -2,3 +2,3 @@"), "{}", u1);
+
+        let truncated = call(run(
+            "diff",
+            GitOpsParams {
+                max_chars: Some(80),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("truncated diff");
+        assert!(
+            truncated.contains("[... Output truncated at 80 characters (max_chars) ...]"),
+            "{}",
+            truncated
+        );
+
+        // D-06: a missing path filter is an explicit error, an existing path is not.
+        let err = call(run(
+            "diff",
+            GitOpsParams {
+                path: Some("no-such-file.txt".to_string()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("missing path must fail");
+        assert!(err.contains("does not exist in the repository"), "{}", err);
+        let ok = call(run(
+            "diff",
+            GitOpsParams {
+                path: Some("file_b.txt".to_string()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("existing path");
+        assert!(ok.contains("file_b.txt"), "{}", ok);
+    }
+
+    /// Run a git CLI command in `dir`, returning stdout (test helper).
+    fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = StdCommand::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git command failed to start");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
     }
 }

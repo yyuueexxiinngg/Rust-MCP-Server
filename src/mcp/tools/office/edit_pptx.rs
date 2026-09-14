@@ -1,11 +1,68 @@
 use crate::mcp::tools::edit::FileEditResult;
 use crate::mcp::tools::office::{
-    pptx_content, pptx_package, target_name, BackgroundSpec, FormatTarget, OfficeParams,
-    ParagraphFormatSpec, TextFormatSpec,
+    docx_content::TableOptions, pptx_content, pptx_package, target_name, BackgroundSpec,
+    FormatTarget, OfficeParams, ParagraphFormatSpec, Placement, TextFormatSpec,
 };
 use crate::tool_err;
 use crate::utils::file_utils::{ensure_path_within_working_dir, strip_unc_prefix};
 use std::path::Path;
+
+/// DrawingML EMU per inch.
+const EMU_PER_INCH: f64 = 914_400.0;
+/// Current fixed geometry of `insert_image` (EMU): off x, off y, ext cx, ext cy.
+const IMAGE_DEFAULT_GEOMETRY: (u32, u32, u32, u32) = (1_000_000, 1_000_000, 5_000_000, 3_000_000);
+/// Fixed `insert_table` origin (EMU); the default height is per-row.
+const TABLE_DEFAULT_LEFT_TOP: (u32, u32) = (1_000_000, 1_000_000);
+/// Fixed `insert_table` width and per-row height (EMU).
+const TABLE_DEFAULT_WIDTH: u32 = 5_000_000;
+const TABLE_DEFAULT_ROW_HEIGHT: u32 = 400_000;
+
+/// Converts one optional `placement` side to EMU. Sides that are not given
+/// keep the operation's current default, so a call without `placement`
+/// reproduces the former geometry byte for byte.
+fn placement_emu(
+    value: Option<f64>,
+    default: u32,
+    field: &str,
+    allow_zero: bool,
+) -> Result<u32, String> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let lower = if allow_zero { 0.0 } else { f64::EPSILON };
+    if !value.is_finite() || value < lower || value > 100.0 {
+        return Err(format!(
+            "invalid placement.{field} {value}: use a value between {} and 100 inches.",
+            if allow_zero { "0" } else { "0 (exclusive)" }
+        ));
+    }
+    Ok((value * EMU_PER_INCH).round() as u32)
+}
+
+/// Resolves a `placement` against the operation's default geometry (inches →
+/// EMU).
+fn resolve_placement(
+    placement: Option<&Placement>,
+    defaults: (u32, u32, u32, u32),
+) -> Result<(u32, u32, u32, u32), String> {
+    let (default_left, default_top, default_width, default_height) = defaults;
+    Ok((
+        placement_emu(placement.and_then(|p| p.left), default_left, "left", true)?,
+        placement_emu(placement.and_then(|p| p.top), default_top, "top", true)?,
+        placement_emu(
+            placement.and_then(|p| p.width),
+            default_width,
+            "width",
+            false,
+        )?,
+        placement_emu(
+            placement.and_then(|p| p.height),
+            default_height,
+            "height",
+            false,
+        )?,
+    ))
+}
 
 // ---- PPTX string replace ----
 
@@ -25,11 +82,14 @@ use std::path::Path;
 ///
 /// Returns the summary message, the total replacement count and one preview
 /// line per scanned slide.
+/// D10: `occurrence` is 1 = replace the first match (the default) and 0 =
+/// replace every match; the walk stops once the request is satisfied.
 pub(crate) fn edit_pptx_replace_text(
     path: &Path,
     old_str: &str,
     new_str: &str,
     slide_index: Option<usize>,
+    occurrence: usize,
 ) -> Result<(String, usize, Vec<String>), String> {
     let mut package = open_pptx(path)?;
     let slide_count = count_slides(&package);
@@ -51,14 +111,18 @@ pub(crate) fn edit_pptx_replace_text(
     let mut replaced_count: usize = 0;
     let mut preview = Vec::with_capacity(targets.len());
     let mut modified = false;
+    let mut budget: ReplaceBudget = (occurrence != 0).then_some(occurrence);
 
     for slide_idx in targets {
+        if budget == Some(0) {
+            break;
+        }
         let original_xml = get_slide_xml(&package, slide_idx)?;
         let mut root = ppt_rs::oxml::xmlchemy::XmlParser::parse_str(&original_xml)
             .map_err(|e| tool_err!("parse slide XML", e))?;
 
         let mut slide_replacements: usize = 0;
-        replace_text_in_element(&mut root, old_str, new_str, &mut slide_replacements);
+        replace_text_in_element(&mut root, old_str, new_str, &mut slide_replacements, &mut budget);
         if slide_replacements > 0 {
             let new_xml = serialize_slide_xml(&root, &original_xml);
             set_slide_xml(&mut package, slide_idx, new_xml);
@@ -176,6 +240,7 @@ pub(crate) fn edit_pptx_complex(
         "add_slide" => edit_pptx_add_slide(path, &display_path, op, working_dir),
         "move_slide" => edit_pptx_move_slide(path, &display_path, op),
         "set_notes" => edit_pptx_set_notes(path, &display_path, op),
+        "set_chart_data" => edit_pptx_set_chart_data(path, &display_path, op),
         _ => pptx_error(
             &display_path,
             mode,
@@ -204,6 +269,8 @@ fn edit_pptx_add_slide(
             .elements
             .as_deref()
             .filter(|elements| !elements.is_empty()),
+        title: op.title.as_deref(),
+        content: op.content.as_deref(),
         source_slide_index: op.source_slide_index,
         notes: op.notes.as_deref(),
     };
@@ -363,6 +430,147 @@ fn edit_pptx_set_notes(path: &Path, display_path: &str, op: &OfficeParams) -> Fi
         }
         Err(e) => pptx_error(display_path, "set_notes", &e),
     }
+}
+
+/// `operation="set_chart_data"` (r6-office-56, F-O7): replaces the data of the
+/// chart addressed by `slide_index` + `shape_index` (the shape enumeration
+/// `read_mode=outline` reports).
+///
+/// The chart part and its embedded workbook are the only parts rewritten; the
+/// structural checks (family, series count, data point count) run before
+/// anything is saved, so a rejected call leaves the file untouched.
+fn edit_pptx_set_chart_data(path: &Path, display_path: &str, op: &OfficeParams) -> FileEditResult {
+    let Some(spec) = op.chart_data.as_ref() else {
+        return pptx_error(
+            display_path,
+            "set_chart_data",
+            "chart_data{categories, series} is required for set_chart_data",
+        );
+    };
+    let Some(slide_index) = op.slide_index else {
+        return pptx_error(
+            display_path,
+            "set_chart_data",
+            "slide_index is required for set_chart_data",
+        );
+    };
+    let Some(shape_index) = op.shape_index else {
+        return pptx_error(
+            display_path,
+            "set_chart_data",
+            "shape_index is required for set_chart_data (the chart's shape index, the same order read_mode=outline reports)",
+        );
+    };
+
+    let mut package = match open_pptx(path) {
+        Ok(package) => package,
+        Err(e) => return pptx_error(display_path, "set_chart_data", &e),
+    };
+    let slide_count = count_slides(&package);
+    if slide_index >= slide_count {
+        return pptx_error(
+            display_path,
+            "set_chart_data",
+            &format!(
+                "slide_index {} out of range (0-{})",
+                slide_index,
+                slide_count.saturating_sub(1)
+            ),
+        );
+    }
+
+    let update = (|| -> Result<pptx_content::ChartDataUpdate, String> {
+        let slide_part = slide_part_path(&package, slide_index);
+        let xml = get_slide_xml(&package, slide_index)?;
+        let root = ppt_rs::oxml::xmlchemy::XmlParser::parse_str(&xml)
+            .map_err(|e| tool_err!("parse slide XML", e))?;
+        let chart_part = chart_part_of_shape(&package, &slide_part, &root, shape_index)?;
+        pptx_content::update_chart_data(&mut package, &chart_part, spec)
+    })();
+    let update = match update {
+        Ok(update) => update,
+        Err(e) => return pptx_error(display_path, "set_chart_data", &e),
+    };
+
+    if let Err(e) = save_pptx(&package, path) {
+        return pptx_error(display_path, "set_chart_data", &e);
+    }
+
+    FileEditResult {
+        file: display_path.to_string(),
+        success: true,
+        error: None,
+        mode: Some("set_chart_data".to_string()),
+        replacements: Some(0),
+        lines: None,
+        inserted_lines: None,
+        deleted_lines: None,
+        preview: Some(vec![format!(
+            "Updated {} series x {} point(s) of the chart at slide {} shape {} ({} + {}).",
+            update.series,
+            update.points,
+            slide_index,
+            shape_index,
+            update.chart_part,
+            update.workbook_part
+        )]),
+        total_lines: None,
+        created: Some(false),
+    }
+}
+
+/// Chart part addressed by `shape_index` on one slide: the shape holds a
+/// `c:chart` whose `r:id` resolves through the slide's relationship table.
+fn chart_part_of_shape(
+    package: &ppt_rs::opc::Package,
+    slide_part: &str,
+    root: &ppt_rs::oxml::xmlchemy::XmlElement,
+    shape_index: usize,
+) -> Result<String, String> {
+    let nodes = pptx_content::shape_nodes(root)?;
+    let count = nodes.len();
+    let node = nodes.get(shape_index).ok_or_else(|| {
+        format!("the slide has {count} shape(s); there is no shape at shape_index {shape_index}")
+    })?;
+    let rel_id = node
+        .find_descendant("chart")
+        .and_then(|chart| chart.attr("r:id"))
+        .ok_or_else(|| {
+            format!(
+                "shape[{shape_index}] is a '{}' node, not a chart: it holds no c:chart reference (chart frames are the graphicFrame shapes read_mode=outline lists).",
+                node.local_name
+            )
+        })?;
+    let rels_part = pptx_package::rels_path_for_part(slide_part);
+    let rels = package.get_part_string(&rels_part).ok_or_else(|| {
+        format!("the slide part '{slide_part}' has no relationship table ('{rels_part}')")
+    })?;
+    for relationship in pptx_package::relationships(&rels) {
+        if relationship.id != rel_id {
+            continue;
+        }
+        if !relationship.rel_type.ends_with("/chart") {
+            return Err(format!(
+                "shape[{shape_index}] references '{rel_id}' ({}) which is not a chart relationship",
+                relationship.target
+            ));
+        }
+        let Some(target) = pptx_package::resolve_target(slide_part, &relationship.target) else {
+            return Err(format!(
+                "shape[{shape_index}] references the chart target '{}' which cannot be resolved",
+                relationship.target
+            ));
+        };
+        if !package.has_part(&target) {
+            return Err(format!(
+                "the chart part '{target}' referenced by shape[{shape_index}] is missing from the package"
+            ));
+        }
+        return Ok(target);
+    }
+    Err(format!(
+        "shape[{shape_index}] references the relationship '{rel_id}' which is missing from '{rels_part}'"
+    ))
 }
 
 fn pptx_error(display_path: &str, mode: &str, err: &str) -> FileEditResult {
@@ -537,7 +745,7 @@ pub(crate) fn save_pptx(package: &ppt_rs::opc::Package, path: &Path) -> Result<(
     package
         .save(&temp_path)
         .map_err(|e| tool_err!("save PPTX", e))?;
-    std::fs::rename(&temp_path, path).map_err(|e| tool_err!("rename temp file", e))
+    std::fs::rename(&temp_path, path).map_err(|e| super::save_failure(path, &e))
 }
 
 /// Page count of the deck: the `p:sldIdLst` length when the page list resolves
@@ -608,16 +816,23 @@ fn edit_pptx_replace(path: &Path, display_path: &str, op: &OfficeParams) -> File
     // F-P8: `shape_index` scopes the replacement to the addressed shape (the
     // find_text needle still applies inside it).
     let mut replaced_count = 0;
+    let mut budget: ReplaceBudget = None;
     match op.shape_index {
         Some(shape_index) => {
             let shape = match pptx_content::shape_node_mut(&mut root, shape_index) {
                 Ok(shape) => shape,
                 Err(e) => return pptx_error(display_path, "office_replace", &e),
             };
-            replace_text_in_element(shape, find_text, new_text, &mut replaced_count);
+            replace_text_in_element(shape, find_text, new_text, &mut replaced_count, &mut budget);
         }
         None => {
-            replace_text_in_element(&mut root, find_text, new_text, &mut replaced_count);
+            replace_text_in_element(
+                &mut root,
+                find_text,
+                new_text,
+                &mut replaced_count,
+                &mut budget,
+            );
         }
     }
 
@@ -667,19 +882,42 @@ fn edit_pptx_replace(path: &Path, display_path: &str, op: &OfficeParams) -> File
     }
 }
 
+/// Remaining replacements: `None` = unlimited (occurrence 0).
+type ReplaceBudget = Option<usize>;
+
 fn replace_text_in_element(
     elem: &mut ppt_rs::oxml::xmlchemy::XmlElement,
     find: &str,
     replace: &str,
     count: &mut usize,
+    budget: &mut ReplaceBudget,
 ) {
+    if *budget == Some(0) {
+        return;
+    }
     if elem.local_name == "t" && elem.text.contains(find) {
-        let occurrences = elem.text.matches(find).count();
-        elem.text = elem.text.replace(find, replace);
-        *count += occurrences;
+        let hits = elem.text.matches(find).count();
+        let allowed = match budget {
+            None => hits,
+            Some(remaining) => hits.min(*remaining),
+        };
+        if allowed > 0 {
+            if allowed == hits {
+                elem.text = elem.text.replace(find, replace);
+            } else {
+                elem.text = elem.text.replacen(find, replace, allowed);
+            }
+            if let Some(remaining) = budget.as_mut() {
+                *remaining -= allowed;
+            }
+            *count += allowed;
+        }
     }
     for child in &mut elem.children {
-        replace_text_in_element(child, find, replace, count);
+        if *budget == Some(0) {
+            break;
+        }
+        replace_text_in_element(child, find, replace, count, budget);
     }
 }
 
@@ -705,16 +943,136 @@ fn edit_pptx_delete(path: &Path, display_path: &str, op: &OfficeParams) -> FileE
             return edit_pptx_delete_shape(path, display_path, op, find_text);
         }
     }
+    // D21: `element_type` (and `table_index`) select a shape on the slide.
+    // Both used to be ignored here, so `delete slide_index=3
+    // element_type=table` removed the whole slide — far beyond the request.
+    // Deleting a page is `delete_slide` (or `delete` with only slide_index).
+    if op.element_type.is_some() || op.table_index.is_some() {
+        return edit_pptx_delete_shape_by_type(path, display_path, op);
+    }
     let slide_idx =
         match op.slide_index {
             Some(i) => i,
             None => return pptx_error(
                 display_path,
                 "office_delete",
-                "Either find_text, shape_index or slide_index is required for office_delete mode",
+                "Either find_text, shape_index, element_type, table_index or slide_index is required for office_delete mode",
             ),
         };
     edit_pptx_delete_slide(path, display_path, slide_idx)
+}
+
+/// `delete` with `element_type`/`table_index` (D21): removes the addressed
+/// shape of the slide and never the slide itself.
+fn edit_pptx_delete_shape_by_type(
+    path: &Path,
+    display_path: &str,
+    op: &OfficeParams,
+) -> FileEditResult {
+    const MODE: &str = "office_delete";
+    if op.table_index.is_some() && op.element_type.as_deref().is_some_and(|t| t != "table") {
+        return pptx_error(
+            display_path,
+            MODE,
+            "'table_index' addresses a table: pair it with element_type=\"table\" (or drop element_type).",
+        );
+    }
+    let slide_idx = op.slide_index.unwrap_or(0);
+    let (mut package, mut root, original_xml) =
+        match open_slide_xml(path, display_path, MODE, slide_idx) {
+            Ok(parts) => parts,
+            Err(result) => return *result,
+        };
+    let element_type = op.element_type.as_deref().unwrap_or("table");
+    let (target, label) = match element_type {
+        "table" => {
+            let table_index = op.table_index.unwrap_or(0);
+            match pptx_content::table_shape_index(&root, table_index) {
+                Ok(Some(index)) => (index, format!("table {table_index}")),
+                Ok(None) => {
+                    return pptx_error(
+                        display_path,
+                        MODE,
+                        &format!(
+                            "no table found on slide {}: the slide has {} shape(s) and none of them carries a table.",
+                            slide_idx,
+                            pptx_content::shape_node_count(&root).unwrap_or(0)
+                        ),
+                    )
+                }
+                Err(e) => return pptx_error(display_path, MODE, &e),
+            }
+        }
+        "image" => match pptx_content::first_picture_shape_index(&root) {
+            Ok(Some(index)) => (index, "picture".to_string()),
+            Ok(None) => {
+                return pptx_error(
+                    display_path,
+                    MODE,
+                    &format!("no picture found on slide {}.", slide_idx),
+                )
+            }
+            Err(e) => return pptx_error(display_path, MODE, &e),
+        },
+        "any" | "shape" => match pptx_content::first_sp_shape_index(&root) {
+            Ok(Some(index)) => (index, "shape".to_string()),
+            Ok(None) => {
+                return pptx_error(
+                    display_path,
+                    MODE,
+                    &format!("no shape node found on slide {}.", slide_idx),
+                )
+            }
+            Err(e) => return pptx_error(display_path, MODE, &e),
+        },
+        other => {
+            return pptx_error(
+                display_path,
+                MODE,
+                &format!(
+                    "element_type \"{}\" is not supported for PPTX delete: use table | image | shape | any (or shape_index for one exact node, or delete_slide/slide_index for a whole page).",
+                    other
+                ),
+            )
+        }
+    };
+    let name = match pptx_content::remove_shape_at(&mut root, target) {
+        Ok(name) => name,
+        Err(e) => return pptx_error(display_path, MODE, &e),
+    };
+    if let Err(result) = commit_slide_xml(
+        &mut package,
+        slide_idx,
+        &root,
+        &original_xml,
+        path,
+        display_path,
+        MODE,
+    ) {
+        return *result;
+    }
+    FileEditResult {
+        file: display_path.to_string(),
+        success: true,
+        error: None,
+        mode: Some(MODE.to_string()),
+        replacements: Some(0),
+        lines: None,
+        inserted_lines: None,
+        deleted_lines: Some(1),
+        preview: Some(vec![format!(
+            "Deleted {}{} from slide {} (the slide itself is unchanged).",
+            label,
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(" (shape '{}')", name)
+            },
+            slide_idx
+        )]),
+        total_lines: None,
+        created: Some(false),
+    }
 }
 
 /// `delete` with `shape_index` (F-P8): removes the addressed shape node.
@@ -915,8 +1273,11 @@ fn edit_pptx_insert(path: &Path, display_path: &str, op: &OfficeParams) -> FileE
             )
         }
     };
-    let slide_idx = op.slide_index.unwrap_or(0);
     let location = op.location.as_deref().unwrap_or("after");
+    if location == "placeholder" {
+        return insert_pptx_placeholder(path, display_path, op, text);
+    }
+    let slide_idx = op.slide_index.unwrap_or(0);
     let find_text = op.find_text.as_deref().unwrap_or("");
 
     let mut package = match open_pptx(path) {
@@ -991,6 +1352,309 @@ fn edit_pptx_insert(path: &Path, display_path: &str, op: &OfficeParams) -> FileE
         preview: Some(vec![format!("Inserted text into slide {}.", slide_idx)]),
         total_lines: None,
         created: Some(false),
+    }
+}
+
+/// `location="placeholder"` (r6-office-56, F-O14): writes `element_type`'s
+/// `p:ph` placeholder body of the addressed page instead of adding a new text
+/// box. Decks built by other tools carry the usual title/body placeholders;
+/// this tool's own pages use plain text boxes.
+fn insert_pptx_placeholder(
+    path: &Path,
+    display_path: &str,
+    op: &OfficeParams,
+    text: &str,
+) -> FileEditResult {
+    let Some(selector) =
+        crate::mcp::tools::office::docx_content::non_empty(op.element_type.as_deref())
+    else {
+        return pptx_error(
+            display_path,
+            "office_insert",
+            "element_type is required for location=\"placeholder\": pass a placeholder type (title | body | ctrTitle | subTitle | obj | …) or idx=<n>.",
+        );
+    };
+    if let Some(find_text) =
+        crate::mcp::tools::office::docx_content::non_empty(op.find_text.as_deref())
+    {
+        return pptx_error(
+            display_path,
+            "office_insert",
+            &format!(
+                "find_text ('{find_text}') is not used with location=\"placeholder\": the placeholder is addressed by element_type."
+            ),
+        );
+    }
+    if let Some(shape_index) = op.shape_index {
+        return pptx_error(
+            display_path,
+            "office_insert",
+            &format!(
+                "shape_index ({shape_index}) is not used with location=\"placeholder\": the placeholder is addressed by element_type."
+            ),
+        );
+    }
+    let slide_idx = op.slide_index.unwrap_or(0);
+    let mut package = match open_pptx(path) {
+        Ok(package) => package,
+        Err(e) => return pptx_error(display_path, "office_insert", &e),
+    };
+    let slide_count = count_slides(&package);
+    if slide_idx >= slide_count {
+        return pptx_error(
+            display_path,
+            "office_insert",
+            &format!(
+                "slide_index {} out of range (0-{})",
+                slide_idx,
+                slide_count.saturating_sub(1)
+            ),
+        );
+    }
+    let original_xml = match get_slide_xml(&package, slide_idx) {
+        Ok(xml) => xml,
+        Err(e) => return pptx_error(display_path, "office_insert", &e),
+    };
+    let mut root = match ppt_rs::oxml::xmlchemy::XmlParser::parse_str(&original_xml) {
+        Ok(root) => root,
+        Err(e) => {
+            return pptx_error(
+                display_path,
+                "office_insert",
+                &tool_err!("parse slide XML", e),
+            )
+        }
+    };
+    let filled = match fill_placeholder(&mut root, selector, text) {
+        Ok(filled) => filled,
+        Err(e) => return pptx_error(display_path, "office_insert", &e),
+    };
+
+    let new_xml = serialize_slide_xml(&root, &original_xml);
+    set_slide_xml(&mut package, slide_idx, new_xml);
+    if let Err(e) = save_pptx(&package, path) {
+        return pptx_error(display_path, "office_insert", &e);
+    }
+
+    FileEditResult {
+        file: display_path.to_string(),
+        success: true,
+        error: None,
+        mode: Some("office_insert".to_string()),
+        replacements: Some(0),
+        lines: None,
+        inserted_lines: Some(text.lines().count().max(1)),
+        deleted_lines: None,
+        preview: Some(vec![format!(
+            "Filled the {filled} placeholder on slide {}.",
+            slide_idx
+        )]),
+        total_lines: None,
+        created: Some(false),
+    }
+}
+
+/// A `p:ph` selector: a placeholder type name (`title`, `body`, …) or an
+/// explicit `idx=<n>` (a bare number is read as an index).
+enum PlaceholderSelector {
+    Type(String),
+    Idx(usize),
+}
+
+/// Parses `element_type` of `location="placeholder"`: `idx=<n>`, `type=<name>`
+/// or a bare `<name>`/`<n>`.
+fn parse_placeholder_selector(value: &str) -> PlaceholderSelector {
+    let key = value.trim().to_ascii_lowercase();
+    if let Some(index) = key.strip_prefix("idx=") {
+        if let Ok(index) = index.trim().parse::<usize>() {
+            return PlaceholderSelector::Idx(index);
+        }
+    }
+    if let Some(name) = key.strip_prefix("type=") {
+        return PlaceholderSelector::Type(name.trim().to_string());
+    }
+    match key.parse::<usize>() {
+        Ok(index) => PlaceholderSelector::Idx(index),
+        Err(_) => PlaceholderSelector::Type(key),
+    }
+}
+
+/// Writes `text` into the addressed `p:ph` placeholder of the slide (F-O14).
+///
+/// The placeholder is located by its `p:ph@type` (an absent type is `obj`, the
+/// OOXML default) or its `p:ph@idx`, over the same shape enumeration
+/// `read_mode=outline` reports. The body keeps the placeholder's own first
+/// paragraph as a template, so its font survives; a missing placeholder fails
+/// with the list of available types.
+fn fill_placeholder(
+    root: &mut ppt_rs::oxml::xmlchemy::XmlElement,
+    selector: &str,
+    text: &str,
+) -> Result<String, String> {
+    let selector = parse_placeholder_selector(selector);
+    let nodes = pptx_content::shape_nodes(root)?;
+    let mut available: Vec<String> = Vec::new();
+    let mut target: Option<(usize, String)> = None;
+    for (index, node) in nodes.iter().enumerate() {
+        let Some(placeholder) = node.find_descendant("nvPr").and_then(|nv| nv.find("ph")) else {
+            continue;
+        };
+        let kind = placeholder
+            .attr("type")
+            .map(str::to_string)
+            .unwrap_or_else(|| "obj".to_string());
+        let idx = placeholder
+            .attr("idx")
+            .and_then(|value| value.parse::<usize>().ok());
+        available.push(format!(
+            "type={kind} idx={}",
+            idx.map(|value| value.to_string())
+                .unwrap_or_else(|| "(none)".to_string())
+        ));
+        let matched = match &selector {
+            PlaceholderSelector::Idx(wanted) => idx == Some(*wanted),
+            PlaceholderSelector::Type(wanted) => kind.eq_ignore_ascii_case(wanted),
+        };
+        if matched && target.is_none() {
+            target = Some((
+                index,
+                format!(
+                    "type={kind} idx={}",
+                    idx.map(|value| value.to_string())
+                        .unwrap_or_else(|| "(none)".to_string())
+                ),
+            ));
+        }
+    }
+    let Some((target, label)) = target else {
+        let wanted = match &selector {
+            PlaceholderSelector::Idx(index) => format!("idx={index}"),
+            PlaceholderSelector::Type(kind) => format!("type={kind}"),
+        };
+        let available = if available.is_empty() {
+            "the slide has no p:ph placeholder".to_string()
+        } else {
+            format!("available: {}", available.join(" | "))
+        };
+        return Err(format!(
+            "no placeholder matches '{wanted}' on this slide; {available}."
+        ));
+    };
+
+    let sp_tree = pptx_content::slide_sp_tree_mut(root)?;
+    let position = sp_tree
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, child)| pptx_content::is_shape_node(child))
+        .nth(target)
+        .map(|(position, _)| position)
+        .ok_or_else(|| {
+            "the addressed placeholder shape is no longer in the shape tree".to_string()
+        })?;
+    write_placeholder_text(&mut sp_tree.children[position], text)?;
+    Ok(label)
+}
+
+/// Writes `text` into a shape's `p:txBody`, keeping the placeholder's first
+/// paragraph as a template (one paragraph per line).
+fn write_placeholder_text(
+    shape: &mut ppt_rs::oxml::xmlchemy::XmlElement,
+    text: &str,
+) -> Result<(), String> {
+    use ppt_rs::oxml::xmlchemy::XmlElement;
+
+    if !shape
+        .children
+        .iter()
+        .any(|child| child.local_name == "txBody")
+    {
+        let position = shape
+            .children
+            .iter()
+            .position(|child| child.local_name == "spPr")
+            .map(|position| position + 1)
+            .unwrap_or(shape.children.len());
+        let mut body = XmlElement::new("p:txBody");
+        let mut body_pr = XmlElement::new("a:bodyPr");
+        body_pr.set_attr("wrap", "square");
+        body_pr.set_attr("rtlCol", "0");
+        body.add_child(body_pr);
+        body.add_child(XmlElement::new("a:lstStyle"));
+        shape.children.insert(position, body);
+    }
+    let body = shape
+        .children
+        .iter_mut()
+        .find(|child| child.local_name == "txBody")
+        .ok_or_else(|| "the placeholder shape has no p:txBody".to_string())?;
+
+    let template = body
+        .children
+        .iter()
+        .find(|child| child.local_name == "p")
+        .cloned();
+    body.children.retain(|child| child.local_name != "p");
+    for line in text.split('\n') {
+        let mut paragraph = match template.clone() {
+            Some(template) => template,
+            None => {
+                let mut paragraph = XmlElement::new("a:p");
+                paragraph.add_child(XmlElement::new("a:r"));
+                paragraph
+            }
+        };
+        set_paragraph_text(&mut paragraph, line);
+        body.add_child(paragraph);
+    }
+    Ok(())
+}
+
+/// Sets the text of one `a:p`, keeping its first run (and that run's
+/// properties) and dropping every other run.
+fn set_paragraph_text(paragraph: &mut ppt_rs::oxml::xmlchemy::XmlElement, text: &str) {
+    use ppt_rs::oxml::xmlchemy::XmlElement;
+
+    let mut kept_run = false;
+    paragraph
+        .children
+        .retain(|child| match child.local_name.as_str() {
+            "r" => {
+                let keep = !kept_run;
+                kept_run = keep;
+                keep
+            }
+            "pPr" | "endParaRPr" => true,
+            _ => false,
+        });
+    if !kept_run {
+        // CT_TextParagraph order: `a:pPr` first, then the run, then
+        // `a:endParaRPr` (P2-2) — an external deck's empty placeholder
+        // paragraph often carries only those two.
+        let position = paragraph
+            .children
+            .iter()
+            .position(|child| child.local_name == "endParaRPr")
+            .unwrap_or(paragraph.children.len());
+        paragraph.children.insert(position, XmlElement::new("a:r"));
+    }
+    if let Some(run) = paragraph
+        .children
+        .iter_mut()
+        .find(|child| child.local_name == "r")
+    {
+        match run
+            .children
+            .iter_mut()
+            .find(|child| child.local_name == "t")
+        {
+            Some(content) => content.text = text.to_string(),
+            None => {
+                let mut content = XmlElement::new("a:t");
+                content.text = text.to_string();
+                run.add_child(content);
+            }
+        }
     }
 }
 
@@ -1206,6 +1870,21 @@ fn edit_pptx_format(path: &Path, display_path: &str, op: &OfficeParams) -> FileE
                 display_path,
                 mode,
                 "target=\"paragraph\" requires format_options.paragraph",
+            ),
+        },
+        FormatTarget::Table => match options.table.as_ref() {
+            Some(spec) => edit_pptx_format_table(
+                path,
+                display_path,
+                slide_idx,
+                op,
+                spec,
+                options.text.as_ref(),
+            ),
+            None => pptx_error(
+                display_path,
+                mode,
+                "target=\"table\" requires format_options.table",
             ),
         },
         FormatTarget::Background => {
@@ -1572,6 +2251,229 @@ fn edit_pptx_format_paragraph(
             locator_detail(locator),
             slide_idx,
             count
+        )]),
+        total_lines: None,
+        created: Some(false),
+    }
+}
+
+/// Parsed values of one PPTX table-formatting call (r6-office-23/F-O4b).
+struct PptxCellFormat {
+    header_fill: Option<String>,
+    cell_fill: Option<String>,
+    align: Option<&'static str>,
+    valign: Option<&'static str>,
+}
+
+impl PptxCellFormat {
+    /// Validates and normalizes the whitelisted table fields
+    /// (`header_fill | cell_fill | align | vertical_align`).
+    fn parse(spec: &TableOptions) -> Result<Self, String> {
+        let header_fill = match spec.header_fill.as_deref() {
+            Some(value) => Some(
+                pptx_content::normalize_color_plain(Some(value), "options.header_fill")?
+                    .unwrap_or_else(|| pptx_content::DEFAULT_HEADER_FILL.to_string()),
+            ),
+            None => None,
+        };
+        let cell_fill =
+            pptx_content::normalize_color_plain(spec.cell_fill.as_deref(), "options.cell_fill")?;
+        let align = match spec.align.as_deref() {
+            Some(value) => Some(pptx_content::parse_cell_align_plain(value)?.as_str()),
+            None => None,
+        };
+        let valign = match spec.vertical_align.as_deref() {
+            Some(value) => Some(pptx_content::parse_cell_valign_plain(value)?.as_str()),
+            None => None,
+        };
+        Ok(PptxCellFormat {
+            header_fill,
+            cell_fill,
+            align,
+            valign,
+        })
+    }
+}
+
+/// `target="table"` (r6-office-23/F-O4b): formats the addressed table of the
+/// page — the whole table, or the single cell selected by `row_index`/
+/// `col_index` (each defaults to 0 when only one is given). The table spec
+/// whitelist is `header_fill | cell_fill | align | vertical_align`; the
+/// optional `text` spec is applied to the runs of the addressed cells (R-15
+/// whitelist).
+fn edit_pptx_format_table(
+    path: &Path,
+    display_path: &str,
+    slide_idx: usize,
+    op: &OfficeParams,
+    spec: &TableOptions,
+    text_spec: Option<&TextFormatSpec>,
+) -> FileEditResult {
+    let mode = "office_format";
+    for (field, present) in [
+        ("style", spec.style.is_some()),
+        ("header", spec.header.is_some()),
+        ("border", spec.border.is_some()),
+        ("column_widths", spec.column_widths.is_some()),
+        ("cell_padding", spec.cell_padding.is_some()),
+        ("merge", spec.merge.is_some()),
+        ("alternating_rows", spec.alternating_rows.is_some()),
+        ("alternating_fill", spec.alternating_fill.is_some()),
+        ("layout", spec.layout.is_some()),
+        ("width", spec.width.is_some()),
+        ("cell_margins", spec.cell_margins.is_some()),
+    ] {
+        if present {
+            return pptx_error(
+                display_path,
+                mode,
+                &format!(
+                    "table options.{field} is not supported for PPTX table formatting; supported: header_fill | cell_fill | align | vertical_align."
+                ),
+            );
+        }
+    }
+    let refs = op
+        .format_options
+        .as_ref()
+        .and_then(|options| options.target_ref.as_ref());
+    let table_index = refs
+        .and_then(|refs| refs.table_index)
+        .or(op.table_index)
+        .unwrap_or(0);
+    let row = refs.and_then(|refs| refs.row_index).or(op.row_index);
+    let col = refs.and_then(|refs| refs.col_index).or(op.col_index);
+    let selected = row.is_some() || col.is_some();
+    if spec.cell_fill.is_some() && !selected {
+        return pptx_error(
+            display_path,
+            mode,
+            "table options.cell_fill addresses the selected cell(s): add row_index/col_index.",
+        );
+    }
+    // D17: in cell mode `header_fill` only ever reaches row 0, so a call that
+    // selects another row would drop it silently. Fail loudly instead.
+    if selected && spec.header_fill.is_some() && row.is_some() && row != Some(0) {
+        return pptx_error(
+            display_path,
+            mode,
+            "table options.header_fill applies to the header row (row 0) of the whole table: cell formatting (row_index/col_index) supports cell_fill | align | vertical_align.",
+        );
+    }
+    let format = match PptxCellFormat::parse(spec) {
+        Ok(format) => format,
+        Err(e) => return pptx_error(display_path, mode, &e),
+    };
+    let (header_fill, cell_fill, align, valign) = (
+        format.header_fill,
+        format.cell_fill,
+        format.align,
+        format.valign,
+    );
+
+    let (mut package, mut root, original_xml) =
+        match open_slide_xml(path, display_path, mode, slide_idx) {
+            Ok(parts) => parts,
+            Err(result) => return *result,
+        };
+    let table_frame = match pptx_content::table_graphic_frame_mut(&mut root, table_index) {
+        Ok(frame) => frame,
+        Err(e) => return pptx_error(display_path, mode, &e),
+    };
+    let table = match pptx_content::table_of_graphic_frame(table_frame) {
+        Ok(table) => table,
+        Err(e) => return pptx_error(display_path, mode, &e),
+    };
+    let target_row = row.unwrap_or(0);
+    let target_col = col.unwrap_or(0);
+    if selected {
+        // Bounds-check the selected cell before anything is mutated.
+        if let Err(e) = pptx_content::table_cell_mut(table, target_row, target_col) {
+            return pptx_error(display_path, mode, &e);
+        }
+    }
+
+    let mut touched = 0usize;
+    let mut failure: Option<String> = None;
+    for (row_index, tr) in table
+        .children
+        .iter_mut()
+        .filter(|child| child.local_name == "tr")
+        .enumerate()
+    {
+        let cells: Vec<&mut ppt_rs::oxml::xmlchemy::XmlElement> = tr
+            .children
+            .iter_mut()
+            .filter(|child| child.local_name == "tc")
+            .collect();
+        for (col_index, tc) in cells.into_iter().enumerate() {
+            let in_scope = !selected || (row_index == target_row && col_index == target_col);
+            if !in_scope {
+                continue;
+            }
+            if let Some(fill) = header_fill.as_deref() {
+                if row_index == 0 {
+                    pptx_content::set_cell_solid_fill(tc, fill);
+                }
+            }
+            if let Some(fill) = cell_fill.as_deref() {
+                pptx_content::set_cell_solid_fill(tc, fill);
+            }
+            if let Some(algn) = align {
+                let mut visit = |paragraph: &mut ppt_rs::oxml::xmlchemy::XmlElement| {
+                    pptx_content::set_paragraph_align(paragraph, algn);
+                    Ok(true)
+                };
+                if let Err(e) = for_each_paragraph(tc, &mut visit) {
+                    failure = Some(e);
+                    break;
+                }
+            }
+            if let Some(anchor) = valign {
+                pptx_content::set_cell_anchor(tc, anchor);
+            }
+            if let Some(text_spec) = text_spec {
+                let mut visit = |run: &mut ppt_rs::oxml::xmlchemy::XmlElement| {
+                    pptx_content::apply_text_spec_to_run(run, text_spec)?;
+                    Ok(true)
+                };
+                if let Err(e) = for_each_run(tc, &mut visit) {
+                    failure = Some(e);
+                    break;
+                }
+            }
+            touched += 1;
+        }
+        if failure.is_some() {
+            break;
+        }
+    }
+    if let Some(e) = failure {
+        return pptx_error(display_path, mode, &e);
+    }
+    if let Err(result) = commit_slide_xml(
+        &mut package,
+        slide_idx,
+        &root,
+        &original_xml,
+        path,
+        display_path,
+        mode,
+    ) {
+        return *result;
+    }
+    FileEditResult {
+        file: display_path.to_string(),
+        success: true,
+        error: None,
+        mode: Some(mode.to_string()),
+        replacements: Some(touched),
+        lines: None,
+        inserted_lines: None,
+        deleted_lines: None,
+        preview: Some(vec![format!(
+            "Applied table formatting to table {} of slide {} ({} cell(s)).",
+            table_index, slide_idx, touched
         )]),
         total_lines: None,
         created: Some(false),
@@ -1946,6 +2848,47 @@ fn edit_pptx_insert_table(path: &Path, display_path: &str, op: &OfficeParams) ->
     };
     let slide_idx = op.slide_index.unwrap_or(0);
 
+    // F-O3 validation order: parameters first, then the package is opened and
+    // the write is the last step. The table options are mapped by the same
+    // normalizer the `elements[].table` path uses, so the two surfaces cannot
+    // drift apart.
+    let rows = parse_markdown_table(markdown);
+    if rows.is_empty() {
+        return pptx_error(
+            display_path,
+            "office_insert_table",
+            "No valid table data found in markdown",
+        );
+    }
+    let table_options =
+        match pptx_content::plan_pptx_table_options(op.table_options.as_ref(), None, rows[0].len())
+        {
+            Ok(options) => options,
+            Err(e) => return pptx_error(display_path, "office_insert_table", &e),
+        };
+    let mut geometry = match resolve_placement(
+        op.placement.as_ref(),
+        (
+            TABLE_DEFAULT_LEFT_TOP.0,
+            TABLE_DEFAULT_LEFT_TOP.1,
+            TABLE_DEFAULT_WIDTH,
+            rows.len() as u32 * TABLE_DEFAULT_ROW_HEIGHT,
+        ),
+    ) {
+        Ok(geometry) => geometry,
+        Err(e) => return pptx_error(display_path, "office_insert_table", &e),
+    };
+    // P2-1 (Leader ruling): explicit `column_widths` also drive the frame
+    // width (`a:ext@cx` = Σ column widths), matching the `elements` path
+    // where the upstream builder derives the frame width from the columns.
+    // Without explicit widths the frame keeps the historical geometry
+    // (`placement.width` when given, otherwise the fixed default).
+    if let Some(widths) = table_options.column_widths.as_ref() {
+        geometry.2 = widths
+            .iter()
+            .fold(0u32, |sum, width| sum.saturating_add(*width));
+    }
+
     let mut package = match open_pptx(path) {
         Ok(p) => p,
         Err(e) => return pptx_error(display_path, "office_insert_table", &e),
@@ -1979,17 +2922,8 @@ fn edit_pptx_insert_table(path: &Path, display_path: &str, op: &OfficeParams) ->
         }
     };
 
-    let rows = parse_markdown_table(markdown);
-    if rows.is_empty() {
-        return pptx_error(
-            display_path,
-            "office_insert_table",
-            "No valid table data found in markdown",
-        );
-    }
-
     let shape_id = find_max_shape_id(&root);
-    let table_shape = create_table_element(&rows, shape_id);
+    let table_shape = create_table_element(&rows, shape_id, &table_options, geometry);
 
     if !insert_shape_at_end(&mut root, table_shape) {
         return pptx_error(
@@ -2043,14 +2977,21 @@ fn parse_markdown_table(markdown: &str) -> Vec<Vec<String>> {
     rows
 }
 
-fn create_table_element(rows: &[Vec<String>], shape_id: u32) -> ppt_rs::oxml::xmlchemy::XmlElement {
+fn create_table_element(
+    rows: &[Vec<String>],
+    shape_id: u32,
+    options: &pptx_content::PptxTableOptions,
+    geometry: (u32, u32, u32, u32),
+) -> ppt_rs::oxml::xmlchemy::XmlElement {
     use ppt_rs::oxml::xmlchemy::XmlElement;
+
     let col_count = rows.first().map(|r| r.len()).unwrap_or(0);
     let grid_w = if col_count > 0 {
         5000000u32 / col_count as u32
     } else {
         1000000
     };
+    let (off_x, off_y, ext_cx, ext_cy) = geometry;
 
     let mut graphic_frame = XmlElement::new("p:graphicFrame");
 
@@ -2069,12 +3010,12 @@ fn create_table_element(rows: &[Vec<String>], shape_id: u32) -> ppt_rs::oxml::xm
 
     let mut xfrm = XmlElement::new("p:xfrm");
     let mut off = XmlElement::new("a:off");
-    off.set_attr("x", "1000000");
-    off.set_attr("y", "1000000");
+    off.set_attr("x", &off_x.to_string());
+    off.set_attr("y", &off_y.to_string());
     xfrm.add_child(off);
     let mut ext = XmlElement::new("a:ext");
-    ext.set_attr("cx", "5000000");
-    ext.set_attr("cy", &format!("{}", rows.len() as u32 * 400000));
+    ext.set_attr("cx", &ext_cx.to_string());
+    ext.set_attr("cy", &ext_cy.to_string());
     xfrm.add_child(ext);
     graphic_frame.add_child(xfrm);
 
@@ -2095,33 +3036,52 @@ fn create_table_element(rows: &[Vec<String>], shape_id: u32) -> ppt_rs::oxml::xm
     tbl.add_child(tbl_pr);
 
     let mut tbl_grid = XmlElement::new("a:tblGrid");
-    for _ in 0..col_count {
+    for col_index in 0..col_count {
         let mut grid_col = XmlElement::new("a:gridCol");
-        grid_col.set_attr("w", &grid_w.to_string());
+        let width = options
+            .column_widths
+            .as_ref()
+            .and_then(|widths| widths.get(col_index))
+            .copied()
+            .unwrap_or(grid_w);
+        grid_col.set_attr("w", &width.to_string());
         tbl_grid.add_child(grid_col);
     }
     tbl.add_child(tbl_grid);
 
-    for row in rows {
+    for (row_index, row) in rows.iter().enumerate() {
         let mut tr = XmlElement::new("a:tr");
         tr.set_attr("h", "370840");
         for cell in row {
-            let mut tc = XmlElement::new("a:tc");
-            let mut tx_body = XmlElement::new("a:txBody");
-            tx_body.add_child(XmlElement::new("a:bodyPr"));
-            tx_body.add_child(XmlElement::new("a:lstStyle"));
             let mut p = XmlElement::new("a:p");
+            if let Some(align) = options.cell_align.as_ref() {
+                pptx_content::set_paragraph_align(&mut p, align.as_str());
+            }
             let mut r = XmlElement::new("a:r");
             let mut r_pr = XmlElement::new("a:rPr");
             r_pr.set_attr("lang", "en-US");
+            if options.emphasize_header && row_index == 0 {
+                r_pr.set_attr("b", "1");
+            }
             r.add_child(r_pr);
             let mut t = XmlElement::new("a:t");
             t.text = cell.clone();
             r.add_child(t);
             p.add_child(r);
+
+            let mut tc = XmlElement::new("a:tc");
+            let mut tx_body = XmlElement::new("a:txBody");
+            tx_body.add_child(XmlElement::new("a:bodyPr"));
+            tx_body.add_child(XmlElement::new("a:lstStyle"));
             tx_body.add_child(p);
             tc.add_child(tx_body);
             tc.add_child(XmlElement::new("a:tcPr"));
+            if options.emphasize_header && row_index == 0 {
+                pptx_content::set_cell_solid_fill(&mut tc, &options.header_fill);
+            }
+            if let Some(valign) = options.cell_valign.as_ref() {
+                pptx_content::set_cell_anchor(&mut tc, valign.as_str());
+            }
             tr.add_child(tc);
         }
         tbl.add_child(tr);
@@ -2153,6 +3113,12 @@ fn edit_pptx_insert_image(
         }
     };
     let slide_idx = op.slide_index.unwrap_or(0);
+    // F-O3: the placement is validated before the package is opened; unset
+    // sides keep the fixed former geometry.
+    let geometry = match resolve_placement(op.placement.as_ref(), IMAGE_DEFAULT_GEOMETRY) {
+        Ok(geometry) => geometry,
+        Err(e) => return pptx_error(display_path, "office_insert_image", &e),
+    };
 
     let img_path = match ensure_path_within_working_dir(Path::new(img_path_str), working_dir) {
         Ok(p) => p,
@@ -2294,7 +3260,7 @@ fn edit_pptx_insert_image(
     };
 
     let shape_id = find_max_shape_id(&root);
-    let pic = create_image_element(&rel_id, shape_id);
+    let pic = create_image_element(&rel_id, shape_id, geometry);
 
     if !insert_shape_at_end(&mut root, pic) {
         return pptx_error(
@@ -2355,8 +3321,13 @@ pub(crate) fn get_next_rel_id(rels_xml: &str) -> String {
     format!("rId{}", max_id + 1)
 }
 
-fn create_image_element(rel_id: &str, shape_id: u32) -> ppt_rs::oxml::xmlchemy::XmlElement {
+fn create_image_element(
+    rel_id: &str,
+    shape_id: u32,
+    geometry: (u32, u32, u32, u32),
+) -> ppt_rs::oxml::xmlchemy::XmlElement {
     use ppt_rs::oxml::xmlchemy::XmlElement;
+    let (off_x, off_y, ext_cx, ext_cy) = geometry;
     let mut pic = XmlElement::new("p:pic");
 
     let mut nv_pic_pr = XmlElement::new("p:nvPicPr");
@@ -2384,12 +3355,12 @@ fn create_image_element(rel_id: &str, shape_id: u32) -> ppt_rs::oxml::xmlchemy::
     let mut sp_pr = XmlElement::new("p:spPr");
     let mut xfrm = XmlElement::new("a:xfrm");
     let mut off = XmlElement::new("a:off");
-    off.set_attr("x", "1000000");
-    off.set_attr("y", "1000000");
+    off.set_attr("x", &off_x.to_string());
+    off.set_attr("y", &off_y.to_string());
     xfrm.add_child(off);
     let mut ext = XmlElement::new("a:ext");
-    ext.set_attr("cx", "5000000");
-    ext.set_attr("cy", "3000000");
+    ext.set_attr("cx", &ext_cx.to_string());
+    ext.set_attr("cy", &ext_cy.to_string());
     xfrm.add_child(ext);
     sp_pr.add_child(xfrm);
     let mut prst_geom = XmlElement::new("a:prstGeom");
@@ -2399,4 +3370,189 @@ fn create_image_element(rel_id: &str, shape_id: u32) -> ppt_rs::oxml::xmlchemy::
     pic.add_child(sp_pr);
 
     pic
+}
+
+// ============================================================================
+// fullfix RUN-2A regression tests (D04/D12/D21)
+// ============================================================================
+
+#[cfg(test)]
+mod fullfix2a_tests {
+    use super::*;
+
+    fn params(operation: &str, path: &Path) -> OfficeParams {
+        serde_json::from_value(serde_json::json!({
+            "operation": operation,
+            "path": path.to_string_lossy(),
+        }))
+        .expect("params")
+    }
+
+    fn entry(path: &Path, name: &str) -> Option<String> {
+        let data = std::fs::read(path).expect("read package");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).expect("zip");
+        let mut file = archive.by_name(name).ok()?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).expect("read entry");
+        Some(text)
+    }
+
+    fn slide_count(path: &Path) -> usize {
+        let data = std::fs::read(path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).unwrap();
+        (0..archive.len())
+            .filter(|index| {
+                archive
+                    .by_index(*index)
+                    .map(|entry| {
+                        let name = entry.name().to_string();
+                        name.starts_with("ppt/slides/slide") && name.ends_with(".xml")
+                    })
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    /// A two-slide deck whose first page carries a 2x2 table (D21 fixture).
+    fn deck_with_table(path: &Path, working_dir: &Path) {
+        let elements: Vec<crate::mcp::tools::office::SlideElement> =
+            serde_json::from_str(r#"[{"type":"table","rows":[["a","b"],["c","d"]]}]"#)
+                .expect("table element");
+        let (slide, plan) = pptx_content::apply_elements(
+            ppt_rs::SlideContent::new("With table"),
+            Some(&elements),
+            0,
+            working_dir,
+        )
+        .expect("map table");
+        let bytes = ppt_rs::Presentation::with_title("Deck")
+            .add_slide(slide)
+            .add_slide(ppt_rs::SlideContent::new("Second"))
+            .build()
+            .expect("build deck");
+        pptx_content::write_pptx_deck(path, &bytes, &[plan, None]).expect("write deck");
+    }
+
+    #[test]
+    fn d21_delete_element_type_table_keeps_the_slide() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d21.pptx");
+        deck_with_table(&path, dir.path());
+        assert_eq!(slide_count(&path), 2);
+        assert!(
+            entry(&path, "ppt/slides/slide1.xml")
+                .unwrap()
+                .contains("<a:tbl"),
+            "fixture must carry a table"
+        );
+
+        let mut op = params("delete", &path);
+        op.slide_index = Some(0);
+        op.element_type = Some("table".to_string());
+        let result = edit_pptx_complex(&path, &op, "office_delete", dir.path());
+        assert!(result.success, "{result:?}");
+
+        assert_eq!(slide_count(&path), 2, "the slide itself must survive");
+        let slide = entry(&path, "ppt/slides/slide1.xml").expect("slide1");
+        assert!(!slide.contains("<a:tbl"), "{slide}");
+        assert!(slide.contains("With table"), "{slide}");
+    }
+
+    #[test]
+    fn d21_delete_element_type_table_without_a_table_fails_loudly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d21b.pptx");
+        let bytes = ppt_rs::Presentation::with_title("Deck")
+            .add_slide(ppt_rs::SlideContent::new("Plain"))
+            .build()
+            .expect("build deck");
+        std::fs::write(&path, bytes).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let mut op = params("delete", &path);
+        op.slide_index = Some(0);
+        op.element_type = Some("table".to_string());
+        let result = edit_pptx_complex(&path, &op, "office_delete", dir.path());
+        assert!(!result.success, "{result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "no write on failure");
+    }
+
+    #[test]
+    fn d17_pptx_cell_header_fill_is_rejected_not_ignored() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d17.pptx");
+        deck_with_table(&path, dir.path());
+        let before = std::fs::read(&path).unwrap();
+
+        // D17: in cell mode `header_fill` can only reach row 0, so a cell in
+        // another row used to see the option silently dropped.
+        let mut op = params("format", &path);
+        op.slide_index = Some(0);
+        op.table_index = Some(0);
+        op.row_index = Some(1);
+        op.col_index = Some(1);
+        op.format_options = Some(
+            serde_json::from_value(serde_json::json!({
+                "target": "table",
+                "table": {"header_fill": "808080", "cell_fill": "FFFF00"}
+            }))
+            .expect("format options"),
+        );
+        let result = edit_pptx_complex(&path, &op, "office_format", dir.path());
+        assert!(!result.success, "{result:?}");
+        let error = result.error.clone().unwrap_or_default();
+        assert!(error.contains("header_fill"), "{error}");
+        assert!(error.contains("row 0"), "{error}");
+
+        // The whole-table form (no cell address) still accepts it.
+        let mut whole = params("format", &path);
+        whole.slide_index = Some(0);
+        whole.table_index = Some(0);
+        whole.format_options = Some(
+            serde_json::from_value(serde_json::json!({
+                "target": "table",
+                "table": {"header_fill": "808080"}
+            }))
+            .expect("format options"),
+        );
+        let result = edit_pptx_complex(&path, &whole, "office_format", dir.path());
+        assert!(result.success, "{result:?}");
+        assert!(
+            entry(&path, "ppt/slides/slide1.xml")
+                .unwrap()
+                .contains("808080"),
+            "the table form must still write the header fill"
+        );
+        assert_ne!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn d04_d12_add_slide_writes_title_content_and_placeholders() {        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d04.pptx");
+        let bytes = ppt_rs::Presentation::with_title("Deck")
+            .add_slide(ppt_rs::SlideContent::new("First"))
+            .build()
+            .expect("build deck");
+        std::fs::write(&path, bytes).unwrap();
+
+        let content = vec!["Added bullet".to_string()];
+        let request = pptx_package::AddSlideRequest {
+            slide_index: None,
+            layout: Some("titleAndContent"),
+            elements: None,
+            title: Some("Added slide title"),
+            content: Some(&content),
+            source_slide_index: None,
+            notes: None,
+        };
+        let outcome = pptx_package::add_slide(&path, &request, dir.path()).expect("add slide");
+        assert_eq!(outcome.slide_index, 1);
+
+        let slide = entry(&path, &outcome.slide_part).expect("new slide");
+        assert!(slide.contains("Added slide title"), "{slide}");
+        assert!(slide.contains("Added bullet"), "{slide}");
+        // D12: the generator's own shapes carry their layout placeholder.
+        assert!(slide.contains("<p:ph type=\"title\""), "{slide}");
+        assert!(slide.contains("type=\"body\""), "{slide}");
+    }
 }

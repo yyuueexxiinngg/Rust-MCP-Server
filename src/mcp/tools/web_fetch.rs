@@ -218,7 +218,12 @@ fn html_to_markdown(html: &str) -> String {
                 break;
             }
             let tag_content = &html[i + 1..tag_end];
+            // Closing tags start with '/', which must not leak into the name
+            // lookup: `</a>` used to resolve to an empty tag name, so the
+            // closing branch (and its `](href)` output) never ran — that is
+            // why markdown output lost link targets (ARCNET-02).
             let tag_name = tag_content
+                .trim_start_matches('/')
                 .split(|c: char| c.is_whitespace() || c == '/')
                 .next()
                 .unwrap_or("");
@@ -855,6 +860,25 @@ mod tests {
         assert!(md.contains("1. First"));
         assert!(md.contains("2. Second"));
         assert!(md.contains("3. Third"));
+    }
+
+    /// ARCNET-02: `<a href>` must keep its target (and image links already did).
+    #[test]
+    fn arcnet02_markdown_keeps_link_targets() {
+        let md = html_to_markdown(
+            r#"<p>Read the <a href="https://iana.org/domains/example">Learn more</a> page.</p>"#,
+        );
+        assert!(md.contains("[Learn more](https://iana.org/domains/example)"), "got: {md}");
+
+        let md = html_to_markdown(r#"<a href="/rel">rel</a> <img src="a.png" alt="pic" />"#);
+        assert!(md.contains("[rel](/rel)"), "got: {md}");
+        assert!(md.contains("![pic](a.png)"), "got: {md}");
+
+        // Closing tags in general now resolve: paragraphs separate, bold closes.
+        let md = html_to_markdown("<p>one</p><p>two</p>");
+        assert!(md.contains("one"));
+        assert!(md.contains("two"));
+        assert_ne!(md, "onetwo");
     }
 
     #[test]

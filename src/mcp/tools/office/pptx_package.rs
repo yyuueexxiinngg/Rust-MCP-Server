@@ -10,7 +10,7 @@
 //!
 //! | step | action |
 //! |------|--------|
-//! | 1 | generate the new slide in a throwaway single-slide deck (`ppt-rs` builder plus the batch-4 element mapping and post-processing) |
+//! | 1 | generate the new slide in a throwaway single-slide deck (`ppt-rs` builder plus the batch-4 element mapping and post-processing; round 6 batch 1 rewrites the chart parts and their embedded workbooks **inside that temp deck**, before the transfer plan is built) |
 //! | 2 | open the target deck and read the page list from `p:sldIdLst` |
 //! | 3 | compute collision-free names: slide part number = existing maximum + 1, relationship id = maximum + 1, `p:sldId/@id` = maximum + 1 |
 //! | 4 | write the slide part and its relationship part |
@@ -88,6 +88,11 @@ pub(crate) struct AddSlideRequest<'a> {
     pub layout: Option<&'a str>,
     /// Elements of a newly built slide (empty = a blank slide).
     pub elements: Option<&'a [SlideElement]>,
+    /// Title of a newly built slide (D04): written into the layout's title
+    /// placeholder; empty/absent leaves the placeholder empty.
+    pub title: Option<&'a str>,
+    /// Bullet points of a newly built slide (D04).
+    pub content: Option<&'a [String]>,
     /// Copy this page of the same deck instead of building a new slide.
     pub source_slide_index: Option<usize>,
     /// Speaker notes of the new slide (empty/absent = none).
@@ -156,16 +161,18 @@ pub(crate) fn add_slide(
                 .elements
                 .is_some_and(|elements| !elements.is_empty())
                 || request.layout.is_some()
+                || request.title.is_some()
+                || request.content.is_some()
             {
                 return Err(
-                    "source_slide_index cannot be combined with elements/layout: the copied slide keeps its own content."
+                    "source_slide_index cannot be combined with elements/layout/title/content: the copied slide keeps its own content."
                         .to_string(),
                 );
             }
             (copy_slide(&package, source, page_count)?, Vec::new())
         }
         None => {
-            let generated = generate_slide(request.elements, request.layout, working_dir)?;
+            let generated = generate_slide(request, working_dir)?;
             let reference = reference_slide_part(&package, position, page_count);
             let layout_part = match generated.deferred_layout.as_deref() {
                 // F-P12: a name that is not a crate preset is matched against
@@ -519,7 +526,7 @@ pub(crate) struct Relationship {
 /// `rsplit`-free OPC path resolution: joins `target` against the directory of
 /// `base_part` and normalizes `.`/`..` segments (`/`-rooted targets are
 /// absolute part names).
-fn resolve_target(base_part: &str, target: &str) -> Option<String> {
+pub(crate) fn resolve_target(base_part: &str, target: &str) -> Option<String> {
     let target = target.trim();
     if target.is_empty() {
         return None;
@@ -1032,20 +1039,34 @@ struct GeneratedSlide {
     temporary: Package,
 }
 
+/// The layout presets the crate itself understands (`parse_layout`). It is the
+/// single source of the preset names: the read face's `read_mode=layouts`
+/// listing and `parse_layout` both read this table, so a preset added to the
+/// crate's [`SlideLayout`] enum cannot drift between them.
+const LAYOUT_PRESETS: &[SlideLayout] = &[
+    SlideLayout::CenteredTitle,
+    SlideLayout::TitleAndContent,
+    SlideLayout::TwoColumn,
+    SlideLayout::SectionHeader,
+    SlideLayout::Blank,
+    SlideLayout::TitleOnly,
+    SlideLayout::TitleAndBigContent,
+];
+
+/// Names of the crate's layout presets, in table order (F-O8 `add_slide.layout`
+/// listing; single source: [`LAYOUT_PRESETS`]).
+pub(crate) fn layout_preset_names() -> Vec<&'static str> {
+    LAYOUT_PRESETS
+        .iter()
+        .map(|layout| layout.as_str())
+        .collect()
+}
+
 /// Parses a layout name against the crate's own [`SlideLayout`] table (single
 /// source of truth: the crate's `as_str` values).
 fn parse_layout(value: &str) -> Result<SlideLayout, String> {
-    const LAYOUTS: &[SlideLayout] = &[
-        SlideLayout::CenteredTitle,
-        SlideLayout::TitleAndContent,
-        SlideLayout::TwoColumn,
-        SlideLayout::SectionHeader,
-        SlideLayout::Blank,
-        SlideLayout::TitleOnly,
-        SlideLayout::TitleAndBigContent,
-    ];
     let key = value.trim().to_ascii_lowercase();
-    LAYOUTS
+    LAYOUT_PRESETS
         .iter()
         .find(|layout| layout.as_str().to_ascii_lowercase() == key)
         .copied()
@@ -1064,28 +1085,44 @@ fn parse_layout(value: &str) -> Result<SlideLayout, String> {
 /// generation; any other name is resolved against the **target deck's** own
 /// layouts later (F-P12), so it is carried along in `deferred_layout`.
 fn generate_slide(
-    elements: Option<&[SlideElement]>,
-    layout: Option<&str>,
+    request: &AddSlideRequest<'_>,
     working_dir: &Path,
 ) -> Result<GeneratedSlide, String> {
-    let mut slide = SlideContent::new("");
+    // D04: `title`/`content` are real slide content. They used to be dropped
+    // silently (they were not part of the request at all), so the new page came
+    // out with an empty `<a:t></a:t>` title and no body text.
+    let title = request
+        .title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("");
+    let has_title = !title.is_empty();
+    let bullets: &[String] = request
+        .content
+        .filter(|content| !content.is_empty())
+        .unwrap_or(&[]);
+    let has_content = !bullets.is_empty();
+    let mut slide = SlideContent::new(title);
     let mut deferred_layout = None;
-    if let Some(layout) = layout {
+    if let Some(layout) = request.layout {
         match parse_layout(layout) {
             Ok(parsed) => slide = slide.with_layout(parsed),
             Err(_) => deferred_layout = Some(layout.to_string()),
         }
     }
-    let (slide, plan) = pptx_content::apply_elements(slide, elements, 0, working_dir)?;
+    for bullet in bullets {
+        slide = slide.add_bullet(bullet);
+    }
+    let (slide, plan) = pptx_content::apply_elements(slide, request.elements, 0, working_dir)?;
 
     let bytes = Presentation::with_title("")
         .add_slide(slide)
         .build()
         .map_err(|e| tool_err!("build the temporary single-slide deck", e))?;
-    let package = Package::open_reader(Cursor::new(bytes))
+    let mut package = Package::open_reader(Cursor::new(bytes))
         .map_err(|e| tool_err!("open the temporary single-slide deck", e))?;
 
-    let xml = package
+    let mut xml = package
         .get_part_string("ppt/slides/slide1.xml")
         .ok_or_else(|| "the generated deck has no ppt/slides/slide1.xml.".to_string())?;
     let rels = package
@@ -1099,10 +1136,29 @@ fn generate_slide(
     let layout_part = resolve_target("ppt/slides/slide1.xml", &layout.target)
         .ok_or_else(|| "the generated slide-layout target does not resolve.".to_string())?;
 
-    let xml = match plan {
-        Some(plan) => pptx_content::postprocess_slide_xml(&xml, &plan)?,
-        None => xml,
-    };
+    // R2 (round 6 batch 1): only a plan with slide-level rewriting
+    // (text boxes / background) re-serializes `slide1.xml`; a pure chart page
+    // keeps the generator's slide bytes. The chart parts of the temporary deck
+    // are rewritten in place so `plan_transfers` carries the fixed parts
+    // (`ppt/charts/chart1..k.xml` + `ppt/embeddings/*`) into the target deck.
+    if let Some(plan) = plan {
+        if plan.needs_slide_rewrite() {
+            xml = pptx_content::postprocess_slide_xml(&xml, &plan)?;
+        }
+        if !plan.charts.is_empty() {
+            pptx_content::postprocess_chart_parts(&mut package, &plan.charts)?;
+        }
+    }
+    // D12: the crate generator names its title/content shapes "Title" and
+    // "Content" but writes an empty `p:nvPr`, so `insert
+    // location="placeholder"` cannot address them. Mark the shapes the
+    // generator actually filled with their layout placeholders.
+    xml = pptx_content::inject_slide_placeholders(&xml, has_title, has_content)?;
+    // N02: a layout that renders no title (blank) or no bullets (blank,
+    // titleOnly, sectionHeader, centeredTitle) used to drop them silently while
+    // the call still answered `success:true`. Nothing has been written at this
+    // point, so the refusal leaves the target deck untouched.
+    pptx_content::ensure_slide_hosts_title_content(&xml, request.layout, has_title, has_content)?;
     Ok(GeneratedSlide {
         xml,
         layout_part,
@@ -1112,22 +1168,71 @@ fn generate_slide(
     })
 }
 
+/// N02 (create face): every slide the caller asked for a `title`/`content` on
+/// must really carry it in the deck that was just generated.
+///
+/// `create` builds all pages in one pass, so the check runs on the built parts
+/// before the deck reaches the disk: a layout that cannot host the requested
+/// value fails the call instead of writing a deck with a silently empty page.
+pub(crate) fn ensure_deck_slides_host_title_content(
+    bytes: &[u8],
+    slides: &[crate::mcp::tools::write::SlideInput],
+) -> Result<(), String> {
+    let package = Package::open_reader(Cursor::new(bytes.to_vec()))
+        .map_err(|e| tool_err!("open the generated deck", e))?;
+    let parts = slide_part_paths(&package).unwrap_or_else(|| {
+        numbered_parts(&package, "ppt/slides", "slide", ".xml")
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect()
+    });
+    for (index, slide) in slides.iter().enumerate() {
+        let has_title = slide
+            .title
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|title| !title.is_empty());
+        let has_content = slide
+            .content
+            .as_ref()
+            .is_some_and(|content| !content.is_empty());
+        if !has_title && !has_content {
+            continue;
+        }
+        let Some(part) = parts.get(index) else {
+            continue;
+        };
+        let Some(xml) = package.get_part_string(part) else {
+            continue;
+        };
+        pptx_content::ensure_slide_hosts_title_content(
+            &xml,
+            slide.layout.as_deref(),
+            has_title,
+            has_content,
+        )?;
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Deck layouts (F-P12)
 // ============================================================================
 
 /// One layout of the target deck: part name, `p:cSld/@name` and the
-/// placeholder types it declares.
+/// placeholder types it declares. Public within the crate so
+/// `read_mode=layouts` (F-O8) lists exactly the layouts `add_slide.layout`
+/// resolves against (single source of truth).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DeckLayout {
-    part: String,
-    name: Option<String>,
-    placeholders: Vec<String>,
+pub(crate) struct DeckLayout {
+    pub(crate) part: String,
+    pub(crate) name: Option<String>,
+    pub(crate) placeholders: Vec<String>,
 }
 
 /// Every `ppt/slideLayouts/slideLayoutN.xml` of the deck, lowest number first
 /// (parts whose XML does not parse are skipped).
-fn deck_layouts(package: &Package) -> Vec<DeckLayout> {
+pub(crate) fn deck_layouts(package: &Package) -> Vec<DeckLayout> {
     numbered_parts(package, "ppt/slideLayouts", "slideLayout", ".xml")
         .into_iter()
         .filter_map(|(_, part)| {
@@ -1697,6 +1802,11 @@ fn resolve_layout_target(
 /// relationships minus `notesSlide` (a notes part belongs to exactly one
 /// slide; targets of the other relationships keep resolving in the same
 /// package).
+///
+/// The copied slide **shares** its chart parts with the source page and is
+/// never rewritten by the round 6 chart pass (P3-3): only the `elements` path
+/// generates chart parts of this call, so only those may be rewritten — a
+/// chart of the user's own deck stays byte-identical.
 fn copy_slide(package: &Package, source: usize, page_count: usize) -> Result<NewSlide, String> {
     if source >= page_count {
         return Err(format!(
@@ -2166,6 +2276,34 @@ mod tests {
         serde_json::from_str(json).expect("element JSON")
     }
 
+    /// P2-1 (r6-office4e 带账): the preset name listing `read_mode=layouts`
+    /// prints and the table `parse_layout` accepts are one source — every crate
+    /// layout resolves, and the listing holds no name the parser rejects.
+    #[test]
+    fn test_layout_preset_names_match_parse_layout() {
+        let names = layout_preset_names();
+        assert_eq!(names.len(), 7, "{names:?}");
+        for layout in [
+            SlideLayout::CenteredTitle,
+            SlideLayout::TitleAndContent,
+            SlideLayout::TwoColumn,
+            SlideLayout::SectionHeader,
+            SlideLayout::Blank,
+            SlideLayout::TitleOnly,
+            SlideLayout::TitleAndBigContent,
+        ] {
+            let name = layout.as_str();
+            assert!(names.contains(&name), "{name} missing from {names:?}");
+            assert_eq!(parse_layout(name).expect("parse_layout accepts"), layout);
+        }
+        for name in &names {
+            assert!(
+                parse_layout(name).is_ok(),
+                "the listing must not name a layout the parser rejects: {name}"
+            );
+        }
+    }
+
     /// `name -> bytes` snapshot of every ZIP entry (the fidelity baseline).
     fn parts(path: &Path) -> BTreeMap<String, Vec<u8>> {
         let data = std::fs::read(path).expect("read deck");
@@ -2558,6 +2696,8 @@ mod tests {
 
         let elements = text_box_elements();
         let request = AddSlideRequest {
+            title: None,
+            content: None,
             slide_index: None,
             layout: Some("blank"),
             elements: Some(&elements),
@@ -2642,6 +2782,8 @@ mod tests {
 
         let elements = elements(r#"[{"type":"text_box","text":"Mid page"}]"#);
         let request = AddSlideRequest {
+            title: None,
+            content: None,
             slide_index: Some(1),
             layout: None,
             elements: Some(&elements),
@@ -2724,6 +2866,8 @@ mod tests {
 
         let elements = elements(r#"[{"type":"text_box","text":"After gaps"}]"#);
         let request = AddSlideRequest {
+            title: None,
+            content: None,
             slide_index: None,
             layout: None,
             elements: Some(&elements),
@@ -2786,6 +2930,8 @@ mod tests {
 
         let elements = elements(r#"[{"type":"text_box","text":"Page 101"}]"#);
         let request = AddSlideRequest {
+            title: None,
+            content: None,
             slide_index: None,
             layout: None,
             elements: Some(&elements),
@@ -2847,6 +2993,8 @@ mod tests {
         assert!(before.contains_key("ppt/charts/_rels/chart1.xml.rels"));
 
         let request = AddSlideRequest {
+            title: None,
+            content: None,
             slide_index: None,
             layout: None,
             elements: None,
@@ -2921,6 +3069,8 @@ mod tests {
         let err = add_slide(
             &path,
             &AddSlideRequest {
+                title: None,
+                content: None,
                 slide_index: None,
                 layout: Some("blank"),
                 elements: Some(&text),
@@ -2935,6 +3085,8 @@ mod tests {
         let err = add_slide(
             &path,
             &AddSlideRequest {
+                title: None,
+                content: None,
                 slide_index: Some(9),
                 layout: None,
                 elements: Some(&text),
@@ -2949,6 +3101,8 @@ mod tests {
         let err = add_slide(
             &path,
             &AddSlideRequest {
+                title: None,
+                content: None,
                 slide_index: None,
                 layout: Some("fancy"),
                 elements: Some(&text),
@@ -3002,6 +3156,8 @@ mod tests {
         let outcome = add_slide(
             &path,
             &AddSlideRequest {
+                title: None,
+                content: None,
                 slide_index: None,
                 layout: None,
                 elements: Some(&image_elements),
@@ -3069,6 +3225,8 @@ mod tests {
         let outcome = add_slide(
             &path,
             &AddSlideRequest {
+                title: None,
+                content: None,
                 slide_index: None,
                 layout: None,
                 elements: Some(&chart),
@@ -3174,6 +3332,8 @@ mod tests {
         let outcome = add_slide(
             &path,
             &AddSlideRequest {
+                title: None,
+                content: None,
                 slide_index: None,
                 layout: None,
                 elements: Some(&new_elements),
@@ -3234,6 +3394,8 @@ mod tests {
         // A layout name from the deck itself (`p:cSld/@name`), not a crate
         // preset: "Title and Content" is slideLayout2.xml of a ppt-rs deck.
         let request = AddSlideRequest {
+            title: None,
+            content: None,
             slide_index: None,
             layout: Some("Title and Content"),
             elements: None,
@@ -3247,6 +3409,8 @@ mod tests {
 
         // The layout part file name works as well.
         let request = AddSlideRequest {
+            title: None,
+            content: None,
             slide_index: None,
             layout: Some("slideLayout5.xml"),
             elements: None,
@@ -3263,6 +3427,8 @@ mod tests {
         let err = add_slide(
             &path,
             &AddSlideRequest {
+                title: None,
+                content: None,
                 slide_index: None,
                 layout: Some("Agenda"),
                 elements: None,
@@ -3292,6 +3458,8 @@ mod tests {
 
         let elements = elements(r#"[{"type":"text_box","text":"With notes"}]"#);
         let request = AddSlideRequest {
+            title: None,
+            content: None,
             slide_index: None,
             layout: None,
             elements: Some(&elements),
@@ -3791,6 +3959,8 @@ mod tests {
         let outcome = add_slide(
             &path,
             &AddSlideRequest {
+                title: None,
+                content: None,
                 slide_index: None,
                 layout: None,
                 elements: Some(&new_elements),
@@ -3850,6 +4020,8 @@ mod tests {
         let outcome = add_slide(
             &path,
             &AddSlideRequest {
+                title: None,
+                content: None,
                 slide_index: Some(1),
                 layout: Some("blank"),
                 elements: Some(&mid_elements),
@@ -3967,6 +4139,8 @@ mod tests {
             let outcome = add_slide(
                 &path,
                 &AddSlideRequest {
+                    title: None,
+                    content: None,
                     slide_index: None,
                     layout: Some(layout),
                     elements: None,

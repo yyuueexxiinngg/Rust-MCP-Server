@@ -28,7 +28,7 @@ pub async fn monitor(params: Parameters<MonitorParams>) -> Result<CallToolResult
     match op {
         "stream" => {
             // Lock, extract rx and history, drop guard before awaits
-            let (mut rx, max_lines, timeout_secs, history) = {
+            let (mut rx, max_lines, timeout_secs, history, description, exit_code) = {
                 let manager = GLOBAL_ASYNC_COMMANDS.lock().await;
                 let state = manager
                     .get(&params.command_id)
@@ -39,10 +39,15 @@ pub async fn monitor(params: Parameters<MonitorParams>) -> Result<CallToolResult
                     params.max_lines.unwrap_or(100),
                     params.timeout.unwrap_or(30),
                     history,
+                    state.description.clone(),
+                    state.exit_code,
                 )
             };
 
             let mut lines = Vec::new();
+            if let Some(description) = &description {
+                lines.push(description_line(description));
+            }
             let timeout = tokio::time::Duration::from_secs(timeout_secs);
 
             // Replay historical output first; truncation of the buffered
@@ -56,6 +61,25 @@ pub async fn monitor(params: Parameters<MonitorParams>) -> Result<CallToolResult
             }
             for line in history.iter().take(max_lines) {
                 lines.push(format_output_line(line));
+            }
+
+            // E-SYS-04: a command that already recorded an exit code can never
+            // produce another line, so streaming it must return its terminal
+            // state and the buffered output immediately instead of blocking
+            // until the caller's timeout elapses.
+            if let Some(code) = exit_code {
+                if lines.len() < max_lines {
+                    lines.push(format!(
+                        "[completed] Command already completed with {}; no further output can arrive.",
+                        describe_exit_code(code)
+                    ));
+                } else {
+                    lines.push(format!(
+                        "[completed] Command already completed with {}.",
+                        describe_exit_code(code)
+                    ));
+                }
+                return stream_result(&params.command_id, lines);
             }
 
             let needs_stream = lines.len() < max_lines;
@@ -90,17 +114,7 @@ pub async fn monitor(params: Parameters<MonitorParams>) -> Result<CallToolResult
                 }
             }
 
-            let mut text = lines.join("\n");
-            if text.is_empty() {
-                text = "(no output yet)".to_string();
-            }
-            if let Some(block) = saved_output_block(&params.command_id) {
-                text.push_str("\n\n");
-                text.push_str(&block);
-            }
-            Ok(CallToolResult::success(vec![
-                rmcp::model::ContentBlock::text(text),
-            ]))
+            stream_result(&params.command_id, lines)
         }
         "wait" => {
             let timeout = tokio::time::Duration::from_secs(params.timeout.unwrap_or(60));
@@ -160,12 +174,12 @@ pub async fn monitor(params: Parameters<MonitorParams>) -> Result<CallToolResult
                     ))
                 }
             };
-            let (pid, exit_code) = {
+            let (pid, exit_code, description) = {
                 let manager = GLOBAL_ASYNC_COMMANDS.lock().await;
                 let state = manager
                     .get(&params.command_id)
                     .ok_or_else(|| format!("Command not found: {}", params.command_id))?;
-                (state.pid, state.exit_code)
+                (state.pid, state.exit_code, state.description.clone())
             };
 
             // P2-2 (批 7): a command that already recorded an exit code is done.
@@ -173,11 +187,16 @@ pub async fn monitor(params: Parameters<MonitorParams>) -> Result<CallToolResult
             // the chance that a stale pid, meanwhile reused by an unrelated
             // process, would be terminated by taskkill.
             if let Some(code) = exit_code {
-                let msg = format!(
+                let mut msg = String::new();
+                if let Some(description) = &description {
+                    msg.push_str(&description_line(description));
+                    msg.push('\n');
+                }
+                msg.push_str(&format!(
                     "Command '{}' has already completed with {}; no signal was sent.",
                     params.command_id,
                     describe_exit_code(code)
-                );
+                ));
                 return Ok(CallToolResult::success(vec![
                     rmcp::model::ContentBlock::text(msg),
                 ]));
@@ -205,10 +224,19 @@ pub async fn monitor(params: Parameters<MonitorParams>) -> Result<CallToolResult
             let mut manager = GLOBAL_ASYNC_COMMANDS.lock().await;
             manager.try_set_exit_code(&params.command_id, sentinel_code);
 
-            let msg = format!(
-                "Sent signal {} to the process tree of command {} (pid {}). On Windows signals force-terminate the process tree. Use wait operation to confirm the final state.",
-                signal, params.command_id, pid
-            );
+            let msg = match &description {
+                Some(description) => format!(
+                    "{}\nSent signal {} to the process tree of command {} (pid {}). On Windows signals force-terminate the process tree. Use wait operation to confirm the final state.",
+                    description_line(description),
+                    signal,
+                    params.command_id,
+                    pid
+                ),
+                None => format!(
+                    "Sent signal {} to the process tree of command {} (pid {}). On Windows signals force-terminate the process tree. Use wait operation to confirm the final state.",
+                    signal, params.command_id, pid
+                ),
+            };
             Ok(CallToolResult::success(vec![
                 rmcp::model::ContentBlock::text(msg),
             ]))
@@ -222,6 +250,28 @@ pub async fn monitor(params: Parameters<MonitorParams>) -> Result<CallToolResult
 
 /// Maximum number of buffered output lines attached to a successful wait result.
 const WAIT_TAIL_LINES: usize = 50;
+
+/// Finish a `stream` response: join the collected lines and append the
+/// `[Full output saved]` block when the runner persisted one.
+fn stream_result(command_id: &str, lines: Vec<String>) -> Result<CallToolResult, String> {
+    let mut text = lines.join("\n");
+    if text.is_empty() {
+        text = "(no output yet)".to_string();
+    }
+    if let Some(block) = saved_output_block(command_id) {
+        text.push_str("\n\n");
+        text.push_str(&block);
+    }
+    Ok(CallToolResult::success(vec![
+        rmcp::model::ContentBlock::text(text),
+    ]))
+}
+
+/// `description: …` header line echoed for a command started with
+/// `Bash.description` (B2). Monitor never invents a description.
+fn description_line(description: &str) -> String {
+    format!("description: {}", description)
+}
 
 /// Format one buffered output line with its stream origin tag.
 fn format_output_line(line: &OutputLine) -> String {
@@ -246,6 +296,9 @@ fn describe_exit_code(code: i32) -> String {
         -9 => "stopped by kill signal".to_string(),
         -15 => "stopped by terminate signal".to_string(),
         -2 => "interrupted".to_string(),
+        crate::utils::async_command::TIMEOUT_EXIT_SENTINEL => {
+            "timed out (killed by the timeout watchdog)".to_string()
+        }
         n => format!("exit code: {}", n),
     }
 }
@@ -256,7 +309,19 @@ fn describe_exit_code(code: i32) -> String {
 /// snapshot, its `[Full output saved]` block is appended.
 async fn wait_completed_result(command_id: &str, code: i32) -> Result<CallToolResult, String> {
     let tail = output_tail(command_id, WAIT_TAIL_LINES).await;
-    let mut text = format!("Command completed with {}", describe_exit_code(code));
+    let description = {
+        let mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
+        mgr.get(command_id)
+            .and_then(|state| state.description.clone())
+    };
+    let mut text = match &description {
+        Some(description) => format!(
+            "{}\nCommand completed with {}",
+            description_line(description),
+            describe_exit_code(code)
+        ),
+        None => format!("Command completed with {}", describe_exit_code(code)),
+    };
     if !tail.is_empty() {
         text.push_str(&format!(
             "\n[output tail, last {} lines]\n{}",
@@ -329,7 +394,7 @@ mod tests {
         let cmd_id = "test-unknown-op-1".to_string();
         {
             let mut mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
-            mgr.register(cmd_id.clone(), None, tx).unwrap();
+            mgr.register(cmd_id.clone(), None, tx, None, false).unwrap();
         }
 
         let params = Parameters(MonitorParams {
@@ -348,13 +413,84 @@ mod tests {
     async fn register_command(cmd_id: &str, pid: Option<u32>) {
         let (tx, _rx) = broadcast::channel(16);
         let mut mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
-        mgr.register(cmd_id.to_string(), pid, tx).unwrap();
+        mgr.register(cmd_id.to_string(), pid, tx, None, false)
+            .unwrap();
+    }
+
+    /// Register `cmd_id` with a description line (B2).
+    async fn register_described_command(cmd_id: &str, description: &str) {
+        let (tx, _rx) = broadcast::channel(16);
+        let mut mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
+        mgr.register(
+            cmd_id.to_string(),
+            None,
+            tx,
+            Some(description.to_string()),
+            false,
+        )
+        .unwrap();
     }
 
     /// Recorded exit code for `cmd_id`, or `None` while it is still running.
     async fn recorded_exit_code(cmd_id: &str) -> Option<i32> {
         let mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
         mgr.get(cmd_id).and_then(|state| state.exit_code)
+    }
+
+    /// E-SYS-04: `stream` on an already-finished command must return its
+    /// terminal state and buffered output immediately — it used to block for the
+    /// whole caller timeout and then print a misleading "[timeout]" line.
+    #[tokio::test]
+    async fn esys04_stream_on_completed_command_returns_immediately() {
+        let cmd_id = "test-stream-completed-1";
+        register_command(cmd_id, None).await;
+        {
+            let mut mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
+            let state = mgr.states.get_mut(cmd_id).expect("registered");
+            state.output_history.push_back(OutputLine {
+                stream: StreamType::Stdout,
+                line: "done-line".to_string(),
+            });
+            assert!(mgr.try_set_exit_code(cmd_id, 0));
+        }
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            monitor(Parameters(MonitorParams {
+                command_id: cmd_id.to_string(),
+                operation: Some("stream".to_string()),
+                // Deliberately long: the terminal state must short-circuit it.
+                timeout: Some(600),
+                signal: None,
+                max_lines: None,
+            })),
+        )
+        .await
+        .expect("stream on a finished command must not block")
+        .expect("stream result");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "stream took {:?}",
+            started.elapsed()
+        );
+
+        let text = result_text(&result);
+        assert!(text.contains("[stdout] done-line"), "{text}");
+        assert!(
+            text.contains("[completed] Command already completed with exit code: 0"),
+            "{text}"
+        );
+        assert!(!text.contains("[timeout]"), "{text}");
+    }
+
+    /// E-SYS-08 companion: the timeout sentinel gets its own terminal wording.
+    #[test]
+    fn esys04_timeout_sentinel_wording() {
+        assert_eq!(
+            describe_exit_code(crate::utils::async_command::TIMEOUT_EXIT_SENTINEL),
+            "timed out (killed by the timeout watchdog)"
+        );
     }
 
     fn signal_params(cmd_id: &str, signal: &str) -> Parameters<MonitorParams> {
@@ -530,7 +666,7 @@ mod tests {
         let cmd_id = "test-wait-completed-1".to_string();
         {
             let mut mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
-            mgr.register(cmd_id.clone(), None, tx).unwrap();
+            mgr.register(cmd_id.clone(), None, tx, None, false).unwrap();
             mgr.try_set_exit_code(&cmd_id, 0);
         }
 
@@ -545,11 +681,96 @@ mod tests {
         assert!(!result.is_error.unwrap_or(false));
     }
 
+    /// P2-1: a duplicate command id must never overwrite a tracked state —
+    /// the manager suffixes the id and reports what it stored.
+    #[tokio::test]
+    async fn test_register_avoids_duplicate_command_ids() {
+        let mut mgr = crate::utils::async_command::AsyncCommandManager::new(16);
+        let (tx, _rx) = broadcast::channel(16);
+
+        let first = mgr
+            .register("cmd_same".to_string(), Some(11), tx.clone(), None, false)
+            .expect("first registration");
+        let second = mgr
+            .register("cmd_same".to_string(), Some(22), tx, None, false)
+            .expect("second registration");
+
+        assert_eq!(first, "cmd_same");
+        assert_eq!(second, "cmd_same-1");
+        assert_eq!(mgr.states.len(), 2, "both commands stay tracked");
+        assert_eq!(mgr.get("cmd_same").expect("first state").pid, Some(11));
+        assert_eq!(mgr.get("cmd_same-1").expect("second state").pid, Some(22));
+    }
+
+    /// B2: wait/stream/signal echo the `description` registered by Bash and
+    /// omit the line entirely when the command has none.
+    #[tokio::test]
+    async fn test_monitor_echoes_description() {
+        let described = "test-monitor-described";
+        register_described_command(described, "build watcher").await;
+
+        let wait = monitor(Parameters(MonitorParams {
+            command_id: described.to_string(),
+            operation: Some("wait".to_string()),
+            timeout: Some(1),
+            signal: None,
+            max_lines: None,
+        }))
+        .await;
+        // No exit code yet: the wait times out, but the register call must have
+        // succeeded, which is what the stream/signal checks below rely on.
+        assert!(wait.is_err(), "wait times out for a running command");
+
+        let stream = monitor(Parameters(MonitorParams {
+            command_id: described.to_string(),
+            operation: Some("stream".to_string()),
+            timeout: Some(1),
+            signal: None,
+            max_lines: None,
+        }))
+        .await
+        .expect("stream");
+        assert!(
+            result_text(&stream).starts_with("description: build watcher\n"),
+            "got: {}",
+            result_text(&stream)
+        );
+
+        let signal = monitor(Parameters(MonitorParams {
+            command_id: described.to_string(),
+            operation: Some("signal".to_string()),
+            timeout: None,
+            signal: Some("kill".to_string()),
+            max_lines: None,
+        }))
+        .await;
+        // No pid was recorded, so signalling fails — after echoing the label.
+        assert!(signal.is_err());
+
+        // A command without a description keeps the historical shapes.
+        register_command("test-monitor-undescribed", None).await;
+        let stream = monitor(Parameters(MonitorParams {
+            command_id: "test-monitor-undescribed".to_string(),
+            operation: Some("stream".to_string()),
+            timeout: Some(1),
+            signal: None,
+            max_lines: None,
+        }))
+        .await
+        .expect("stream");
+        assert!(
+            !result_text(&stream).contains("description:"),
+            "got: {}",
+            result_text(&stream)
+        );
+    }
+
     /// Register a command with a canned buffered output history.
     async fn register_with_history(cmd_id: &str, line_prefix: &str, count: usize) {
         let (tx, _rx) = broadcast::channel(16);
         let mut mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
-        mgr.register(cmd_id.to_string(), None, tx).unwrap();
+        mgr.register(cmd_id.to_string(), None, tx, None, false)
+            .unwrap();
         let state = mgr.states.get_mut(cmd_id).unwrap();
         for i in 0..count {
             state.output_history.push_back(OutputLine {
@@ -632,7 +853,8 @@ mod tests {
         let (tx, _rx) = broadcast::channel(16);
         {
             let mut mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
-            mgr.register(cmd_id.to_string(), None, tx).unwrap();
+            mgr.register(cmd_id.to_string(), None, tx, None, false)
+                .unwrap();
             mgr.try_set_exit_code(cmd_id, -15);
         }
 
@@ -661,7 +883,8 @@ mod tests {
         let (tx, _rx) = broadcast::channel(16);
         {
             let mut mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
-            mgr.register(cmd_id.to_string(), None, tx).unwrap();
+            mgr.register(cmd_id.to_string(), None, tx, None, false)
+                .unwrap();
             let state = mgr.states.get_mut(cmd_id).unwrap();
             for i in 0..10 {
                 state.output_history.push_back(OutputLine {

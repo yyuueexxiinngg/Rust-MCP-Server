@@ -1,7 +1,8 @@
 use crate::mcp::tools::edit::FileEditResult;
 use crate::mcp::tools::office::docx_content::{self, ContentBlock, TableOptions};
 use crate::mcp::tools::office::{
-    CharRange, DocProperties, FormatTarget, OfficeParams, ParagraphFormatSpec, TextFormatSpec,
+    CharRange, DocProperties, FormatTarget, ImageOptions, OfficeParams, ParagraphFormatSpec,
+    TextFormatSpec,
 };
 use crate::tool_err;
 use crate::utils::file_utils::strip_unc_prefix;
@@ -185,7 +186,7 @@ pub(crate) fn rewrite_document_properties(
     }
 
     let output = copy_package_replacing(&mut archive, &replacements)?;
-    atomic_write(path, &output).map_err(|e| tool_err!("write Office file", e))?;
+    atomic_write(path, &output).map_err(|e| super::save_failure(path, &e))?;
     Ok(updated)
 }
 
@@ -392,75 +393,213 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 // Field-code gate (batch-3 fix round, P1-1)
 // ============================================================================
 
-/// Parts that can carry a Word field. `docx-rs` 0.4.22 keeps `<w:instrText>`
-/// as an unsupported run child and reaches `run.rs:401` `unreachable!()` when
-/// such a document is written back, so every DOCX edit path refuses documents
-/// with field codes instead of panicking (the same upstream defect already
-/// affected the batch-1 TOC output; batch 3 widened it with PAGE/NUMPAGES
-/// fields in headers and footers).
-const FIELD_SCAN_PREFIXES: [&str; 2] = ["word/header", "word/footer"];
+/// Outcome of [`normalize_field_codes`].
+#[derive(Default)]
+struct FieldCodeScan {
+    /// `w:instrText` children converted to the writable carrier.
+    converted: usize,
+    /// Run children `docx-rs` can read but not write (still panicking on
+    /// `build`). Empty for a document this editor can round-trip.
+    unwritable: Vec<&'static str>,
+}
 
-/// Scans an in-memory DOCX package for field codes (`document.xml`, header and
-/// footer parts). Reading these parts is the same work `read_docx` does; no
-/// additional file IO happens here.
-fn ensure_no_field_codes_in(data: &[u8]) -> Result<(), String> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
-        .map_err(|e| tool_err!("open DOCX package", e))?;
-    for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|e| tool_err!("read DOCX package entry", e))?;
-        let name = entry.name().to_string();
-        let scanned = name == "word/document.xml"
-            || (name.ends_with(".xml")
-                && FIELD_SCAN_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix)));
-        if !scanned {
-            continue;
-        }
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut entry, &mut text)
-            .map_err(|e| tool_err!(format!("decode DOCX part '{}'", name), e))?;
-        if text.contains("instrText") {
-            return Err(field_code_error(&name));
+/// Rewrites the reader-only `RunChild::InstrTextString` into the writable
+/// `RunChild::InstrText(InstrText::Unsupported)` carrier.
+///
+/// `docx-rs 0.4.22` reads the characters of `<w:instrText>` into
+/// `RunChild::InstrTextString` (`reader/run.rs:114`) but hits
+/// `unreachable!()` on that variant while writing the document back
+/// (`documents/elements/run.rs:401`). The `InstrText` API writes exactly the
+/// same `<w:instrText>` element via `plain_text`, so the conversion keeps every
+/// field (TOC, PAGE, NUMPAGES, PAGEREF, …) intact across a read → edit → pack
+/// round trip. Without it a document that carries a page-number footer or a
+/// TOC — both of which this tool itself can write — becomes permanently
+/// uneditable.
+fn normalize_field_codes(docx: &mut docx_rs::Docx) -> FieldCodeScan {
+    let mut scan = FieldCodeScan::default();
+    for child in &mut docx.document.children {
+        scan_document_child(child, &mut scan);
+    }
+    let section = &mut docx.document.section_property;
+    for slot in [
+        section.header.as_mut(),
+        section.first_header.as_mut(),
+        section.even_header.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for child in &mut slot.1.children {
+            if let docx_rs::HeaderChild::Paragraph(para) = child {
+                scan_paragraph(para, &mut scan);
+            }
         }
     }
-    Ok(())
+    for slot in [
+        section.footer.as_mut(),
+        section.first_footer.as_mut(),
+        section.even_footer.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for child in &mut slot.1.children {
+            if let docx_rs::FooterChild::Paragraph(para) = child {
+                scan_paragraph(para, &mut scan);
+            }
+        }
+    }
+    scan
 }
 
-/// File-based variant for the entry points that have not read the package yet.
-fn ensure_no_field_codes(path: &Path) -> Result<(), String> {
-    let data = std::fs::read(path).map_err(|e| tool_err!("read DOCX file", e))?;
-    ensure_no_field_codes_in(&data)
+fn scan_document_child(child: &mut docx_rs::DocumentChild, scan: &mut FieldCodeScan) {
+    match child {
+        docx_rs::DocumentChild::Paragraph(para) => scan_paragraph(para, scan),
+        docx_rs::DocumentChild::Table(table) => scan_table(table, scan),
+        docx_rs::DocumentChild::StructuredDataTag(tag) => scan_sdt(tag, scan),
+        docx_rs::DocumentChild::TableOfContents(toc) => scan_toc(toc, scan),
+        _ => {}
+    }
 }
 
-/// User-facing error of the field-code gate.
-fn field_code_error(part: &str) -> String {
-    format!(
-        "The DOCX document contains field codes (e.g. a table of contents or page numbers) in '{}', which the DOCX editor cannot round-trip (docx-rs limitation); the file was not modified. Remove the fields first, or use operation=\"set_properties\", which works at package level.",
-        part
-    )
+fn scan_table(table: &mut docx_rs::Table, scan: &mut FieldCodeScan) {
+    for row_child in &mut table.rows {
+        #[allow(irrefutable_let_patterns)]
+        if let docx_rs::TableChild::TableRow(row) = row_child {
+            for cell_child in &mut row.cells {
+                #[allow(irrefutable_let_patterns)]
+                if let docx_rs::TableRowChild::TableCell(cell) = cell_child {
+                    for content in &mut cell.children {
+                        match content {
+                            docx_rs::TableCellContent::Paragraph(para) => scan_paragraph(para, scan),
+                            docx_rs::TableCellContent::Table(nested) => scan_table(nested, scan),
+                            docx_rs::TableCellContent::StructuredDataTag(tag) => {
+                                scan_sdt(tag, scan)
+                            }
+                            docx_rs::TableCellContent::TableOfContents(toc) => scan_toc(toc, scan),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scan_sdt(tag: &mut docx_rs::StructuredDataTag, scan: &mut FieldCodeScan) {
+    for child in &mut tag.children {
+        match child {
+            docx_rs::StructuredDataTagChild::Run(run) => scan_run(run, scan),
+            docx_rs::StructuredDataTagChild::Paragraph(para) => scan_paragraph(para, scan),
+            docx_rs::StructuredDataTagChild::Table(table) => scan_table(table, scan),
+            docx_rs::StructuredDataTagChild::StructuredDataTag(nested) => scan_sdt(nested, scan),
+            _ => {}
+        }
+    }
+}
+
+fn scan_toc(toc: &mut docx_rs::TableOfContents, scan: &mut FieldCodeScan) {
+    for content in &mut toc.before_contents {
+        if let docx_rs::TocContent::Paragraph(para) = content {
+            scan_paragraph(para, scan);
+        }
+    }
+}
+
+fn scan_paragraph(para: &mut docx_rs::Paragraph, scan: &mut FieldCodeScan) {
+    for child in &mut para.children {
+        match child {
+            docx_rs::ParagraphChild::Run(run) => scan_run(run, scan),
+            docx_rs::ParagraphChild::Insert(ins) => {
+                for child in &mut ins.children {
+                    if let docx_rs::InsertChild::Run(run) = child {
+                        scan_run(run, scan);
+                    }
+                }
+            }
+            docx_rs::ParagraphChild::Delete(del) => {
+                for child in &mut del.children {
+                    if let docx_rs::DeleteChild::Run(run) = child {
+                        scan_run(run, scan);
+                    }
+                }
+            }
+            docx_rs::ParagraphChild::MoveFrom(from) => {
+                for child in &mut from.children {
+                    if let docx_rs::MoveFromChild::Run(run) = child {
+                        scan_run(run, scan);
+                    }
+                }
+            }
+            docx_rs::ParagraphChild::MoveTo(to) => {
+                for child in &mut to.children {
+                    if let docx_rs::MoveToChild::Run(run) = child {
+                        scan_run(run, scan);
+                    }
+                }
+            }
+            docx_rs::ParagraphChild::Hyperlink(link) => {
+                for child in &mut link.children {
+                    scan_paragraph_child(child, scan);
+                }
+            }
+            docx_rs::ParagraphChild::StructuredDataTag(tag) => scan_sdt(tag, scan),
+            _ => {}
+        }
+    }
+}
+
+fn scan_paragraph_child(child: &mut docx_rs::ParagraphChild, scan: &mut FieldCodeScan) {
+    match child {
+        docx_rs::ParagraphChild::Run(run) => scan_run(run, scan),
+        docx_rs::ParagraphChild::StructuredDataTag(tag) => scan_sdt(tag, scan),
+        docx_rs::ParagraphChild::Hyperlink(link) => {
+            for child in &mut link.children {
+                scan_paragraph_child(child, scan);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_run(run: &mut docx_rs::Run, scan: &mut FieldCodeScan) {
+    for child in &mut run.children {
+        match child {
+            docx_rs::RunChild::InstrTextString(text) => {
+                let text = std::mem::take(text);
+                *child =
+                    docx_rs::RunChild::InstrText(Box::new(docx_rs::InstrText::Unsupported(text)));
+                scan.converted += 1;
+            }
+            docx_rs::RunChild::Shape(_) => scan.unwritable.push("<w:shape> in a run"),
+            _ => {}
+        }
+    }
 }
 
 // ---- DOCX string replace (docx-rs based) ----
 
+/// D10: `occurrence` is 1 = replace the first match (the default) and 0 =
+/// replace every match; the walk stops as soon as the request is satisfied.
 pub(crate) fn edit_docx_string(
     path: &Path,
     old_str: &str,
     new_str: &str,
+    occurrence: usize,
 ) -> Result<(String, usize), String> {
     let data = std::fs::read(path).map_err(|e| tool_err!("read DOCX file", e))?;
-    ensure_no_field_codes_in(&data)?;
     let mut docx = docx_rs::read_docx(&data).map_err(|e| tool_err!("parse DOCX", e))?;
 
     let mut replaced_count: usize = 0;
+    let mut budget = occurrence_budget(occurrence);
 
     for child in &mut docx.document.children {
+        if budget == Some(0) {
+            break;
+        }
         if let docx_rs::DocumentChild::Paragraph(para) = child {
-            replaced_count += replace_paragraph_text(para, old_str, new_str);
+            replaced_count += replace_paragraph_text(para, old_str, new_str, &mut budget);
         } else if let docx_rs::DocumentChild::Table(table) = child {
-            replaced_count += replace_table_text(table, old_str, new_str);
+            replaced_count += replace_table_text(table, old_str, new_str, &mut budget);
         }
     }
 
@@ -482,24 +621,45 @@ pub(crate) fn edit_docx_string(
     ))
 }
 
-fn replace_paragraph_text(para: &mut docx_rs::Paragraph, old: &str, new: &str) -> usize {
+/// Remaining replacements: `None` = unlimited (occurrence 0), `Some(0)` =
+/// stop. Shared by the paragraph/table walks so `occurrence=1` stops at the
+/// very first hit in document order.
+type ReplaceBudget = Option<usize>;
+
+fn occurrence_budget(occurrence: usize) -> ReplaceBudget {
+    (occurrence != 0).then_some(occurrence)
+}
+
+fn budget_exhausted(budget: &ReplaceBudget) -> bool {
+    *budget == Some(0)
+}
+
+fn replace_paragraph_text(
+    para: &mut docx_rs::Paragraph,
+    old: &str,
+    new: &str,
+    budget: &mut ReplaceBudget,
+) -> usize {
     let mut count = 0;
     for child in &mut para.children {
+        if budget_exhausted(budget) {
+            break;
+        }
         match child {
             docx_rs::ParagraphChild::Run(run) => {
-                count += replace_run_text(run, old, new);
+                count += replace_run_text(run, old, new, budget);
             }
             docx_rs::ParagraphChild::Insert(ins) => {
                 for ic in &mut ins.children {
                     if let docx_rs::InsertChild::Run(run) = ic {
-                        count += replace_run_text(run, old, new);
+                        count += replace_run_text(run, old, new, budget);
                     }
                 }
             }
             docx_rs::ParagraphChild::Hyperlink(hl) => {
                 for hc in &mut hl.children {
                     if let docx_rs::ParagraphChild::Run(run) = hc {
-                        count += replace_run_text(run, old, new);
+                        count += replace_run_text(run, old, new, budget);
                     }
                 }
             }
@@ -509,30 +669,65 @@ fn replace_paragraph_text(para: &mut docx_rs::Paragraph, old: &str, new: &str) -
     count
 }
 
-fn replace_run_text(run: &mut docx_rs::Run, old: &str, new: &str) -> usize {
+fn replace_run_text(
+    run: &mut docx_rs::Run,
+    old: &str,
+    new: &str,
+    budget: &mut ReplaceBudget,
+) -> usize {
     let mut count = 0;
     for child in &mut run.children {
+        if budget_exhausted(budget) {
+            break;
+        }
         if let docx_rs::RunChild::Text(ref mut t) = child {
             if t.text.contains(old) {
-                t.text = t.text.replace(old, new);
-                count += 1;
+                // D10: a run counts as hits, not as one hit.
+                let hits = t.text.matches(old).count();
+                let allowed = match budget {
+                    None => hits,
+                    Some(remaining) => hits.min(*remaining),
+                };
+                if allowed == 0 {
+                    continue;
+                }
+                if allowed == hits {
+                    t.text = t.text.replace(old, new);
+                } else {
+                    t.text = t.text.replacen(old, new, allowed);
+                }
+                if let Some(remaining) = budget.as_mut() {
+                    *remaining -= allowed;
+                }
+                count += allowed;
             }
         }
     }
     count
 }
 
-fn replace_table_text(table: &mut docx_rs::Table, old: &str, new: &str) -> usize {
+fn replace_table_text(
+    table: &mut docx_rs::Table,
+    old: &str,
+    new: &str,
+    budget: &mut ReplaceBudget,
+) -> usize {
     let mut count = 0;
     for row_child in &mut table.rows {
+        if budget_exhausted(budget) {
+            break;
+        }
         #[allow(irrefutable_let_patterns)]
         if let docx_rs::TableChild::TableRow(row) = row_child {
             for cell_child in &mut row.cells {
+                if budget_exhausted(budget) {
+                    break;
+                }
                 #[allow(irrefutable_let_patterns)]
                 if let docx_rs::TableRowChild::TableCell(cell) = cell_child {
                     for content in &mut cell.children {
                         if let docx_rs::TableCellContent::Paragraph(para) = content {
-                            count += replace_paragraph_text(para, old, new);
+                            count += replace_paragraph_text(para, old, new, budget);
                         }
                     }
                 }
@@ -553,12 +748,6 @@ pub(crate) fn edit_docx_complex(
     working_dir: &Path,
 ) -> FileEditResult {
     let display_path = strip_unc_prefix(&canonical_path.to_string_lossy());
-
-    // P1-1: field codes (TOC/PAGE) make docx-rs panic while packing, so the
-    // complex edit paths refuse them before a handler opens the document.
-    if let Err(e) = ensure_no_field_codes(canonical_path) {
-        return edit_failure(&display_path, mode, e);
-    }
 
     match mode {
         "office_insert" => edit_docx_insert(canonical_path, &display_path, op, working_dir),
@@ -900,9 +1089,16 @@ fn build_insert_children(
     let blocks: &[ContentBlock] = op.blocks.as_deref().unwrap_or(&[]);
     docx_content::ensure_docx_styles(docx, blocks);
     let Some(blocks) = op.blocks.as_deref() else {
-        return Ok(markdown_to_docx_children(
+        // D05: markdown images are embedded for real; an image that cannot be
+        // embedded is reported instead of being dropped.
+        let (children, warnings) = docx_content::markdown_to_children_with_images(
             op.markdown.as_deref().unwrap_or(""),
-        ));
+            working_dir,
+        )?;
+        if !warnings.is_empty() {
+            return Err(warnings.join("; "));
+        }
+        return Ok(children);
     };
     let numbering = if docx_content::blocks_need_numbering(blocks) {
         Some(docx_content::ensure_list_numbering(docx, blocks))
@@ -1168,13 +1364,23 @@ fn restore_toc_pictures(toc: &mut docx_rs::TableOfContents, images: &ReaderImage
 ///
 /// Every DOCX edit path funnels through here so the reader-only media bytes are
 /// re-attached exactly once before `build` registers the media parts.
+/// The single choke point of every DOCX write path.
+///
+/// Normalizing the model here keeps field codes (TOC/PAGE/…, see
+/// [`normalize_field_codes`]) alive instead of refusing the document, and turns
+/// the remaining upstream `unreachable!()`/`todo!()` writer gaps into a normal
+/// `success:false` result before anything is written.
 fn pack_docx(mut docx: docx_rs::Docx, path: &Path) -> Result<(), String> {
+    let scan = normalize_field_codes(&mut docx);
+    if !scan.unwritable.is_empty() {
+        return Err(format!(
+            "The DOCX document contains elements the DOCX editor cannot round-trip ({}) (docx-rs limitation); the file was not modified. Use operation=\"set_properties\", which works at package level.",
+            scan.unwritable.join(", ")
+        ));
+    }
     restore_picture_bytes(&mut docx);
-    let mut output = Vec::new();
-    docx.build()
-        .pack(&mut std::io::Cursor::new(&mut output))
-        .map_err(|e| tool_err!("build DOCX", e))?;
-    atomic_write(path, &output).map_err(|e| tool_err!("write DOCX", e))?;
+    let output = docx_content::pack_docx_bytes(docx)?;
+    atomic_write(path, &output).map_err(|e| super::save_failure(path, &e))?;
     Ok(())
 }
 
@@ -1253,27 +1459,121 @@ fn edit_docx_insert(
     let inserted_count = new_children.len();
 
     // Handle insert positioning: find target element by text, insert before/after/at end
-    let preview_msg = if !find_text.is_empty() {
-        let target_idx = find_target_index(&docx.document.children, find_text);
-        let insert_idx = match location {
-            "before" => target_idx.unwrap_or(docx.document.children.len()),
-            "after" => target_idx
-                .map(|i| i + 1)
-                .unwrap_or(docx.document.children.len()),
-            _ => docx.document.children.len(),
+    let preview_msg = if let Some(index) = op.paragraph_index {
+        // r6-office-23 (F-O2): the index anchor addresses the N-th top-level
+        // paragraph directly (the same enumeration read_mode=outline reports
+        // as [pN]); `location` defaults to `after`, like the find_text path.
+        let position = match paragraph_position(&docx.document.children, index) {
+            Some(position) => position,
+            None => {
+                let paragraph_count = count_paragraphs(&docx.document.children);
+                return edit_failure(
+                    display_path,
+                    "office_insert",
+                    format!(
+                        "paragraph_index {} is out of range (the document has {} paragraph(s)).",
+                        index, paragraph_count
+                    ),
+                );
+            }
         };
-        docx.document
-            .children
-            .splice(insert_idx..insert_idx, new_children);
-        if target_idx.is_some() {
-            format!(
-                "Inserted content {} text '{}' in DOCX document.",
-                location, find_text
-            )
+        match location {
+            "before" => {
+                docx.document
+                    .children
+                    .splice(position..position, new_children);
+                format!(
+                    "Inserted content before paragraph {} in DOCX document.",
+                    index
+                )
+            }
+            "after" => {
+                docx.document
+                    .children
+                    .splice(position + 1..position + 1, new_children);
+                format!(
+                    "Inserted content after paragraph {} in DOCX document.",
+                    index
+                )
+            }
+            "replace" => {
+                docx.document
+                    .children
+                    .splice(position..=position, new_children);
+                format!("Replaced paragraph {} in DOCX document.", index)
+            }
+            other => {
+                return edit_failure(
+                    display_path,
+                    "office_insert",
+                    format!(
+                        "location \"{}\" is not supported with paragraph_index: use before | after | replace.",
+                        other
+                    ),
+                );
+            }
+        }
+    } else if !find_text.is_empty() {
+        let target_idx = find_target_index(&docx.document.children, find_text);
+        // D01: `location="replace"` replaces the anchor element with the
+        // payload. It previously fell into the catch-all branch below, which
+        // appended the payload at the end of the document and still reported
+        // success — the payload never landed where the caller asked.
+        if location == "replace" {
+            let Some(target_idx) = target_idx else {
+                return edit_failure(
+                    display_path,
+                    "office_insert",
+                    format!(
+                        "Could not find '{}' in the DOCX document: location=\"replace\" needs the anchor text to replace. Please verify the exact text.",
+                        find_text
+                    ),
+                );
+            };
+            docx.document
+                .children
+                .splice(target_idx..=target_idx, new_children);
+            format!("Replaced the element containing '{}' with the inserted content.", find_text)
         } else {
-            "Inserted content at end of DOCX document.".to_string()
+            if !matches!(location, "before" | "after") {
+                return edit_failure(
+                    display_path,
+                    "office_insert",
+                    format!(
+                        "location \"{}\" is not supported for insert: use before | after | replace.",
+                        location
+                    ),
+                );
+            }
+            let insert_idx = match location {
+                "before" => target_idx.unwrap_or(docx.document.children.len()),
+                _ => target_idx
+                    .map(|i| i + 1)
+                    .unwrap_or(docx.document.children.len()),
+            };
+            docx.document
+                .children
+                .splice(insert_idx..insert_idx, new_children);
+            if target_idx.is_some() {
+                format!(
+                    "Inserted content {} text '{}' in DOCX document.",
+                    location, find_text
+                )
+            } else {
+                "Inserted content at end of DOCX document.".to_string()
+            }
         }
     } else {
+        if !matches!(location, "after") {
+            return edit_failure(
+                display_path,
+                "office_insert",
+                format!(
+                    "location \"{}\" needs find_text or paragraph_index: an insert without an anchor always appends at the end of the document.",
+                    location
+                ),
+            );
+        }
         docx.document.children.extend(new_children);
         "Inserted content at end of DOCX document.".to_string()
     };
@@ -1316,6 +1616,11 @@ fn edit_docx_replace(
     working_dir: &Path,
 ) -> FileEditResult {
     const MODE: &str = "office_replace";
+    // r6-office-23 (F-O2): the index anchor replaces the N-th top-level
+    // paragraph (the find_text path below is unchanged).
+    if let Some(index) = op.paragraph_index {
+        return edit_docx_replace_at_index(path, display_path, op, index, working_dir);
+    }
     let find_text = match op.find_text.as_deref() {
         Some(t) if !t.is_empty() => t,
         _ => {
@@ -1336,12 +1641,15 @@ fn edit_docx_replace(
         return edit_docx_replace_block(path, display_path, op, working_dir);
     }
 
-    if op.blocks.is_some() {
+    // D02: a markdown payload is element-replaced content too. It used to fall
+    // through to the string path below, which read `new_string` (absent) as the
+    // empty string — the anchor was blanked and the payload was dropped.
+    if op.blocks.is_some() || docx_content::non_empty(op.markdown.as_deref()).is_some() {
         if op.new_string.is_some() {
             return edit_failure(
                 display_path,
                 MODE,
-                "'blocks' and 'new_string' are mutually exclusive for replace.".to_string(),
+                "'blocks'/'markdown' and 'new_string' are mutually exclusive for replace.".to_string(),
             );
         }
         return edit_docx_replace_with_blocks(path, display_path, op, find_text, working_dir);
@@ -1349,7 +1657,7 @@ fn edit_docx_replace(
 
     let new_text = op.new_string.as_deref().unwrap_or("");
 
-    match edit_docx_string(path, find_text, new_text) {
+    match edit_docx_string(path, find_text, new_text, 0) {
         Ok((msg, count)) => FileEditResult {
             file: display_path.to_string(),
             success: true,
@@ -1367,6 +1675,296 @@ fn edit_docx_replace(
     }
 }
 
+/// `replace` with `paragraph_index` (r6-office-23/F-O2): the N-th top-level
+/// paragraph is replaced by `blocks` (element replacement) or by `new_string`
+/// (content replacement; the paragraph properties and the first run's
+/// character properties are kept, the rule `set_cell` uses for table cells).
+fn edit_docx_replace_at_index(
+    path: &Path,
+    display_path: &str,
+    op: &OfficeParams,
+    index: usize,
+    working_dir: &Path,
+) -> FileEditResult {
+    const MODE: &str = "office_replace";
+    let has_blocks = op
+        .blocks
+        .as_deref()
+        .is_some_and(|blocks| !blocks.is_empty());
+    if has_blocks && op.new_string.is_some() {
+        return edit_failure(
+            display_path,
+            MODE,
+            "'blocks' and 'new_string' are mutually exclusive for replace.".to_string(),
+        );
+    }
+    if !has_blocks && op.new_string.is_none() {
+        return edit_failure(
+            display_path,
+            MODE,
+            "'new_string' or 'blocks' is required for replace with paragraph_index.".to_string(),
+        );
+    }
+
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) => return edit_failure(display_path, MODE, tool_err!("read DOCX", e)),
+    };
+    let mut docx = match docx_rs::read_docx(&data) {
+        Ok(docx) => docx,
+        Err(e) => return edit_failure(display_path, MODE, tool_err!("parse DOCX", e)),
+    };
+    let position = match paragraph_position(&docx.document.children, index) {
+        Some(position) => position,
+        None => {
+            let paragraph_count = count_paragraphs(&docx.document.children);
+            return edit_failure(
+                display_path,
+                MODE,
+                format!(
+                    "paragraph_index {} is out of range (the document has {} paragraph(s)).",
+                    index, paragraph_count
+                ),
+            );
+        }
+    };
+
+    let preview = if has_blocks {
+        let new_children = match build_insert_children(&mut docx, op, working_dir) {
+            Ok(children) => children,
+            Err(e) => return edit_failure(display_path, MODE, e),
+        };
+        let inserted_count = new_children.len();
+        docx.document
+            .children
+            .splice(position..=position, new_children);
+        format!(
+            "Replaced paragraph {} with {} block element(s).",
+            index, inserted_count
+        )
+    } else {
+        let paragraph = match docx.document.children.get_mut(position) {
+            Some(docx_rs::DocumentChild::Paragraph(paragraph)) => paragraph,
+            _ => {
+                return edit_failure(
+                    display_path,
+                    MODE,
+                    "paragraph_index does not point to a paragraph".to_string(),
+                )
+            }
+        };
+        replace_paragraph_content(paragraph, op.new_string.as_deref().unwrap_or(""));
+        format!("Replaced the content of paragraph {}.", index)
+    };
+
+    if let Err(e) = pack_docx(docx, path) {
+        return edit_failure(display_path, MODE, e);
+    }
+    FileEditResult {
+        file: display_path.to_string(),
+        success: true,
+        error: None,
+        mode: Some(MODE.to_string()),
+        replacements: Some(1),
+        lines: None,
+        inserted_lines: None,
+        deleted_lines: None,
+        preview: Some(vec![preview]),
+        total_lines: None,
+        created: Some(false),
+    }
+}
+
+/// Position of the `index`-th top-level paragraph among `children` — the same
+/// enumeration `read_mode=outline` reports as `[pN]` (paragraphs inside tables
+/// are not counted, tables are addressed separately).
+fn paragraph_position(children: &[docx_rs::DocumentChild], index: usize) -> Option<usize> {
+    let mut seen = 0usize;
+    for (position, child) in children.iter().enumerate() {
+        if let docx_rs::DocumentChild::Paragraph(_) = child {
+            if seen == index {
+                return Some(position);
+            }
+            seen += 1;
+        }
+    }
+    None
+}
+
+/// Replaces the content of one paragraph with a single run holding `text`,
+/// keeping the paragraph properties and the first run's character properties.
+fn replace_paragraph_content(paragraph: &mut docx_rs::Paragraph, text: &str) {
+    let mut run_property = None;
+    for child in &paragraph.children {
+        if let docx_rs::ParagraphChild::Run(run) = child {
+            run_property = Some(run.run_property.clone());
+            break;
+        }
+    }
+    let mut run = docx_rs::Run::new().add_text(text);
+    if let Some(run_property) = run_property {
+        run.run_property = run_property;
+    }
+    paragraph.children = vec![docx_rs::ParagraphChild::Run(Box::new(run))];
+}
+
+/// Number of top-level tables.
+fn count_tables(children: &[docx_rs::DocumentChild]) -> usize {
+    children
+        .iter()
+        .filter(|child| matches!(child, docx_rs::DocumentChild::Table(_)))
+        .count()
+}
+
+/// Mutable access to the `index`-th top-level table (document order).
+fn table_at_mut(docx: &mut docx_rs::Docx, index: usize) -> Option<&mut docx_rs::Table> {
+    let mut seen = 0usize;
+    for child in docx.document.children.iter_mut() {
+        if let docx_rs::DocumentChild::Table(table) = child {
+            if seen == index {
+                return Some(table.as_mut());
+            }
+            seen += 1;
+        }
+    }
+    None
+}
+
+/// One resolved cell address of a DOCX table (M-3).
+struct ResolvedCell {
+    /// Row entry index (a `tr` of `table.rows`).
+    row: usize,
+    /// Cell entry index inside `table.rows[row].cells`.
+    cell: usize,
+    /// Grid column the anchor cell starts at (0-based).
+    grid_column: usize,
+    /// `true` when the requested address fell inside a merged region.
+    moved: bool,
+}
+
+/// Grid span of one cell (`w:gridSpan`, default 1). The docx-rs cell property
+/// exposes no getters, so the value is read through its serialized form
+/// (`{"gridSpan": n, "verticalMerge": "continue" | "restart"}`).
+fn cell_grid_span(cell: &docx_rs::TableCell) -> usize {
+    serde_json::to_value(&cell.property)
+        .ok()
+        .and_then(|property| property.get("gridSpan")?.as_u64())
+        .map(|span| span as usize)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Vertical-merge state of one cell (`"continue"`/`"restart"`, `None` when
+/// the cell is not part of a vertical merge).
+fn cell_vertical_merge(cell: &docx_rs::TableCell) -> Option<String> {
+    serde_json::to_value(&cell.property)
+        .ok()?
+        .get("verticalMerge")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The cell entry of one row that covers the grid column `col_index`
+/// (0-based; a `w:gridSpan` cell covers several columns). Returns the entry
+/// index and the grid column the cell starts at.
+fn grid_cell(
+    table: &docx_rs::Table,
+    table_index: usize,
+    row_index: usize,
+    col_index: usize,
+) -> Result<(usize, usize), String> {
+    let row = docx_content::table_row(table, row_index)?;
+    let mut start = 0usize;
+    for (cell_index, child) in row.cells.iter().enumerate() {
+        let docx_rs::TableRowChild::TableCell(cell) = child;
+        let span = cell_grid_span(cell);
+        if col_index < start + span {
+            return Ok((cell_index, start));
+        }
+        start += span;
+    }
+    Err(format!(
+        "col_index {} out of range (0-{}) in table {} row {}",
+        col_index,
+        start.saturating_sub(1),
+        table_index,
+        row_index
+    ))
+}
+
+/// Resolves a `(row_index, col_index)` cell address against merged cells
+/// (M-3): `col_index` counts grid columns, and an address inside a vertically
+/// merged region resolves to the region's anchor (its top `w:vMerge="restart"`
+/// cell). For a table without merges this is exactly `rows[row].cells[col]`.
+fn resolve_table_cell(
+    table: &docx_rs::Table,
+    table_index: usize,
+    row_index: usize,
+    col_index: usize,
+) -> Result<ResolvedCell, String> {
+    let row_count = table.rows.len();
+    if row_index >= row_count {
+        return Err(format!(
+            "row_index {} out of range (0-{}) in table {}",
+            row_index,
+            row_count.saturating_sub(1),
+            table_index
+        ));
+    }
+    // Vertical merge: while the addressed cell is a `w:vMerge="continue"`
+    // entry the anchor sits above it. Every row resolves the same *grid
+    // column* on its own layout — a horizontal merge in a row above shifts
+    // its cell-entry indices (P1-1), so reusing the addressed row's entry
+    // index would climb the wrong column.
+    let mut anchor_row = row_index;
+    loop {
+        let (cell_index, _) = grid_cell(table, table_index, anchor_row, col_index)?;
+        let row = docx_content::table_row(table, anchor_row)?;
+        let cell = match row.cells.get(cell_index) {
+            Some(docx_rs::TableRowChild::TableCell(cell)) => cell,
+            _ => return Err("the cell index does not point to a table cell".to_string()),
+        };
+        if cell_vertical_merge(cell).as_deref() != Some("continue") || anchor_row == 0 {
+            break;
+        }
+        anchor_row -= 1;
+    }
+    // Fetch the anchor's own entry index and grid start (its row may merge
+    // horizontally with a different span layout).
+    let (anchor_cell, anchor_column) = grid_cell(table, table_index, anchor_row, col_index)?;
+    Ok(ResolvedCell {
+        row: anchor_row,
+        cell: anchor_cell,
+        grid_column: anchor_column,
+        moved: anchor_row != row_index || anchor_column != col_index,
+    })
+}
+
+/// Preview note of an address that resolved into a merged region (M-3).
+fn merged_note(resolved: &ResolvedCell, row_index: usize, col_index: usize) -> String {
+    if !resolved.moved {
+        return String::new();
+    }
+    format!(
+        " (row {}, col {} falls inside the merged region anchored at row {}, col {})",
+        row_index, col_index, resolved.row, resolved.grid_column
+    )
+}
+
+/// Mutable access to one cell entry of a table (the indices come from
+/// [`resolve_table_cell`]).
+fn table_cell_entry_mut(
+    table: &mut docx_rs::Table,
+    row_index: usize,
+    cell_index: usize,
+) -> Result<&mut docx_rs::TableCell, String> {
+    let row = docx_content::table_row_mut(table, row_index)?;
+    match row.cells.get_mut(cell_index) {
+        Some(docx_rs::TableRowChild::TableCell(cell)) => Ok(cell),
+        _ => Err("the cell index does not point to a table cell".to_string()),
+    }
+}
+
 /// `replace` with `blocks`: the first paragraph/table containing `find_text`
 /// is replaced by the mapped blocks (element-level replacement).
 fn edit_docx_replace_with_blocks(
@@ -1377,12 +1975,16 @@ fn edit_docx_replace_with_blocks(
     working_dir: &Path,
 ) -> FileEditResult {
     const MODE: &str = "office_replace";
-    let blocks = op.blocks.as_deref().unwrap_or(&[]);
-    if blocks.is_empty() {
+    let has_blocks = op
+        .blocks
+        .as_deref()
+        .is_some_and(|blocks| !blocks.is_empty());
+    let has_markdown = docx_content::non_empty(op.markdown.as_deref()).is_some();
+    if !has_blocks && !has_markdown {
         return edit_failure(
             display_path,
             MODE,
-            "'blocks' must not be empty for replace.".to_string(),
+            "'blocks' or 'markdown' must not be empty for an element replace.".to_string(),
         );
     }
 
@@ -1446,6 +2048,11 @@ fn edit_docx_replace_with_blocks(
 }
 
 fn edit_docx_delete(path: &Path, display_path: &str, op: &OfficeParams) -> FileEditResult {
+    // r6-office-23 (F-O2): the index anchor removes the N-th top-level
+    // paragraph (the find_text/element_type paths below are unchanged).
+    if let Some(index) = op.paragraph_index {
+        return edit_docx_delete_at_index(path, display_path, index);
+    }
     // F-D9: the block locations delete a whole block instead of every
     // occurrence of a text.
     if matches!(
@@ -1454,11 +2061,32 @@ fn edit_docx_delete(path: &Path, display_path: &str, op: &OfficeParams) -> FileE
     ) {
         return edit_docx_delete_block(path, display_path, op);
     }
+    // D03: `element_type` names the element to remove. Previously only
+    // `table` reached a real delete; every other value fell through to the
+    // string path and merely blanked the anchor text (returning success), so
+    // the paragraph/heading/image stayed in the document.
     if let Some(ref find_text) = op.find_text {
-        if let Some(ref el_type) = op.element_type {
-            if el_type == "table" {
-                return edit_docx_delete_table(path, display_path, find_text);
+        match op.element_type.as_deref() {
+            Some("table") => return edit_docx_delete_table(path, display_path, find_text),
+            Some("paragraph" | "heading" | "image" | "any") => {
+                return edit_docx_delete_element(
+                    path,
+                    display_path,
+                    find_text,
+                    op.element_type.as_deref().unwrap_or("any"),
+                )
             }
+            Some(other) => {
+                return edit_failure(
+                    display_path,
+                    "office_delete",
+                    format!(
+                        "Unsupported element_type \"{}\": use paragraph | heading | table | image | any.",
+                        other
+                    ),
+                )
+            }
+            None => {}
         }
     }
 
@@ -1481,7 +2109,7 @@ fn edit_docx_delete(path: &Path, display_path: &str, op: &OfficeParams) -> FileE
         }
     };
 
-    match edit_docx_string(path, find_text, "") {
+    match edit_docx_string(path, find_text, "", 0) {
         Ok((msg, count)) => FileEditResult {
             file: display_path.to_string(),
             success: true,
@@ -1508,6 +2136,187 @@ fn edit_docx_delete(path: &Path, display_path: &str, op: &OfficeParams) -> FileE
             total_lines: None,
             created: None,
         },
+    }
+}
+
+/// `delete` with `paragraph_index` (r6-office-23/F-O2): removes the N-th
+/// top-level paragraph.
+fn edit_docx_delete_at_index(path: &Path, display_path: &str, index: usize) -> FileEditResult {
+    const MODE: &str = "office_delete";
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) => return edit_failure(display_path, MODE, tool_err!("read DOCX", e)),
+    };
+    let mut docx = match docx_rs::read_docx(&data) {
+        Ok(docx) => docx,
+        Err(e) => return edit_failure(display_path, MODE, tool_err!("parse DOCX", e)),
+    };
+    let position = match paragraph_position(&docx.document.children, index) {
+        Some(position) => position,
+        None => {
+            let paragraph_count = count_paragraphs(&docx.document.children);
+            return edit_failure(
+                display_path,
+                MODE,
+                format!(
+                    "paragraph_index {} is out of range (the document has {} paragraph(s)).",
+                    index, paragraph_count
+                ),
+            );
+        }
+    };
+    docx.document.children.remove(position);
+    if let Err(e) = pack_docx(docx, path) {
+        return edit_failure(display_path, MODE, e);
+    }
+    FileEditResult {
+        file: display_path.to_string(),
+        success: true,
+        error: None,
+        mode: Some(MODE.to_string()),
+        replacements: Some(1),
+        lines: None,
+        inserted_lines: None,
+        deleted_lines: Some(1),
+        preview: Some(vec![format!(
+            "Deleted paragraph {} from DOCX document.",
+            index
+        )]),
+        total_lines: None,
+        created: Some(false),
+    }
+}
+
+/// True when the paragraph carries an embedded drawing (`w:drawing`, i.e. a
+/// picture or another embedded object) in any of its runs.
+fn paragraph_has_drawing(para: &docx_rs::Paragraph) -> bool {
+    fn run_has_drawing(run: &docx_rs::Run) -> bool {
+        run.children
+            .iter()
+            .any(|child| matches!(child, docx_rs::RunChild::Drawing(_)))
+    }
+    para.children.iter().any(|child| match child {
+        docx_rs::ParagraphChild::Run(run) => run_has_drawing(run),
+        docx_rs::ParagraphChild::Insert(ins) => ins.children.iter().any(|ic| {
+            matches!(ic, docx_rs::InsertChild::Run(run) if run_has_drawing(run))
+        }),
+        docx_rs::ParagraphChild::Hyperlink(link) => {
+            link.children.iter().any(|hc| match hc {
+                docx_rs::ParagraphChild::Run(run) => run_has_drawing(run),
+                _ => false,
+            })
+        }
+        _ => false,
+    })
+}
+
+/// `delete` with `element_type` (D03): removes the addressed top-level element
+/// instead of blanking its text.
+///
+/// The anchor is the first top-level element whose text contains `find_text`;
+/// the element type then decides whether that element is the target:
+///
+/// * `paragraph` — the paragraph is removed;
+/// * `heading` — only a `Heading1..Heading9` paragraph qualifies, any other
+///   match fails loudly;
+/// * `image` — the first paragraph that carries a drawing and contains
+///   `find_text`; when the anchor text lives in another paragraph (pictures
+///   are rarely the text anchor), the first paragraph carrying a drawing is
+///   removed instead;
+/// * `any` — the matched element, paragraph or table.
+fn edit_docx_delete_element(
+    path: &Path,
+    display_path: &str,
+    find_text: &str,
+    element_type: &str,
+) -> FileEditResult {
+    const MODE: &str = "office_delete";
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) => return edit_failure(display_path, MODE, tool_err!("read DOCX", e)),
+    };
+    let mut docx = match docx_rs::read_docx(&data) {
+        Ok(docx) => docx,
+        Err(e) => return edit_failure(display_path, MODE, tool_err!("parse DOCX", e)),
+    };
+    let children = &docx.document.children;
+    let anchor = find_target_index(children, find_text);
+
+    let target = match element_type {
+        "paragraph" | "any" => anchor.filter(|index| {
+            matches!(children.get(*index), Some(docx_rs::DocumentChild::Paragraph(_)))
+        }),
+        "heading" => {
+            let matched = anchor.and_then(|index| match children.get(index) {
+                Some(docx_rs::DocumentChild::Paragraph(para)) => {
+                    Some((index, heading_level(para).is_some()))
+                }
+                _ => None,
+            });
+            match matched {
+                Some((_, true)) => anchor,
+                Some((index, false)) => {
+                    return edit_failure(
+                        display_path,
+                        MODE,
+                        format!(
+                            "The element containing '{}' is paragraph {} but not a heading (Heading1..Heading9): element_type=\"heading\" only removes headings.",
+                            find_text, index
+                        ),
+                    )
+                }
+                None => None,
+            }
+        }
+        "image" => anchor
+            .filter(|index| match children.get(*index) {
+                Some(docx_rs::DocumentChild::Paragraph(para)) => paragraph_has_drawing(para),
+                _ => false,
+            })
+            .or_else(|| {
+                children.iter().position(|child| match child {
+                    docx_rs::DocumentChild::Paragraph(para) => paragraph_has_drawing(para),
+                    _ => false,
+                })
+            }),
+        _ => None,
+    };
+
+    let Some(target) = target else {
+        return edit_failure(
+            display_path,
+            MODE,
+            format!(
+                "Could not find a {} element containing '{}' in the DOCX document. Please verify the exact text (read_mode=\"outline\" lists the top-level paragraphs).",
+                element_type, find_text
+            ),
+        );
+    };
+
+    let removed = docx.document.children.remove(target);
+    let removed_kind = match removed {
+        docx_rs::DocumentChild::Paragraph(_) => "paragraph",
+        docx_rs::DocumentChild::Table(_) => "table",
+        _ => "element",
+    };
+    if let Err(e) = pack_docx(docx, path) {
+        return edit_failure(display_path, MODE, e);
+    }
+    FileEditResult {
+        file: display_path.to_string(),
+        success: true,
+        error: None,
+        mode: Some(MODE.to_string()),
+        replacements: Some(1),
+        lines: None,
+        inserted_lines: None,
+        deleted_lines: Some(1),
+        preview: Some(vec![format!(
+            "Deleted the {} at element {} containing '{}' from the DOCX document.",
+            removed_kind, target, find_text
+        )]),
+        total_lines: None,
+        created: Some(false),
     }
 }
 
@@ -2065,6 +2874,38 @@ fn apply_format_to_paragraph(
 /// `format` with `format_options`: dispatches on the resolved target and
 /// applies the matching spec. Style ids requested by the specs are registered
 /// first so no `w:pStyle`/`w:tblStyle` reference is left dangling.
+/// `(w, h)` of the document's page size in twips, read from the raw
+/// `word/document.xml` (the last `w:pgSz` is the body-level section property).
+/// `docx-rs` keeps `PageSize`'s fields private, so the current size is read
+/// from the package instead of the parsed model (D11).
+fn current_page_size_twips(data: &[u8], path: &Path) -> Option<(u32, u32)> {
+    let xml = read_package_part(data, "word/document.xml")?;
+    let mut result = None;
+    for chunk in xml.split("<w:pgSz").skip(1) {
+        let tag = chunk.split('>').next().unwrap_or("");
+        let read = |name: &str| -> Option<u32> {
+            let key = format!("w:{}=\"", name);
+            let start = tag.find(&key)? + key.len();
+            let end = tag[start..].find('"')? + start;
+            tag[start..end].parse().ok()
+        };
+        if let (Some(width), Some(height)) = (read("w"), read("h")) {
+            result = Some((width, height));
+        }
+    }
+    let _ = path;
+    result
+}
+
+/// Reads one part of an in-memory DOCX package as text.
+fn read_package_part(data: &[u8], part: &str) -> Option<String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).ok()?;
+    let mut entry = archive.by_name(part).ok()?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut entry, &mut text).ok()?;
+    Some(text)
+}
+
 fn edit_docx_format_options(path: &Path, display_path: &str, op: &OfficeParams) -> FileEditResult {
     const MODE: &str = "office_format";
     let options = match op.format_options.as_ref() {
@@ -2120,7 +2961,11 @@ fn edit_docx_format_options(path: &Path, display_path: &str, op: &OfficeParams) 
             None => Err("target=\"table\" requires format_options.table.".to_string()),
         },
         FormatTarget::Document => match options.document.as_ref() {
-            Some(spec) => docx_content::apply_document_format(&mut docx, spec)
+            Some(spec) => docx_content::apply_document_format(
+                &mut docx,
+                spec,
+                current_page_size_twips(&data, path),
+            )
                 .map(|()| (1, "Applied page settings to the DOCX document.".to_string())),
             None => Err("target=\"document\" requires format_options.document.".to_string()),
         },
@@ -2166,7 +3011,16 @@ fn format_docx_text(
         .format_options
         .as_ref()
         .and_then(|options| options.target_ref.as_ref());
-    let paragraph_index = refs.and_then(|refs| refs.paragraph_index);
+    // r6-office-23 (F-O2/D-3): the top-level `paragraph_index` and
+    // `target_ref.paragraph_index` are aliases (resolution rejects a
+    // disagreement).
+    let paragraph_index = crate::mcp::tools::office::resolve_paragraph_index(op)?;
+    // r6-office-23 (F-O4a): row_index/col_index scope the runs to one cell.
+    let row = refs.and_then(|refs| refs.row_index).or(op.row_index);
+    let col = refs.and_then(|refs| refs.col_index).or(op.col_index);
+    if row.is_some() || col.is_some() {
+        return format_docx_text_in_cell(docx, op, spec, row.unwrap_or(0), col.unwrap_or(0));
+    }
 
     if let Some(range) = refs.and_then(|refs| refs.char_range) {
         let index = match paragraph_index {
@@ -2268,6 +3122,94 @@ fn format_docx_text(
     ))
 }
 
+/// `target=text` scoped to one cell (r6-office-23/F-O4a): formats the runs of
+/// the addressed cell's paragraphs — the `find_text` matches, or every run
+/// when no find_text is given.
+fn format_docx_text_in_cell(
+    docx: &mut docx_rs::Docx,
+    op: &OfficeParams,
+    spec: &TextFormatSpec,
+    row_index: usize,
+    col_index: usize,
+) -> Result<(usize, String), String> {
+    // A character range addresses exactly one paragraph, which the cell scope
+    // (all paragraphs of the cell) cannot express — defense in depth for the
+    // entry-point validation.
+    if let Some(range) = op
+        .format_options
+        .as_ref()
+        .and_then(|options| options.target_ref.as_ref())
+        .and_then(|refs| refs.char_range)
+    {
+        return Err(format!(
+            "format_options.target_ref.char_range is not supported together with row_index/col_index (got {}..{}): the range applies to exactly one paragraph.",
+            range.start, range.end
+        ));
+    }
+    let table_index = op
+        .format_options
+        .as_ref()
+        .and_then(|options| options.target_ref.as_ref())
+        .and_then(|refs| refs.table_index)
+        .or(op.table_index)
+        .unwrap_or(0);
+    let table_count = count_tables(&docx.document.children);
+    if table_index >= table_count {
+        return Err(format!(
+            "table_index {} is out of range (the document has {} table(s)).",
+            table_index, table_count
+        ));
+    }
+    let table = table_at_mut(docx, table_index)
+        .ok_or_else(|| format!("table_index {} not found in DOCX", table_index))?;
+    // M-3: the address resolves against merged cells (anchor semantics).
+    let resolved = resolve_table_cell(table, table_index, row_index, col_index)?;
+    let note = merged_note(&resolved, row_index, col_index);
+    let cell = table_cell_entry_mut(table, resolved.row, resolved.cell)?;
+
+    let find_text = docx_content::non_empty(op.find_text.as_deref());
+    let limit = op.occurrence.unwrap_or(1);
+    let mut applied = 0usize;
+    let mut matched = 0usize;
+    for content in cell.children.iter_mut() {
+        if let docx_rs::TableCellContent::Paragraph(para) = content {
+            if find_text.is_some() && limit > 0 && matched >= limit {
+                break;
+            }
+            let (formatted, matches) = if find_text.is_some() {
+                format_matching_runs(para, find_text, spec, limit.saturating_sub(matched))?
+            } else {
+                let (formatted, _) = format_matching_runs(para, None, spec, 0)?;
+                (formatted, 1)
+            };
+            applied += formatted;
+            matched += matches;
+        }
+    }
+    if find_text.is_some() && matched == 0 {
+        return Err(format!(
+            "No run in the cell (table {}, row {}, col {}) matches '{}'.",
+            table_index,
+            row_index,
+            col_index,
+            find_text.unwrap_or("")
+        ));
+    }
+    if find_text.is_none() && applied == 0 {
+        return Err(format!(
+            "The cell (table {}, row {}, col {}) has no text run.",
+            table_index, row_index, col_index
+        ));
+    }
+    Ok((
+        applied,
+        format!(
+            "Applied text format to {} run(s) in the cell (table {}, row {}, col {}).{}",
+            applied, table_index, row_index, col_index, note
+        ),
+    ))
+}
+
 /// `target=paragraph`: applies `ParagraphFormatSpec` to the addressed
 /// paragraph (index) or to paragraphs matching `find_text` (occurrence).
 fn format_docx_paragraph(
@@ -2275,11 +3217,7 @@ fn format_docx_paragraph(
     op: &OfficeParams,
     spec: &ParagraphFormatSpec,
 ) -> Result<(usize, String), String> {
-    let refs = op
-        .format_options
-        .as_ref()
-        .and_then(|options| options.target_ref.as_ref());
-    if let Some(index) = refs.and_then(|refs| refs.paragraph_index) {
+    if let Some(index) = crate::mcp::tools::office::resolve_paragraph_index(op)? {
         let paragraph_count = count_paragraphs(&docx.document.children);
         let para = paragraph_at_mut(docx, index).ok_or_else(|| {
             format!(
@@ -2329,47 +3267,51 @@ fn format_docx_paragraph(
 }
 
 /// `target=table`: applies `TableOptions` to the addressed table (the nested
-/// `target_ref.table_index` overrides the top-level `table_index`).
+/// `target_ref.table_index` overrides the top-level `table_index`). With
+/// `row_index`/`col_index` the call addresses one cell instead (F-O4a): the
+/// cell branch accepts `cell_fill | border | vertical_align | width`.
 fn format_docx_table(
     docx: &mut docx_rs::Docx,
     op: &OfficeParams,
     spec: &TableOptions,
 ) -> Result<(usize, String), String> {
-    let index = op
+    let refs = op
         .format_options
         .as_ref()
-        .and_then(|options| options.target_ref.as_ref())
+        .and_then(|options| options.target_ref.as_ref());
+    let index = refs
         .and_then(|refs| refs.table_index)
         .or(op.table_index)
         .unwrap_or(0);
-    let table_count = docx
-        .document
-        .children
-        .iter()
-        .filter(|child| matches!(child, docx_rs::DocumentChild::Table(_)))
-        .count();
+    let table_count = count_tables(&docx.document.children);
     if index >= table_count {
         return Err(format!(
             "table_index {} is out of range (the document has {} table(s)).",
             index, table_count
         ));
     }
-
-    let mut seen = 0usize;
-    let mut target: Option<&mut docx_rs::Table> = None;
-    for child in docx.document.children.iter_mut() {
-        if let docx_rs::DocumentChild::Table(table) = child {
-            if seen == index {
-                target = Some(table);
-                break;
-            }
-            seen += 1;
-        }
+    let table = table_at_mut(docx, index)
+        .ok_or_else(|| format!("table_index {} not found in DOCX", index))?;
+    // r6-office-23 (F-O4a): row_index/col_index switch to the cell branch
+    // (the missing side defaults to 0, mirroring set_cell).
+    let row = refs.and_then(|refs| refs.row_index).or(op.row_index);
+    let col = refs.and_then(|refs| refs.col_index).or(op.col_index);
+    if row.is_some() || col.is_some() {
+        let row_index = row.unwrap_or(0);
+        let col_index = col.unwrap_or(0);
+        // M-3: the address resolves against merged cells (anchor semantics).
+        let resolved = resolve_table_cell(table, index, row_index, col_index)?;
+        let note = merged_note(&resolved, row_index, col_index);
+        let cell = table_cell_entry_mut(table, resolved.row, resolved.cell)?;
+        docx_content::apply_table_options_to_cell(cell, spec)?;
+        return Ok((
+            1,
+            format!(
+                "Applied cell options to table {}, row {}, col {}.{}",
+                index, row_index, col_index, note
+            ),
+        ));
     }
-    let table = match target {
-        Some(table) => table,
-        None => return Err(format!("table_index {} not found in DOCX", index)),
-    };
     docx_content::apply_table_options_to_table(table, spec)?;
     Ok((1, format!("Applied table options to table {}.", index)))
 }
@@ -2985,6 +3927,13 @@ fn insert_image_pic(
     }
     let width = op.image_width.or(option_width);
     let height = options.and_then(|options| options.height);
+    // F-O12: rotation/crop/grayscale transform the pixels **at insertion time**
+    // (in memory; the source file is never modified).
+    if let Some(transform) = requested_image_transform(options)? {
+        let (data, px_w, px_h) = transform_image(img_data, transform)?;
+        let (width_emu, height_emu) = docx_content::image_emu(px_w, px_h, width, height)?;
+        return Ok(docx_rs::Pic::new(&data).size(width_emu, height_emu));
+    }
     if height.is_none() {
         return match width {
             Some(width) => pic_with_width(img_path, img_data, width),
@@ -2992,6 +3941,86 @@ fn insert_image_pic(
         };
     }
     docx_content::load_image_pic(&img_path.to_string_lossy(), width, height, working_dir)
+}
+
+/// The F-O12 image transform of one `image_options` value: `None` when no
+/// transform was requested, an error for an unsupported request (a rotation
+/// that is not a multiple of 90).
+fn requested_image_transform(
+    options: Option<&ImageOptions>,
+) -> Result<Option<ImageTransform>, String> {
+    let Some(options) = options else {
+        return Ok(None);
+    };
+    let rotation = options.rotation.unwrap_or(0);
+    if rotation % 90 != 0 {
+        return Err(format!(
+            "invalid image_options.rotation {rotation}: use a multiple of 90 (90 | 180 | 270; 0 and 360 are no-ops)."
+        ));
+    }
+    let grayscale = options.grayscale.unwrap_or(false);
+    if rotation == 0 && options.crop.is_none() && !grayscale {
+        return Ok(None);
+    }
+    Ok(Some(ImageTransform {
+        rotation: rotation.rem_euclid(360),
+        crop: options.crop,
+        grayscale,
+    }))
+}
+
+/// One F-O12 image transform (normalized rotation, crop in source pixels,
+/// grayscale flag).
+#[derive(Debug, Clone, Copy)]
+struct ImageTransform {
+    rotation: i64,
+    crop: Option<crate::mcp::tools::office::ImageCrop>,
+    grayscale: bool,
+}
+
+/// Applies an F-O12 transform in memory and returns the PNG bytes plus the
+/// pixel size of the result (the DOCX writer stores every image as `.png`, so
+/// re-encoding keeps the package consistent).
+fn transform_image(data: &[u8], transform: ImageTransform) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut image =
+        image::load_from_memory(data).map_err(|e| tool_err!("decode the image to transform", e))?;
+    if let Some(crop) = transform.crop {
+        if crop.width == 0 || crop.height == 0 {
+            return Err(format!(
+                "invalid image_options.crop: width and height must be positive (got {}x{}).",
+                crop.width, crop.height
+            ));
+        }
+        let (width, height) = (image.width(), image.height());
+        if crop.x.saturating_add(crop.width) > width || crop.y.saturating_add(crop.height) > height
+        {
+            return Err(format!(
+                "image_options.crop ({},{}) {}x{} is out of bounds: the image is {width}x{height} pixels.",
+                crop.x, crop.y, crop.width, crop.height
+            ));
+        }
+        image = image.crop_imm(crop.x, crop.y, crop.width, crop.height);
+    }
+    image = match transform.rotation {
+        0 => image,
+        90 => image.rotate90(),
+        180 => image.rotate180(),
+        270 => image.rotate270(),
+        other => {
+            return Err(format!(
+                "invalid image_options.rotation {other}: use a multiple of 90 (90 | 180 | 270)."
+            ));
+        }
+    };
+    if transform.grayscale {
+        image = image.grayscale();
+    }
+    let (width, height) = (image.width(), image.height());
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| tool_err!("encode the transformed image", e))?;
+    Ok((png, width, height))
 }
 
 /// Paragraph carrying the image, with the optional F-D13 alignment.
@@ -3027,10 +4056,6 @@ fn pic_with_width(
     let width_emu = width_emu.round() as u64;
     let height_emu = (width_emu * u64::from(px_h) / u64::from(px_w)).max(1);
     Ok(docx_rs::Pic::new(img_data).size(width_emu as u32, height_emu as u32))
-}
-
-fn markdown_to_docx_children(markdown: &str) -> Vec<docx_rs::DocumentChild> {
-    crate::utils::markdown_to_docx::markdown_to_docx_children_full(markdown)
 }
 
 fn markdown_table_to_docx(markdown: &str) -> docx_rs::Table {
@@ -3494,13 +4519,6 @@ fn edit_docx_merge(
                 );
             }
         }
-        if let Err(e) = ensure_no_field_codes(source_path) {
-            return edit_failure(
-                display_path,
-                MODE,
-                format!("Source document '{}': {e}", source_display),
-            );
-        }
         if let Err(e) = crate::mcp::tools::office::read::check_office_uncompressed_size(
             source_path,
             crate::mcp::tools::office::read::MAX_OFFICE_UNCOMPRESSED_SIZE,
@@ -3657,51 +4675,9 @@ mod tests {
     use crate::mcp::tools::office::docx_content::ContentBlock;
 
     fn params(operation: &str, path: &Path) -> OfficeParams {
-        OfficeParams {
-            operation: operation.to_string(),
-            file_type: Some("docx".to_string()),
-            path: path.to_string_lossy().to_string(),
-            read_mode: None,
-            sheet_name: None,
-            image_dpi: None,
-            image_format: None,
-            markdown: None,
-            blocks: None,
-            paragraphs: None,
-            sheets: None,
-            csv: None,
-            slides: None,
-            cells: None,
-            template_path: None,
-            old_string: None,
-            new_string: None,
-            occurrence: None,
-            find_text: None,
-            location: None,
-            element_type: None,
-            format_type: None,
-            format_options: None,
-            table_options: None,
-            image_path: None,
-            image_width: None,
-            slide_index: None,
-            shape_index: None,
-            page_index: None,
-            table_index: None,
-            row_index: None,
-            col_index: None,
-            cell_text: None,
-            merge_paths: None,
-            page_breaks: None,
-            end_text: None,
-            properties: None,
-            image_options: None,
-            elements: None,
-            layout: None,
-            source_slide_index: None,
-            to_index: None,
-            notes: None,
-        }
+        let mut params = crate::mcp::tools::office::test_fixtures::office_params(operation, path);
+        params.file_type = Some("docx".to_string());
+        params
     }
 
     fn blocks(json: serde_json::Value) -> Vec<ContentBlock> {
@@ -4239,8 +5215,9 @@ mod tests {
         assert_eq!(result.replacements, Some(1));
 
         let document = read_zip_entry(&docx_path, "word/document.xml");
-        assert!(document.contains(r#"w:w="12240""#), "{document}");
-        assert!(document.contains(r#"w:h="15840""#), "{document}");
+        // D11: landscape swaps the axes (Letter portrait is 12240x15840).
+        assert!(document.contains(r#"w:w="15840""#), "{document}");
+        assert!(document.contains(r#"w:h="12240""#), "{document}");
         assert!(document.contains(r#"w:orient="landscape""#), "{document}");
         assert!(document.contains(r#"<w:pgMar w:top="1440""#), "{document}");
         assert!(document.contains(r#"w:left="720""#), "{document}");
@@ -4520,7 +5497,7 @@ mod tests {
         let spec: crate::mcp::tools::office::DocumentFormatSpec =
             serde_json::from_str(r#"{"footer":"Page {page} of {numpages}"}"#)
                 .expect("document spec");
-        docx_content::apply_document_format(&mut docx, &spec).expect("footer with fields");
+        docx_content::apply_document_format(&mut docx, &spec, None).expect("footer with fields");
         pack_docx(docx, path).expect("pack field docx");
     }
 
@@ -4545,12 +5522,14 @@ mod tests {
         pack_docx(docx, path).expect("pack toc docx");
     }
 
+    /// D06: a PAGE/NUMPAGES footer written by `format document` must not lock
+    /// the document — the edit goes through and the field survives the round
+    /// trip (previously the whole edit face refused the file).
     #[test]
-    fn test_field_code_document_is_refused_instead_of_panicking() {
+    fn d06_page_field_footer_document_stays_editable() {
         let dir = tempfile::TempDir::new().unwrap();
         let docx_path = dir.path().join("field-footer.docx");
         write_field_docx(&docx_path);
-        let before = std::fs::read(&docx_path).unwrap();
 
         let mut op = params("insert", &docx_path);
         op.find_text = Some("Body".to_string());
@@ -4558,45 +5537,98 @@ mod tests {
             serde_json::json!([{"type": "paragraph", "text": "added"}]),
         ));
         let result = edit_docx_complex(&docx_path, &op, "office_insert", dir.path());
-        assert!(!result.success, "{result:?}");
-        let error = result.error.as_deref().unwrap_or_default().to_string();
-        assert!(error.contains("field codes"), "{error}");
-        assert!(error.contains("was not modified"), "{error}");
-        assert!(error.contains("footer1.xml"), "{error}");
-        assert_eq!(
-            std::fs::read(&docx_path).unwrap(),
-            before,
-            "the file must stay untouched"
+        assert!(result.success, "{result:?}");
+
+        let document = read_zip_entry(&docx_path, "word/document.xml");
+        assert!(document.contains("added"), "{document}");
+        let footer = read_zip_entry(&docx_path, "word/footer1.xml");
+        assert!(footer.contains("<w:instrText>PAGE</w:instrText>"), "{footer}");
+        assert!(
+            footer.contains("<w:instrText>NUMPAGES</w:instrText>"),
+            "{footer}"
         );
+        assert!(footer.contains("fldCharType=\"begin\""), "{footer}");
+        assert!(footer.contains("fldCharType=\"end\""), "{footer}");
     }
 
+    /// DOCX whose body carries a field code shaped the way Word writes one:
+    /// leading and trailing space in the instruction text plus the
+    /// `xml:space="preserve"` the writer adds for it (D5).
+    fn write_space_field_docx(path: &Path) {
+        let run = docx_rs::Run::new()
+            .add_field_char(docx_rs::FieldCharType::Begin, false)
+            .add_instr_text(docx_rs::InstrText::Unsupported(
+                " PAGE  \\* MERGEFORMAT ".to_string(),
+            ))
+            .add_field_char(docx_rs::FieldCharType::Separate, false)
+            .add_text("1")
+            .add_field_char(docx_rs::FieldCharType::End, false);
+        let docx = docx_rs::Docx::new().add_paragraph(
+            docx_rs::Paragraph::new()
+                .add_run(docx_rs::Run::new().add_text("Body"))
+                .add_run(run),
+        );
+        pack_docx(docx, path).expect("pack space-field docx");
+    }
+
+    /// D5: the `xml:space="preserve"` of a field code survives a real edit. The
+    /// `docx-rs` model carries the instruction text only, so the write exit
+    /// re-emits the attribute the text calls for; before that, the first edit of
+    /// a Word-authored file dropped it.
     #[test]
-    fn test_toc_document_is_refused_instead_of_panicking() {
+    fn d5_field_code_keeps_xml_space_preserve_across_edits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let docx_path = dir.path().join("space-field.docx");
+        write_space_field_docx(&docx_path);
+
+        // The instruction text and its attribute survive an edit of the body.
+        let field = r#"<w:instrText xml:space="preserve"> PAGE  \* MERGEFORMAT </w:instrText>"#;
+        let document = read_zip_entry(&docx_path, "word/document.xml");
+        assert!(document.contains(field), "{document}");
+
+        let (message, count) = edit_docx_string(&docx_path, "Body", "Changed", 0).expect("replace");
+        assert_eq!(count, 1, "{message}");
+        let after = read_zip_entry(&docx_path, "word/document.xml");
+        assert!(after.contains("Changed"), "{after}");
+        assert!(after.contains(field), "{after}");
+    }
+
+    /// D06: a TOC field must survive every write operation; the document stays
+    /// editable afterwards (format, replace_text and a second insert).
+    #[test]
+    fn d06_toc_document_stays_editable() {
         let dir = tempfile::TempDir::new().unwrap();
         let docx_path = dir.path().join("field-toc.docx");
         write_toc_docx(&docx_path);
-        let before = std::fs::read(&docx_path).unwrap();
 
         let mut op = params("format", &docx_path);
         op.format_options =
             Some(serde_json::from_str(r#"{"text":{"bold":true}}"#).expect("format options"));
         op.find_text = Some("Chapter".to_string());
         let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
-        assert!(!result.success, "{result:?}");
-        assert!(
-            result
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("field codes"),
-            "{result:?}"
-        );
-        assert_eq!(std::fs::read(&docx_path).unwrap(), before);
+        assert!(result.success, "{result:?}");
 
-        // The replace_text path (edit_docx_string) refuses them too.
-        let error = edit_docx_string(&docx_path, "Chapter", "Renamed").expect_err("must refuse");
-        assert!(error.contains("field codes"), "{error}");
-        assert_eq!(std::fs::read(&docx_path).unwrap(), before);
+        let toc = read_zip_entry(&docx_path, "word/document.xml");
+        assert!(toc.contains("<w:instrText>TOC"), "{toc}");
+
+        // The replace_text path (edit_docx_string) works on the same file.
+        let (message, count) = edit_docx_string(&docx_path, "Chapter", "Renamed", 0).expect("replace");
+        assert_eq!(count, 1, "{message}");
+        let after = read_zip_entry(&docx_path, "word/document.xml");
+        assert!(after.contains("Renamed"), "{after}");
+        assert!(after.contains("<w:instrText>TOC"), "{after}");
+
+        // And the field-bearing file is editable again after its own edit.
+        let mut op = params("insert", &docx_path);
+        op.find_text = Some("Renamed".to_string());
+        op.blocks = Some(blocks(
+            serde_json::json!([{"type": "paragraph", "text": "after toc"}]),
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_insert", dir.path());
+        assert!(result.success, "{result:?}");
+        let final_xml = read_zip_entry(&docx_path, "word/document.xml");
+        assert!(final_xml.contains("after toc"), "{final_xml}");
+        assert!(final_xml.contains("<w:instrText>TOC"), "{final_xml}");
     }
 
     #[test]
@@ -5039,8 +6071,9 @@ mod tests {
         assert!(!result.success, "{result:?}");
     }
 
+    /// D06: a source document carrying a field is merged instead of rejected.
     #[test]
-    fn test_merge_documents_rejects_field_code_source() {
+    fn d06_merge_documents_accepts_field_code_source() {
         let dir = tempfile::TempDir::new().unwrap();
         let target = dir.path().join("target.docx");
         let source = dir.path().join("source.docx");
@@ -5052,21 +6085,14 @@ mod tests {
             .pack(&mut std::io::Cursor::new(&mut output))
             .expect("pack field-code docx");
         std::fs::write(&source, output).expect("write field-code docx");
-        let before = std::fs::read(&target).unwrap();
 
         let mut op = params("merge_documents", &target);
         op.merge_paths = Some(vec![source.to_string_lossy().to_string()]);
         let result = edit_docx_complex(&target, &op, "merge_documents", dir.path());
-        assert!(!result.success, "{result:?}");
-        assert!(
-            result
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("field code"),
-            "{result:?}"
-        );
-        assert_eq!(std::fs::read(&target).unwrap(), before, "target untouched");
+        assert!(result.success, "{result:?}");
+        let document = read_zip_entry(&target, "word/document.xml");
+        assert!(document.contains("Target intro"), "{document}");
+        assert!(document.contains("<w:instrText>PAGE</w:instrText>"), "{document}");
     }
 
     // ---- fix2-office imgfix: every DOCX write path must keep media bytes ----
@@ -5171,7 +6197,7 @@ mod tests {
         let image = tiny_bmp_colored([255, 0, 0]);
         write_docx_with_body_image(&docx_path, &image);
 
-        let (message, count) = edit_docx_string(&docx_path, "Anchor text", "Replaced text")
+        let (message, count) = edit_docx_string(&docx_path, "Anchor text", "Replaced text", 0)
             .expect("replace_text must succeed");
         assert_eq!(count, 1, "{message}");
 
@@ -5393,5 +6419,804 @@ mod tests {
             first_header_picture_bytes(&docx).is_empty(),
             "an ambiguous shared id must not leak body bytes into the header"
         );
+    }
+
+    // ---- r6-office-23 (F-O4a): table depth + cell formatting ----
+
+    #[test]
+    fn test_insert_table_applies_depth_options() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let docx_path = dir.path().join("depth.docx");
+        write_base_docx(&docx_path, "Anchor");
+
+        let mut op = params("insert_table", &docx_path);
+        op.markdown = Some("| H1 | H2 |\n| --- | --- |\n| a | b |\n| c | d |".to_string());
+        op.table_options = Some(
+            serde_json::from_str(
+                r#"{"header":true,"header_fill":"AABBCC","alternating_rows":true,"alternating_fill":"F2F2F2","layout":"autofit","width":6.0,"cell_margins":{"top":0.05,"bottom":0.1,"left":0.15,"right":0.2}}"#,
+            )
+            .expect("table options"),
+        );
+        let result = edit_docx_complex(&docx_path, &op, "office_insert_table", dir.path());
+        assert!(result.success, "{result:?}");
+
+        let document = read_zip_entry(&docx_path, "word/document.xml");
+        // Autofit layout and the overall table width (6 in = 8640 dxa).
+        assert!(document.contains(r#"w:type="autofit""#), "{document}");
+        assert!(document.contains(r#"w:tblW w:w="8640""#), "{document}");
+        // Four independent margins (0.05/0.1/0.15/0.2 in → 72/144/216/288 dxa).
+        let margins = &document[document.find("<w:tblCellMar>").expect("margins")..];
+        assert!(
+            margins.contains(r#"<w:top w:w="72" w:type="dxa" />"#),
+            "{margins}"
+        );
+        assert!(
+            margins.contains(r#"<w:left w:w="216" w:type="dxa" />"#),
+            "{margins}"
+        );
+        assert!(
+            margins.contains(r#"<w:bottom w:w="144" w:type="dxa" />"#),
+            "{margins}"
+        );
+        assert!(
+            margins.contains(r#"<w:right w:w="288" w:type="dxa" />"#),
+            "{margins}"
+        );
+        // Header row fill and the alternate (2nd) row band.
+        assert_eq!(count_occurrences(&document, "AABBCC"), 2, "{document}");
+        assert_eq!(count_occurrences(&document, "F2F2F2"), 2, "{document}");
+    }
+
+    #[test]
+    fn test_format_table_cell_branch_and_guard_rails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let docx_path = dir.path().join("cell.docx");
+        write_base_docx(&docx_path, "Anchor");
+        let mut op = params("insert_table", &docx_path);
+        op.markdown = Some("| H1 | H2 |\n| --- | --- |\n| a | b |".to_string());
+        let result = edit_docx_complex(&docx_path, &op, "office_insert_table", dir.path());
+        assert!(result.success, "{result:?}");
+
+        // row_index/col_index switch target=table to the cell branch.
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(1);
+        op.col_index = Some(0);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"112233","vertical_align":"bottom"}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(result.success, "{result:?}");
+        assert!(
+            result.preview.as_deref().unwrap_or_default()[0].contains("table 0, row 1, col 0"),
+            "{result:?}"
+        );
+        let document = read_zip_entry(&docx_path, "word/document.xml");
+        assert_eq!(count_occurrences(&document, "112233"), 1, "{document}");
+        assert!(
+            document.contains(r#"w:vAlign w:val="bottom""#),
+            "{document}"
+        );
+
+        // Table-level fields fail loudly in the cell branch.
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(1);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"112233","column_widths":[1.0,2.0]}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(!result.success, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("cell formatting (row_index/col_index) supports cell_fill | border | vertical_align | width"),
+            "{result:?}"
+        );
+
+        // cell_padding and cell_margins are mutually exclusive.
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_padding":0.1,"cell_margins":{"top":0.1}}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(!result.success, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("mutually exclusive"),
+            "{result:?}"
+        );
+
+        // Out-of-range addressing names the actual row count.
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(9);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"112233"}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(!result.success, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("row_index 9 out of range (0-1) in table 0"),
+            "{result:?}"
+        );
+    }
+
+    /// DOCX whose only table holds one cell with an external hyperlink.
+    fn write_table_link_docx(path: &Path) {
+        let link = docx_rs::Hyperlink::new(
+            "https://example.com".to_string(),
+            docx_rs::HyperlinkType::External,
+        )
+        .add_run(docx_rs::Run::new().add_text("link text"));
+        let cell =
+            docx_rs::TableCell::new().add_paragraph(docx_rs::Paragraph::new().add_hyperlink(link));
+        let table = docx_rs::Table::new(vec![docx_rs::TableRow::new(vec![cell])]);
+        let docx = docx_rs::Docx::new().add_table(table);
+        let mut output = Vec::new();
+        docx.build()
+            .pack(&mut std::io::Cursor::new(&mut output))
+            .expect("pack table link docx");
+        std::fs::write(path, output).expect("write table link docx");
+    }
+
+    #[test]
+    fn test_format_text_scoped_to_cell_keeps_hyperlink_runs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let docx_path = dir.path().join("cell-link.docx");
+        write_table_link_docx(&docx_path);
+        let before = read_zip_entry(&docx_path, "word/document.xml");
+        assert!(before.contains("hyperlink"), "{before}");
+
+        // row/col scope the run-level formatting to the addressed cell.
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(0);
+        op.col_index = Some(0);
+        op.format_options = Some(format_options(
+            r#"{"target":"text","text":{"bold":true},"target_ref":{"table_index":0,"row_index":0,"col_index":0}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.replacements, Some(1), "{result:?}");
+
+        let document = read_zip_entry(&docx_path, "word/document.xml");
+        // The hyperlink structure survives; only the run formatting changed.
+        assert!(document.contains("hyperlink"), "{document}");
+        assert!(document.contains("link text"), "{document}");
+        assert!(document.contains("<w:b />"), "{document}");
+        assert_eq!(
+            count_occurrences(&document, "r:id="),
+            count_occurrences(&before, "r:id=")
+        );
+
+        // Out-of-range cell addressing fails loudly (top-level fallback).
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(9);
+        op.format_options = Some(format_options(r#"{"target":"text","text":{"bold":true}}"#));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(!result.success, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("row_index 9 out of range (0-0) in table 0"),
+            "{result:?}"
+        );
+    }
+
+    /// DOCX whose table carries merges: grid column 0 is vertically merged
+    /// across the two rows, and the first row's second cell spans grid columns
+    /// 1-2 (`w:gridSpan`). Grid layout: row 0 = [VAnchor, ASpan(1-2), D],
+    /// row 1 = [VContinue, B, C, E] — four grid columns.
+    fn write_merged_table_docx(path: &Path) {
+        let text_cell = |text: &str| {
+            docx_rs::TableCell::new().add_paragraph(
+                docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text(text)),
+            )
+        };
+        let row0 = docx_rs::TableRow::new(vec![
+            text_cell("VAnchor").vertical_merge(docx_rs::VMergeType::Restart),
+            text_cell("ASpan").grid_span(2),
+            text_cell("D"),
+        ]);
+        let row1 = docx_rs::TableRow::new(vec![
+            text_cell("VContinue").vertical_merge(docx_rs::VMergeType::Continue),
+            text_cell("B"),
+            text_cell("C"),
+            text_cell("E"),
+        ]);
+        let table = docx_rs::Table::new(vec![row0, row1]);
+        let docx = docx_rs::Docx::new().add_table(table);
+        let mut output = Vec::new();
+        docx.build()
+            .pack(&mut std::io::Cursor::new(&mut output))
+            .expect("pack merged table docx");
+        std::fs::write(path, output).expect("write merged table docx");
+    }
+
+    /// The `<w:tc>` cell block that carries the shading `fill`.
+    fn shaded_cell(document: &str, fill: &str) -> String {
+        let position = document.find(fill).expect("cell fill");
+        let start = document[..position].rfind("<w:tc>").expect("cell start");
+        let end = position + document[position..].find("</w:tc>").expect("cell end");
+        document[start..end].to_string()
+    }
+
+    #[test]
+    fn test_format_cell_addressing_resolves_merged_regions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let docx_path = dir.path().join("merged.docx");
+        write_merged_table_docx(&docx_path);
+
+        // M-3: an address inside the vertical merge resolves to its anchor.
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(1);
+        op.col_index = Some(0);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"112233"}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(result.success, "{result:?}");
+        let preview = result.preview.as_deref().unwrap_or_default().join(" ");
+        assert!(
+            preview.contains("falls inside the merged region anchored at row 0, col 0"),
+            "{preview}"
+        );
+        let document = read_zip_entry(&docx_path, "word/document.xml");
+        assert_eq!(count_occurrences(&document, "112233"), 1, "{document}");
+        let cell = shaded_cell(&document, "112233");
+        assert!(
+            cell.contains("VAnchor") && !cell.contains("VContinue"),
+            "{cell}"
+        );
+
+        // M-3: an address inside a `w:gridSpan` resolves to the spanning cell.
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(0);
+        op.col_index = Some(2);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"445566"}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(result.success, "{result:?}");
+        let preview = result.preview.as_deref().unwrap_or_default().join(" ");
+        assert!(
+            preview.contains("falls inside the merged region anchored at row 0, col 1"),
+            "{preview}"
+        );
+        let cell = shaded_cell(&read_zip_entry(&docx_path, "word/document.xml"), "445566");
+        assert!(cell.contains("ASpan"), "{cell}");
+
+        // A plain grid column keeps addressing its own cell (no note).
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(1);
+        op.col_index = Some(3);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"778899"}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(result.success, "{result:?}");
+        let preview = result.preview.as_deref().unwrap_or_default().join(" ");
+        assert!(!preview.contains("merged region"), "{preview}");
+        let cell = shaded_cell(&read_zip_entry(&docx_path, "word/document.xml"), "778899");
+        assert!(cell.contains("E"), "{cell}");
+
+        // Out of range: the grid column count of the addressed row is reported.
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(0);
+        op.col_index = Some(4);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"000000"}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(!result.success, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("col_index 4 out of range (0-3) in table 0 row 0"),
+            "{result:?}"
+        );
+    }
+
+    /// Fixture A of the review (P1-1): a vertical merge in grid column 2 whose
+    /// chain crosses a row with a horizontal merge to its left, so the cell
+    /// entry indices drift between rows.
+    /// `row0 = [A0|restart, B0|restart, C0|restart]`,
+    /// `row1 = [A1|continue, B1|continue, C1|restart]`,
+    /// `row2 = [H2(gridSpan 2), C2|continue]` — the anchor of (2,2) is C1.
+    fn write_crossing_merge_docx_a(path: &Path) {
+        let text_cell = |text: &str| {
+            docx_rs::TableCell::new().add_paragraph(
+                docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text(text)),
+            )
+        };
+        let row0 = docx_rs::TableRow::new(vec![
+            text_cell("A0").vertical_merge(docx_rs::VMergeType::Restart),
+            text_cell("B0").vertical_merge(docx_rs::VMergeType::Restart),
+            text_cell("C0").vertical_merge(docx_rs::VMergeType::Restart),
+        ]);
+        let row1 = docx_rs::TableRow::new(vec![
+            text_cell("A1").vertical_merge(docx_rs::VMergeType::Continue),
+            text_cell("B1").vertical_merge(docx_rs::VMergeType::Continue),
+            text_cell("C1").vertical_merge(docx_rs::VMergeType::Restart),
+        ]);
+        let row2 = docx_rs::TableRow::new(vec![
+            text_cell("H2").grid_span(2),
+            text_cell("C2").vertical_merge(docx_rs::VMergeType::Continue),
+        ]);
+        let table = docx_rs::Table::new(vec![row0, row1, row2]);
+        let docx = docx_rs::Docx::new().add_table(table);
+        let mut output = Vec::new();
+        docx.build()
+            .pack(&mut std::io::Cursor::new(&mut output))
+            .expect("pack crossing merge docx A");
+        std::fs::write(path, output).expect("write crossing merge docx A");
+    }
+
+    /// Fixture B of the review (P1-1): a legal address whose upper row merges
+    /// two grid columns (so the addressed row's entry index would run past
+    /// that row's entries).
+    /// `row0 = [A0, B0, C0|restart]`, `row1 = [H1(gridSpan 2), C1|continue]`,
+    /// `row2 = [A2, B2, C2|continue]` — the anchor of (2,2) is C0.
+    fn write_crossing_merge_docx_b(path: &Path) {
+        let text_cell = |text: &str| {
+            docx_rs::TableCell::new().add_paragraph(
+                docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text(text)),
+            )
+        };
+        let row0 = docx_rs::TableRow::new(vec![
+            text_cell("A0"),
+            text_cell("B0"),
+            text_cell("C0").vertical_merge(docx_rs::VMergeType::Restart),
+        ]);
+        let row1 = docx_rs::TableRow::new(vec![
+            text_cell("H1").grid_span(2),
+            text_cell("C1").vertical_merge(docx_rs::VMergeType::Continue),
+        ]);
+        let row2 = docx_rs::TableRow::new(vec![
+            text_cell("A2"),
+            text_cell("B2"),
+            text_cell("C2").vertical_merge(docx_rs::VMergeType::Continue),
+        ]);
+        let table = docx_rs::Table::new(vec![row0, row1, row2]);
+        let docx = docx_rs::Docx::new().add_table(table);
+        let mut output = Vec::new();
+        docx.build()
+            .pack(&mut std::io::Cursor::new(&mut output))
+            .expect("pack crossing merge docx B");
+        std::fs::write(path, output).expect("write crossing merge docx B");
+    }
+
+    #[test]
+    fn test_format_cell_addressing_crosses_horizontal_merges() {
+        // Fixture A: (2, 2) must resolve to C1 — the old entry-index climb
+        // walked the B column instead and silently shaded C0.
+        let dir = tempfile::TempDir::new().unwrap();
+        let docx_path = dir.path().join("merged-cross-a.docx");
+        write_crossing_merge_docx_a(&docx_path);
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(2);
+        op.col_index = Some(2);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"112233"}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(result.success, "{result:?}");
+        let preview = result.preview.as_deref().unwrap_or_default().join(" ");
+        assert!(
+            preview.contains("falls inside the merged region anchored at row 1, col 2"),
+            "{preview}"
+        );
+        let document = read_zip_entry(&docx_path, "word/document.xml");
+        assert_eq!(count_occurrences(&document, "112233"), 1, "{document}");
+        let cell = shaded_cell(&document, "112233");
+        assert!(cell.contains("C1") && !cell.contains("C0"), "{cell}");
+
+        // Fixture B: (2, 2) is legal and resolves to C0 (the old climb ran off
+        // the shortened row 1 and reported "the cell index does not point to a
+        // table cell").
+        let docx_path = dir.path().join("merged-cross-b.docx");
+        write_crossing_merge_docx_b(&docx_path);
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(2);
+        op.col_index = Some(2);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"445566"}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(result.success, "{result:?}");
+        let preview = result.preview.as_deref().unwrap_or_default().join(" ");
+        assert!(
+            preview.contains("falls inside the merged region anchored at row 0, col 2"),
+            "{preview}"
+        );
+        let document = read_zip_entry(&docx_path, "word/document.xml");
+        let cell = shaded_cell(&document, "445566");
+        assert!(cell.contains("C0"), "{cell}");
+
+        // The same fixture's (1, 1) address lands inside the spanning H1 cell
+        // (grid column 1, the cell starts at column 0).
+        let mut op = params("format", &docx_path);
+        op.table_index = Some(0);
+        op.row_index = Some(1);
+        op.col_index = Some(1);
+        op.format_options = Some(format_options(
+            r#"{"target":"table","table":{"cell_fill":"778899"}}"#,
+        ));
+        let result = edit_docx_complex(&docx_path, &op, "office_format", dir.path());
+        assert!(result.success, "{result:?}");
+        let preview = result.preview.as_deref().unwrap_or_default().join(" ");
+        assert!(
+            preview.contains("falls inside the merged region anchored at row 1, col 0"),
+            "{preview}"
+        );
+        let cell = shaded_cell(&read_zip_entry(&docx_path, "word/document.xml"), "778899");
+        assert!(cell.contains("H1"), "{cell}");
+    }
+}
+
+// ============================================================================
+// fullfix RUN-2A regression tests (D01/D02/D03/D07/D10/D11/D13)
+// ============================================================================
+
+#[cfg(test)]
+mod fullfix2a_tests {
+    use super::*;
+
+    fn params(operation: &str, path: &Path) -> OfficeParams {
+        serde_json::from_value(serde_json::json!({
+            "operation": operation,
+            "path": path.to_string_lossy(),
+        }))
+        .expect("params")
+    }
+
+    fn base_docx(path: &Path, paragraphs: &[&str]) {
+        let mut docx = docx_rs::Docx::new();
+        for text in paragraphs {
+            docx = docx.add_paragraph(
+                docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text(*text)),
+            );
+        }
+        let bytes = docx_content::pack_docx_bytes(docx).expect("pack");
+        std::fs::write(path, bytes).expect("write");
+    }
+
+    fn entry(path: &Path, name: &str) -> Option<String> {
+        let data = std::fs::read(path).expect("read package");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).expect("zip");
+        let mut file = archive.by_name(name).ok()?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).expect("read entry");
+        Some(text)
+    }
+
+    fn body(path: &Path) -> String {
+        entry(path, "word/document.xml").expect("document.xml")
+    }
+
+    #[test]
+    fn d01_insert_location_replace_replaces_the_anchor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d01.docx");
+        base_docx(&path, &["Alpha", "Anchor", "Omega"]);
+
+        let mut op = params("insert", &path);
+        op.find_text = Some("Anchor".to_string());
+        op.location = Some("replace".to_string());
+        op.markdown = Some("Replacement".to_string());
+        let result = edit_docx_complex(&path, &op, "office_insert", dir.path());
+        assert!(result.success, "{result:?}");
+
+        let xml = body(&path);
+        assert!(xml.contains("Replacement"), "{xml}");
+        assert!(!xml.contains(">Anchor<"), "{xml}");
+        let replacement = xml.find("Replacement").expect("payload");
+        let omega = xml.find("Omega").expect("tail");
+        assert!(replacement < omega, "payload must stay at the anchor: {xml}");
+    }
+
+    #[test]
+    fn d01_insert_replace_without_anchor_fails_loudly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d01b.docx");
+        base_docx(&path, &["Alpha"]);
+        let before = std::fs::read(&path).unwrap();
+
+        let mut op = params("insert", &path);
+        op.find_text = Some("Missing".to_string());
+        op.location = Some("replace".to_string());
+        op.markdown = Some("Payload".to_string());
+        let result = edit_docx_complex(&path, &op, "office_insert", dir.path());
+        assert!(!result.success, "{result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "no write on failure");
+    }
+
+    #[test]
+    fn d02_replace_with_markdown_writes_the_payload() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d02.docx");
+        base_docx(&path, &["Alpha", "Anchor", "Omega"]);
+
+        let mut op = params("replace", &path);
+        op.find_text = Some("Anchor".to_string());
+        op.markdown = Some("Replaced bold payload".to_string());
+        let result = edit_docx_complex(&path, &op, "office_replace", dir.path());
+        assert!(result.success, "{result:?}");
+
+        let xml = body(&path);
+        assert!(xml.contains("Replaced"), "{xml}");
+        assert!(xml.contains("payload"), "{xml}");
+        assert!(!xml.contains(">Anchor<"), "{xml}");
+    }
+
+    #[test]
+    fn d03_delete_paragraph_and_heading_remove_the_element() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d03.docx");
+        let mut docx = docx_rs::Docx::new();
+        docx = docx.add_paragraph(
+            docx_rs::Paragraph::new()
+                .style("Heading1")
+                .add_run(docx_rs::Run::new().add_text("Heading Anchor")),
+        );
+        docx = docx.add_paragraph(
+            docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text("Body Anchor")),
+        );
+        std::fs::write(&path, docx_content::pack_docx_bytes(docx).unwrap()).unwrap();
+
+        let mut op = params("delete", &path);
+        op.find_text = Some("Heading Anchor".to_string());
+        op.element_type = Some("heading".to_string());
+        let result = edit_docx_complex(&path, &op, "office_delete", dir.path());
+        assert!(result.success, "{result:?}");
+        let xml = body(&path);
+        assert!(!xml.contains("Heading Anchor"), "{xml}");
+        assert!(xml.contains("Body Anchor"), "{xml}");
+
+        let mut op = params("delete", &path);
+        op.find_text = Some("Body Anchor".to_string());
+        op.element_type = Some("any".to_string());
+        let result = edit_docx_complex(&path, &op, "office_delete", dir.path());
+        assert!(result.success, "{result:?}");
+        assert!(!body(&path).contains("Body Anchor"));
+    }
+
+    #[test]
+    fn d03_delete_heading_type_rejects_a_plain_paragraph() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d03b.docx");
+        base_docx(&path, &["Plain paragraph"]);
+        let before = std::fs::read(&path).unwrap();
+
+        let mut op = params("delete", &path);
+        op.find_text = Some("Plain paragraph".to_string());
+        op.element_type = Some("heading".to_string());
+        let result = edit_docx_complex(&path, &op, "office_delete", dir.path());
+        assert!(!result.success, "{result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn d10_replace_text_occurrence_first_and_all() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = dir.path().join("d10-first.docx");
+        let all = dir.path().join("d10-all.docx");
+        base_docx(&first, &["Bullet one Bullet two"]);
+        base_docx(&all, &["Bullet one Bullet two"]);
+
+        let (message, count) =
+            edit_docx_string(&first, "Bullet", "ITEM", 1).expect("occurrence=1");
+        assert_eq!(count, 1, "{message}");
+        let xml = body(&first);
+        assert_eq!(xml.matches("ITEM").count(), 1, "{xml}");
+        assert_eq!(xml.matches("Bullet").count(), 1, "{xml}");
+
+        let (message, count) =
+            edit_docx_string(&all, "Bullet", "ITEM", 0).expect("occurrence=0");
+        assert_eq!(count, 2, "{message}");
+        let xml = body(&all);
+        assert_eq!(xml.matches("ITEM").count(), 2, "{xml}");
+        assert_eq!(xml.matches("Bullet").count(), 0, "{xml}");
+    }
+
+    fn pg_sz_tag(bytes: Vec<u8>) -> String {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("word/document.xml").unwrap(),
+            &mut xml,
+        )
+        .unwrap();
+        let tag = xml.split("<w:pgSz").nth(1).expect("pgSz");
+        tag.split('>').next().unwrap().to_string()
+    }
+
+    fn tag_number(tag: &str, attr: &str) -> u32 {
+        let key = format!("{attr}=\"");
+        tag.split(&key)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("attribute")
+            .parse()
+            .expect("number")
+    }
+
+    #[test]
+    fn d11_landscape_swaps_the_page_axes() {
+        let spec: crate::mcp::tools::office::DocumentFormatSpec =
+            serde_json::from_str(r#"{"page_size":"letter","orientation":"landscape"}"#).unwrap();
+        let mut docx = docx_rs::Docx::new();
+        docx_content::apply_document_format(&mut docx, &spec, Some((12240, 15840)))
+            .expect("format applies");
+        let tag = pg_sz_tag(docx_content::pack_docx_bytes(docx).expect("pack"));
+        assert!(tag.contains("w:orient=\"landscape\""), "{tag}");
+        assert_eq!(
+            (tag_number(&tag, "w:w"), tag_number(&tag, "w:h")),
+            (15840, 12240),
+            "{tag}"
+        );
+
+        // Idempotent: asking for landscape on an already landscape page keeps it.
+        let mut docx = docx_rs::Docx::new();
+        docx_content::apply_document_format(&mut docx, &spec, Some((15840, 12240)))
+            .expect("second format");
+        let tag = pg_sz_tag(docx_content::pack_docx_bytes(docx).expect("pack"));
+        assert_eq!(
+            (tag_number(&tag, "w:w"), tag_number(&tag, "w:h")),
+            (15840, 12240),
+            "{tag}"
+        );
+    }
+
+    #[test]
+    fn d07_and_d13_generated_package_has_no_orphan_parts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d07.docx");
+        base_docx(&path, &["Body"]);
+        assert!(entry(&path, "word/comments.xml").is_none());
+        assert!(entry(&path, "word/commentsExtended.xml").is_none());
+        assert!(entry(&path, "word/media/").is_none());
+        let content_types = entry(&path, "[Content_Types].xml").expect("content types");
+        assert!(
+            !content_types.contains("wordprocessingml.comments"),
+            "{content_types}"
+        );
+        let rels = entry(&path, "word/_rels/document.xml.rels").expect("rels");
+        assert!(!rels.contains("comments.xml"), "{rels}");
+        // N01: the relationship that pointed at the dropped part is gone too.
+        assert!(!rels.contains("commentsExtended.xml"), "{rels}");
+    }
+
+    /// N01: no write path may leave a relationship behind that addresses a part
+    /// the package-hygiene pass removed (the writer's `rId5 →
+    /// commentsExtended.xml` reached every produced file, including files the
+    /// edit face rewrote, and made them unopenable for strict OPC readers).
+    #[test]
+    fn n01_written_packages_have_no_dangling_internal_relationships() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("n01.docx");
+        base_docx(&path, &["Anchor", "Tail"]);
+        let package = std::fs::read(&path).expect("read");
+        assert_eq!(
+            docx_content::dangling_relationships(&package),
+            Vec::<String>::new()
+        );
+
+        // The edit face reaches the same write exit: `insert` repacks the whole
+        // document through `pack_docx_bytes`.
+        let mut op = params("insert", &path);
+        op.find_text = Some("Anchor".to_string());
+        op.markdown = Some("Payload".to_string());
+        let result = edit_docx_complex(&path, &op, "office_insert", dir.path());
+        assert!(result.success, "{result:?}");
+        let package = std::fs::read(&path).expect("read");
+        assert_eq!(
+            docx_content::dangling_relationships(&package),
+            Vec::<String>::new()
+        );
+        let rels = entry(&path, "word/_rels/document.xml.rels").expect("rels");
+        assert!(!rels.contains("commentsExtended.xml"), "{rels}");
+    }
+
+    #[test]
+    fn d03_delete_image_removes_the_drawing_paragraph() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("d03c.docx");
+        let png = dir.path().join("px.png");
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2,
+            2,
+            image::Rgb([10, 20, 30]),
+        ));
+        image
+            .save_with_format(&png, image::ImageFormat::Png)
+            .expect("png");
+        let pic = docx_content::load_image_pic(&png.to_string_lossy(), None, None, dir.path())
+            .expect("pic");
+        let mut docx = docx_rs::Docx::new();
+        docx = docx.add_paragraph(
+            docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text("caption text")),
+        );
+        docx = docx.add_paragraph(
+            docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_image(pic)),
+        );
+        docx = docx.add_paragraph(
+            docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text("tail")),
+        );
+        std::fs::write(&path, docx_content::pack_docx_bytes(docx).unwrap()).unwrap();
+
+        let mut op = params("delete", &path);
+        op.find_text = Some("caption text".to_string());
+        op.element_type = Some("image".to_string());
+        let result = edit_docx_complex(&path, &op, "office_delete", dir.path());
+        assert!(result.success, "{result:?}");
+        let xml = body(&path);
+        assert!(!xml.contains("<w:drawing"), "{xml}");
+        assert!(xml.contains("caption text"), "{xml}");
+        assert!(xml.contains("tail"), "{xml}");
+    }
+
+    #[test]
+    fn d05_create_markdown_embeds_images_and_reports_failures() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let png = dir.path().join("icon.png");
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            4,
+            image::Rgb([200, 10, 10]),
+        ));
+        image
+            .save_with_format(&png, image::ImageFormat::Png)
+            .expect("png");
+        let markdown = format!(
+            "before\n\n![alt]({})\n\n![ghost](missing.png)\n",
+            png.to_string_lossy()
+        );
+        let (children, warnings) =
+            docx_content::markdown_to_children_with_images(&markdown, dir.path())
+                .expect("markdown with images");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("missing.png"), "{warnings:?}");
+        let has_picture = children.iter().any(|child| match child {
+            docx_rs::DocumentChild::Paragraph(para) => para.children.iter().any(|inner| {
+                matches!(inner, docx_rs::ParagraphChild::Run(run)
+                    if run.children.iter().any(|c| matches!(c, docx_rs::RunChild::Drawing(_))))
+            }),
+            _ => false,
+        });
+        assert!(has_picture, "the existing image must be embedded");
+        let text: String = children
+            .iter()
+            .filter_map(|child| match child {
+                docx_rs::DocumentChild::Paragraph(para) => {
+                    Some(collect_paragraph_text(para))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("[Image:"), "{text}");
     }
 }

@@ -34,7 +34,7 @@ Rust MCP Server is a high-performance [Model Context Protocol (MCP)](https://mod
 ## Features
 
 ### Core Features
-- **21 Built-in Tools**: File operations, Office document support via a dedicated `Office` tool (.docx, .pptx, .xlsx, .pdf, .ipynb), PDF page-to-image rendering via pdfium-render (pre-bundled PDFium library, auto-downloaded on build), HTTP requests, full Git operations on a built-in libgit2 engine (read/write/network, no system git required), Python execution, archive, diff, note storage, task management, web search, notebook editing, command monitoring, and more
+- **20 Built-in Tools**: File operations, Office document support via a dedicated `Office` tool (27 operations over .docx/.pptx/.xlsx/.pdf/.ipynb, including PDF page operations, encrypted-PDF read/edit and markdown→PDF creation), PDF page-to-image rendering with an embedded PDFium payload (chromium/7881) and a pdfium → pdftoppm → embedded-image fallback chain, HTTP requests, full Git operations on a built-in libgit2 engine (read/write/network, no system git required), Python execution (embedded RustPython; 48 frozen third-party pure-Python distributions), archive, diff, note storage, task management, web search, notebook editing, command monitoring, and more
 - **Tool Presets**: 6 built-in presets (minimal, coding, data_analysis, system_admin, research, full_power) for one-click tool configuration
 - **System Prompt**: Custom instructions appended to MCP `initialize` response via `--system-prompt` or WebUI
 - **WebUI Control Panel**: Cyberpunk AI Command Center theme with glassmorphism HUD, animated background, terminal log stream, and 3D card tilt effects
@@ -59,27 +59,26 @@ The following read-only tools are **not** restricted to the working directory:
 
 | Tool | Description | Dangerous |
 |------|-------------|-----------|
-| `Glob` | List directory contents with enhanced filtering (max depth 10). Supports multi-pattern glob/regex matching, exclude patterns, file size/time filters. | No |
-| `Read` | Read a text file or image. Modes: `auto`/`text`/`media`. Media mode returns base64-encoded image content for vision models (e.g., llama.cpp): BMP/TIFF/ICO are auto-converted to PNG when decodable (SVG/AVIF/HEIC return conversion guidance), single images over 8 MB are rejected with guidance, and meta carries `delivered_format`/`converted_from`/`hint`. Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) are handled by the `Office` tool. | No |
-| `Grep` | Search pattern in files with enhanced filtering. Regex, whole-word, multiline, office document search. | No |
-| `FileStat` | Get metadata for files/directories. mode="exist" for lightweight existence check. Full mode returns `document_stats` for office files (DOCX/PPTX/PDF/XLSX) with page/slide/sheet count, embedded image count, and text char count. | No |
+| `Glob` | List directory contents with enhanced filtering (max depth 10). Multi-pattern glob/regex matching, exclude patterns, file type/size/time filters, and `offset` paging (`[Next page: offset=N]` footer with a drift hint). | No |
+| `Read` | Read a text file or image. Modes: `auto`/`text`/`media`. Text mode handles UTF-8/UTF-16 (BOM sniffing plus a BOM-less heuristic) with an encoding line, `column_offset` long-line continuation, an always-printed status line and `max_chars` capped at 500000. Media mode returns base64-encoded image content for vision models (e.g., llama.cpp): BMP/TIFF/ICO are auto-converted to PNG when decodable (SVG/AVIF/HEIC return conversion guidance), single images over 8 MB are rejected with guidance, and meta carries `delivered_format`/`converted_from`/`hint`. Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) are handled by the `Office` tool. | No |
+| `Grep` | Search pattern in files with enhanced filtering. Regex, whole-word, multiline, office document search; `glob` (with `file_pattern` as a deprecated alias) / `include` / `exclude` filters, `offset` paging and `output_mode="count"` per-file counts. | No |
 
 #### File Operations (Dangerous / Disabled by Default)
 The following write operations are **restricted** to the working directory:
 
 | Tool | Description | Security Check |
 |------|-------------|----------------|
-| `Edit` | Multi-mode text editing: string_replace, line_replace, insert, delete, patch (1-based line numbers). Office document editing (DOCX/PPTX/XLSX/PDF) is handled by the `Office` tool. | Working directory check |
-| `Write` | Write text files (mode: new/overwrite/append). Creating Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) is handled by the `Office` tool; writing text to office extensions is refused with migration guidance. | Working directory check |
+| `Edit` | Multi-mode text editing in one batch: string_replace, line_replace, insert, delete, patch (1-based line numbers). Office document editing (DOCX/PPTX/XLSX/PDF) is handled by the `Office` tool, which returns migration guidance for office extensions. | Working directory check |
+| `Write` | Write text files via `files` (mode: new/overwrite/append). Text-only: writing to office extensions is refused with migration guidance pointing at the `Office` tool. | Working directory check |
 | `FileOps` | Copy, move, delete, or rename files and directories. dry_run preview, conflict_resolution. | Working directory check |
 
 #### System & Network Tools
 | Tool | Description | Default Status |
 |------|-------------|----------------|
-| `Bash` | Execute shell commands with working_dir, stdin, async_mode. Use Monitor for async. | Disabled |
+| `Bash` | Execute shell commands with working_dir, stdin, env, `async_mode`, `description` and `disable_timeout`. A synchronous timeout is converted into a background command tracked by Monitor instead of killing the process. | Disabled |
 | `SystemInfo` | Get system information with sections parameter (includes processes). | Disabled |
 | `Git` | Run git commands (status, diff, log, show, branch, tag, blame, init, add, commit, config, checkout, merge, reset, stash, remote, clone, fetch, pull, push) on a built-in libgit2 engine — no system git install required (`engine=auto|libgit2|system`). Reads are enabled; write and network actions are opt-in (`--git-allow-write` / `--git-allow-network`; https + local paths only, SSRF-checked, optional `git_allowed_hosts` allow-list). | Enabled (read) |
-| `ExecutePython` | Execute Python code. All standard library modules available. Filesystem toggle. | Enabled |
+| `ExecutePython` | Execute Python code or a `.py` script in an embedded RustPython interpreter (no CPython dependency): `code`/`script_path` (mutually exclusive), `args`/`stdin`/`timeout` (seconds)/`working_dir`/`env`/`max_output_chars`, real `sys.argv`/`__main__`/`exit_code` semantics, 48 frozen third-party pure-Python distributions, and a filesystem-access toggle for sandbox mode. | Enabled |
 
 #### Utility Tools
 | Tool | Description |
@@ -99,7 +98,7 @@ The following write operations are **restricted** to the working directory:
 #### Office & Monitoring Tools
 | Tool | Description | Default Status |
 |------|-------------|----------------|
-| `Office` | Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) with 22 operations; DOCX structured content and deep formatting, PPTX elements plus package-level slide editing (add/move/notes/delete), `read_mode=outline` structure indices, and DOCX merging; read paths are unrestricted, create/edit paths are restricted, and creation refuses to overwrite | Disabled |
+| `Office` | Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) with **27 operations**; family-scoped `read_mode` (outline, comments, info, layouts, paragraph, search), DOCX structured content and deep formatting (paragraph-index anchoring, table options, merged-cell addressing), PPTX elements plus package-level slide editing (add/move/notes/delete, placeholder filling, insertion-time image transforms, `set_chart_data`), and PDF support (encrypted input, page operations, Info metadata, text insertion with a CJK font subset, markdown→PDF creation); read paths are unrestricted, create/edit paths are restricted, creation refuses to overwrite, and parameters are scoped to their operation | Disabled |
 | `NotebookEdit` | Read, write, and edit Jupyter .ipynb notebook files | Enabled |
 | `Monitor` | Monitor long-running Bash commands (stream, wait, signal) | Enabled |
 
@@ -128,7 +127,7 @@ cd Rust-MCP-Server
 cargo build --release
 ```
 
-> **Note**: ARM64 builds (Apple Silicon / ARM64 Linux) are fully supported. The `build.rs` script automatically downloads the correct PDFium binary for your architecture, with SHA256 verification and native Rust `.tgz` extraction fallback.
+> **Note**: PDF page rendering embeds a PDFium payload for **Windows x64/x86** builds (`assets/pdfium/{x64,x86}/pdfium.dll.zst`, chromium/7881). Other targets (including ARM64, Apple Silicon and ARM64 Linux) build with an empty payload and fall back to pdftoppm/embedded-image extraction at runtime.
 
 ### Asset Dependencies
 
@@ -140,19 +139,26 @@ The project includes several pre-bundled assets and relies on `build.rs` to auto
 |------|---------|--------|
 | `assets/vc-ltl/x64/*.lib` | VC-LTL5 CRT replacement for Win7 x64 | [VC-LTL5 v5.3.1](https://github.com/Chuyu-Team/VC-LTL5/releases) |
 | `assets/vc-ltl/x86/*.lib` | VC-LTL5 CRT replacement for Win7 x86 | Same |
-| `assets/yy-thunks/YY_Thunks_for_Win7.obj` | Win8+ API stubs for Win7 x64 | [YY-Thunks v1.2.1](https://github.com/Chuyu-Team/YY-Thunks/releases) |
+| `assets/yy-thunks/YY_Thunks_for_Win7.obj` | Win8+ API stubs for Win7 x64 | [YY-Thunks v1.2.2](https://github.com/Chuyu-Team/YY-Thunks/releases) |
 | `assets/yy-thunks/YY_Thunks_for_Win7_x86.obj` | Win8+ API stubs for Win7 x86 | Same |
 | `assets/icon.ico`, `assets/icon.png` | Application icons | — |
+| `assets/pdfium/x64/pdfium.dll.zst`, `assets/pdfium/x86/pdfium.dll.zst` | PDFium payload embedded into the binary (PE subsystem rewritten to 6.1, SHA256-pinned; used for PDF page rendering) | [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) `chromium/7881` |
 
-#### Auto-Downloaded Assets (downloaded & generated by build.rs)
+#### Build-Time PDFium Pipeline (build.rs)
 
-| File | Purpose | Automatic? |
-|------|---------|------------|
-| `assets/pdfium/pdfium.dll` / `.so` / `.dylib` | PDFium native library for PDF page rendering | Downloaded from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) |
-| `assets/pdfium/pdfium-*.tgz` | PDFium download archive | Auto-downloaded |
-| `assets/pdfium/pdfium.*.zst` | Zstd-compressed PDFium (embedded in binary at compile time) | Auto-generated from the library file |
+| Step | What happens |
+|------|--------------|
+| 1. Restore | Extract `assets/pdfium/{arch}/pdfium.dll` from the committed `.zst` when the working DLL is absent (offline-capable) |
+| 2. Download (fallback) | Only when neither the DLL nor the `.zst` is present: fetch the pinned archive (3 attempts, SHA256 checked) |
+| 3. Rewrite | Patch the PE subsystem version to 6.1 (idempotent) and read it back to confirm the write stuck |
+| 4. Verify | Compare the rewritten DLL against a hard-coded SHA256 sentinel; an unexpected payload aborts the build |
+| 5. Embed | Re-compress to `.zst` when its content does not match the sentinel, decompress-read-back, and emit `OUT_DIR` constants consumed by the runtime loader |
 
-> **Note**: If auto-download fails (e.g., no network, GitHub rate limit), `build.rs` prints clear instructions. You can also manually place the PDFium library file or its `.tgz` archive in `assets/pdfium/`.
+- A downloaded archive is a build cache, not a source file: only the `.dll.zst` payloads are committed to git, and the working `.dll` is ignored.
+- Missing assets fail the build with an actionable message (exact path, upstream URL, expected hash). Set `RUST_MCP_PDFIUM_OPTIONAL=1` to build without the payload deliberately (the runtime then degrades to the fallback chain).
+- At runtime the payload is extracted to a per-user temp cache directory, re-hashed on **every** install (including cache hits), and rejected on any mismatch.
+
+> **Note**: If the fallback download fails (e.g., no network, GitHub rate limit), `build.rs` prints the same actionable instructions; you can also place the DLL or its `.tgz` archive in `assets/pdfium/{arch}/` manually.
 
 #### Windows 7 Compatibility Assets (Required for Win7 Target Only)
 
@@ -160,8 +166,8 @@ Only needed when building with `--target x86_64-win7-windows-msvc`:
 
 | Path | Download |
 |------|----------|
-| `assets/vc-ltl/{x64,x86}/*.lib` | [VC-LTL5 Binary v5.3.1](https://github.com/Chuyu-Team/VC-LTL5/releases/download/v5.3.1/VC-LTL5-Binary-v5.3.1.7z) — extract `TargetPlatform/6.0.6000.0/lib/{x64,Win32}/` |
-| `assets/yy-thunks/YY_Thunks_for_Win7.obj` | [YY-Thunks-Objs.zip v1.2.1](https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.1/YY-Thunks-Objs.zip) — extract `objs/x64/YY_Thunks_for_Win7.obj` |
+| `assets/vc-ltl/{x64,x86}/*.lib` | [VC-LTL5 Binary v5.3.1](https://github.com/Chuyu-Team/VC-LTL5/releases/download/v5.3.1/VC-LTL-Binary.7z) — extract `TargetPlatform/6.0.6000.0/lib/{x64,Win32}/` |
+| `assets/yy-thunks/YY_Thunks_for_Win7.obj` | [YY-Thunks-Objs.zip v1.2.2](https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.2/YY-Thunks-Objs.zip) — extract `objs/x64/YY_Thunks_for_Win7.obj` |
 | `assets/yy-thunks/YY_Thunks_for_Win7_x86.obj` | Same archive — extract `objs/x86/YY_Thunks_for_Win7.obj` |
 
 #### Windows 7 Compatibility
@@ -169,7 +175,7 @@ Only needed when building with `--target x86_64-win7-windows-msvc`:
 The server can run **natively** on Windows 7 without third-party compatibility layers (e.g., VxKex). This is achieved through two embedded compatibility layers:
 
 - **VC-LTL5 v5.3.1** (`assets/vc-ltl/`) — replaces the UCRT/VCRUNTIME CRT with `msvcrt.dll`, eliminating `api-ms-win-crt-*` and `VCRUNTIME140.dll` imports that don't exist on Windows 7
-- **YY-Thunks v1.2.1** (`assets/yy-thunks/`) — provides runtime stubs for Windows 8+ APIs (e.g., `GetSystemTimePreciseAsFileTime`, `WaitOnAddress`, `ProcessPrng`), falling back to older equivalents
+- **YY-Thunks v1.2.2** (`assets/yy-thunks/`) — provides runtime stubs for Windows 8+ APIs (e.g., `GetSystemTimePreciseAsFileTime`, `WaitOnAddress`, `ProcessPrng`), falling back to older equivalents
 
 Both are injected at link time via `build.rs`. The project is fully self-contained — no external downloads required.
 
@@ -245,12 +251,12 @@ Runtime changes made via the WebUI or API are persisted to `config.json` immedia
 
 **Tool Presets:**
 The server starts with the `minimal` preset by default. Use `--preset <name>` to choose a different preset, or `--preset none` to skip auto-applying.
-- **minimal** (8 tools): Safe read-only tools + sandboxed Python
-- **coding** (19 tools): Development-focused, includes file editing, task management, and command execution
-- **data_analysis** (15 tools): Data analysis, includes Python, diff, archive, and web tools
-- **system_admin** (18 tools): System administration, includes system info, processes, commands, and file operations
-- **research** (10 tools): Research and documentation, includes web search, web fetch, and file reading
-- **full_power** (21 tools): All tools enabled
+- **minimal** (7 tools): Safe read-only tools + sandboxed Python
+- **coding** (18 tools): Development-focused, includes file editing, task management, and command execution
+- **data_analysis** (14 tools): Data analysis, includes Python, diff, archive, and web tools
+- **system_admin** (17 tools): System administration, includes system info, processes, commands, and file operations
+- **research** (9 tools): Research and documentation, includes web search, web fetch, and file reading
+- **full_power** (20 tools): All tools enabled
 
 ### Dangerous Command IDs
 
@@ -308,7 +314,7 @@ All other endpoints (including most `GET` endpoints such as `/api/config`, `/api
 
 ### File Operation Security
 
-Read-only tools (Glob, Read, Grep, FileStat, Office read) and the `Git` tool's read actions can access paths outside the working directory. This is intentional design to facilitate system-level code analysis. `Git` write/network actions are restricted to the working directory and disabled by default; write/edit/delete tools remain strictly restricted to the working directory:
+Read-only tools (Glob, Read, Grep, Office read) and the `Git` tool's read actions can access paths outside the working directory. This is intentional design to facilitate system-level code analysis. `Git` write/network actions are restricted to the working directory and disabled by default; write/edit/delete tools remain strictly restricted to the working directory:
 
 - Path traversal attacks (`../etc/passwd`) are blocked for write operations
 - Symbolic link escaping is prevented for write operations
@@ -333,6 +339,7 @@ Server: [Command executed after confirmation]
 - [Architecture](docs/architecture.md) - System architecture and design
 - [User Guide](docs/user-guide.md) - Detailed user guide
 - [Security Guide](docs/security.md) - Security features and best practices
+- [Windows 7 Compatibility Guide](docs/Rust-Win7-Compatibility-Guide.md) - Building native Windows 7 binaries (VC-LTL5 + YY-Thunks), principles-first
 - [Contributing](CONTRIBUTING.md) - Contribution guidelines
 
 ## Development

@@ -18,7 +18,10 @@ use std::sync::{Arc, LazyLock};
 pub struct WebSearchParams {
     #[schemars(description = "Search query (required, max 500 chars)")]
     pub query: String,
-    #[schemars(description = "Number of results to return (1-20, default: 10)")]
+    #[schemars(
+        description = "Number of results to return (1-20, default: 10)",
+        range(min = 1, max = 20)
+    )]
     pub num_results: Option<usize>,
     #[schemars(
         description = "Region code for search results (e.g. cn, us); DuckDuckGo backend only"
@@ -619,7 +622,15 @@ pub async fn web_search(
         return Err("Query must be 500 characters or fewer".to_string());
     }
 
-    let num_results = p.num_results.unwrap_or(10).clamp(1, 20);
+    // ARCNET-04: the schema pins 1..=20; reject out-of-range values explicitly
+    // instead of silently clamping them.
+    let num_results = match p.num_results {
+        Some(n) if !(1..=20).contains(&n) => {
+            return Err(format!("num_results must be between 1 and 20 (got {})", n));
+        }
+        Some(n) => n,
+        None => 10,
+    };
 
     let backend = state
         .get_config_field(|config| {
@@ -768,8 +779,7 @@ mod tests {
         assert_eq!(
             classify_search_error(SearchErrorCategory::Timeout, detail),
             "Search timed out: upstream detail"
-        );
-        assert_eq!(
+        );        assert_eq!(
             classify_search_error(SearchErrorCategory::Network, detail),
             "Search failed (network): upstream detail"
         );
@@ -1122,5 +1132,36 @@ mod tests {
         ));
         let err = search_with_fallback(primary, fallback).await.unwrap_err();
         assert_eq!(err, "Search failed: upstream detail");
+    }
+
+    /// ARCNET-04: out-of-range `num_results` is rejected before any network
+    /// work instead of being silently clamped.
+    #[tokio::test]
+    async fn arcnet04_num_results_out_of_range_is_rejected() {
+        let config = crate::config::AppConfig::create_test_config();
+        let state = ServerState::new(config);
+        for bad in [0usize, 21, 100] {
+            let params = Parameters(WebSearchParams {
+                query: "test".to_string(),
+                num_results: Some(bad),
+                region: None,
+                language: None,
+            });
+            let err = web_search(params, state.clone()).await.unwrap_err();
+            assert!(
+                err.contains("num_results must be between 1 and 20"),
+                "bad={bad} got: {err}"
+            );
+        }
+    }
+
+    /// ARCNET-04: the generated schema pins the documented 1..=20 range.
+    #[test]
+    fn arcnet04_schema_pins_num_results_bounds() {
+        let schema = schemars::schema_for!(WebSearchParams);
+        let value = serde_json::to_value(&schema).unwrap();
+        let num = &value["properties"]["num_results"];
+        assert_eq!(num["minimum"], 1, "schema={value}");
+        assert_eq!(num["maximum"], 20, "schema={value}");
     }
 }

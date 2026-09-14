@@ -23,7 +23,12 @@ pub struct GrepParams {
     #[schemars(description = "Use regex for pattern matching (default: false)")]
     pub use_regex: Option<bool>,
     /// Glob pattern to filter files, e.g. "*.rs" (default: no filter)
-    #[schemars(description = "Glob pattern to filter files, e.g. '*.rs'")]
+    #[schemars(
+        description = "Glob pattern to filter files, e.g. '*.rs' (file_pattern is accepted as a deprecated alias)."
+    )]
+    pub glob: Option<String>,
+    /// Deprecated alias for `glob`
+    #[schemars(description = "Glob pattern to filter files (deprecated: use glob)")]
     pub file_pattern: Option<String>,
     /// Maximum depth to traverse (default: 5, max: 10)
     #[schemars(description = "Maximum depth to traverse (default: 5, max: 10)")]
@@ -39,9 +44,9 @@ pub struct GrepParams {
     /// Number of context lines before and after each match (default: 3)
     #[schemars(description = "Number of context lines before and after each match (default: 3)")]
     pub context_lines: Option<usize>,
-    /// Output format: "detailed" (default), "compact", "location", "brief"
+    /// Output format: "detailed" (default), "compact", "location", "brief", "count"
     #[schemars(
-        description = "Output format: detailed (default, full context), compact (matched lines only), location (file:line only), brief (file + line numbers)"
+        description = "Output format: detailed (default, full context), compact (matched lines only), location (file:line only), brief (file + line numbers), count (per-file match counts)"
     )]
     pub output_mode: Option<String>,
     /// Glob patterns to include files (only search files matching these)
@@ -60,8 +65,10 @@ pub struct GrepParams {
     /// Match whole words only (default: false)
     #[schemars(description = "Match whole words only (default: false)")]
     pub whole_word: Option<bool>,
-    /// Enable multiline mode for regex (default: false)
-    #[schemars(description = "Enable multiline mode for regex (default: false)")]
+    /// Enable multiline matching: the pattern runs against the whole file so it can span lines (default: false)
+    #[schemars(
+        description = "Enable multiline matching: the pattern is matched against the whole file, so it can span line boundaries (default: false)"
+    )]
     pub multiline: Option<bool>,
     /// Maximum file size in bytes (skip files larger than this, default: 1MB)
     #[schemars(
@@ -134,23 +141,40 @@ struct LocationResult {
     lines: Vec<usize>,
 }
 
+/// Per-file match count (`output_mode="count"`).
+#[derive(Debug, Serialize)]
+struct CountResult {
+    file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
+    count: usize,
+}
+
 /// Pagination metadata attached to search responses.
 ///
-/// `total` is a confirmed lower bound of the actual match count: traversal
-/// stops once `offset + limit` matches are collected, so the real total may
-/// be higher. `next_offset` is present if and only if `total == offset + limit`
-/// (the page was filled to capacity and more matches may exist).
+/// `total` is the exact match count when `next_offset` is absent (the traversal
+/// ran to completion). When `next_offset` is present, `total` is a confirmed
+/// lower bound: traversal stops after `offset + limit + 1` matches, so at least
+/// that many matches exist and `next_offset = offset + limit` addresses the
+/// lookahead match. The extra +1 is the lookahead that proves a next page
+/// exists, so a filled last page no longer advertises a phantom next page.
 #[derive(Debug, Clone, Serialize)]
 pub struct PaginationInfo {
     /// Number of leading matches skipped before this page.
     pub offset: usize,
     /// Maximum number of matches returned per page.
     pub limit: usize,
-    /// Confirmed lower bound of the total: `min(actual total, offset + limit)`.
+    /// Exact total when known, otherwise a confirmed lower bound.
     pub total: usize,
     /// Offset to request the next page; absent when no further page is expected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
+}
+
+/// `skip_serializing_if` helper for optional counters that keep the legacy
+/// JSON shape when zero.
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -165,11 +189,17 @@ struct SearchResponse {
     compact_results: Option<Vec<CompactResult>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     location_results: Option<Vec<LocationResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count_results: Option<Vec<CountResult>>,
     searched_files: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skipped_dirs: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skipped_files: Vec<String>,
+    /// Files skipped because they exceed `max_file_size` (B07); surfaced in
+    /// the text footer and in JSON when non-zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_oversize_files: usize,
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pagination: Option<PaginationInfo>,
@@ -180,12 +210,29 @@ fn search_in_text(
     content: &str,
     pattern: &str,
     precompiled_re: Option<&regex::Regex>,
+    multiline: bool,
     _case_sensitive: bool,
     context_lines: usize,
     output_mode: &str,
     max_matches: usize,
     current_match_count: &mut usize,
 ) -> Vec<MatchEntry> {
+    // B04: multiline matching runs against the whole content so regexes can
+    // span line boundaries. `perform_file_search` guarantees a compiled regex
+    // whenever multiline is on (a literal pattern is escaped and compiled).
+    if multiline {
+        if let Some(re) = precompiled_re {
+            return search_multiline_in_text(
+                content,
+                re,
+                context_lines,
+                output_mode,
+                max_matches,
+                current_match_count,
+            );
+        }
+    }
+
     let lines: Vec<&str> = content.lines().collect();
     let mut matches = Vec::new();
 
@@ -229,11 +276,61 @@ fn search_in_text(
     matches
 }
 
+/// Whole-content matching for `multiline=true` (B04).
+///
+/// Each match is reported at the line where it starts; `text` is the matched
+/// snippet, which may itself contain newlines. Detailed-mode context still
+/// comes from the surrounding lines of the starting line.
+fn search_multiline_in_text(
+    content: &str,
+    re: &regex::Regex,
+    context_lines: usize,
+    output_mode: &str,
+    max_matches: usize,
+    current_match_count: &mut usize,
+) -> Vec<MatchEntry> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut matches = Vec::new();
+
+    for found in re.find_iter(content) {
+        if *current_match_count >= max_matches {
+            break;
+        }
+
+        let line_idx = content[..found.start()].matches('\n').count();
+        let context = if output_mode == "detailed" {
+            let start = line_idx.saturating_sub(context_lines);
+            let end = (line_idx + context_lines + 1).min(lines.len());
+            let mut ctx = Vec::new();
+            for (ci, line) in lines.iter().enumerate().skip(start).take(end - start) {
+                ctx.push(ContextLine {
+                    line: ci + 1,
+                    text: line.to_string(),
+                    is_match: if ci == line_idx { Some(true) } else { None },
+                });
+            }
+            Some(ctx)
+        } else {
+            None
+        };
+
+        matches.push(MatchEntry {
+            line: line_idx + 1,
+            text: found.as_str().to_string(),
+            context,
+        });
+        *current_match_count += 1;
+    }
+
+    matches
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_office_file(
     file_path: &Path,
     pattern: &str,
     precompiled_re: Option<&regex::Regex>,
+    multiline: bool,
     case_sensitive: bool,
     context_lines: usize,
     output_mode: &str,
@@ -264,6 +361,7 @@ fn search_office_file(
         &text,
         pattern,
         precompiled_re,
+        multiline,
         case_sensitive,
         context_lines,
         output_mode,
@@ -277,6 +375,7 @@ fn search_text_file(
     file_path: &Path,
     pattern: &str,
     precompiled_re: Option<&regex::Regex>,
+    multiline: bool,
     case_sensitive: bool,
     context_lines: usize,
     output_mode: &str,
@@ -290,6 +389,7 @@ fn search_text_file(
         &content,
         pattern,
         precompiled_re,
+        multiline,
         case_sensitive,
         context_lines,
         output_mode,
@@ -308,6 +408,7 @@ fn search_directory(
     dir_path: &Path,
     pattern: &str,
     precompiled_re: Option<&regex::Regex>,
+    multiline: bool,
     case_sensitive: bool,
     file_pattern: Option<&str>,
     file_matcher: Option<&GlobMatcher>,
@@ -320,6 +421,7 @@ fn search_directory(
     searched_files: &mut usize,
     skipped_dirs: &mut Vec<String>,
     skipped_files: &mut Vec<String>,
+    skipped_oversize: &mut usize,
     results: &mut Vec<MatchResult>,
     total_matches: &mut usize,
     output_mode: &str,
@@ -372,6 +474,7 @@ fn search_directory(
                 &path,
                 pattern,
                 precompiled_re,
+                multiline,
                 case_sensitive,
                 file_pattern,
                 file_matcher,
@@ -384,6 +487,7 @@ fn search_directory(
                 searched_files,
                 skipped_dirs,
                 skipped_files,
+                skipped_oversize,
                 results,
                 total_matches,
                 output_mode,
@@ -406,6 +510,9 @@ fn search_directory(
 
             if let Ok(meta) = std::fs::metadata(&path) {
                 if meta.len() > max_file_size {
+                    // B07: oversize files stay skipped, but the skip is counted
+                    // so the text footer can say so.
+                    *skipped_oversize += 1;
                     continue;
                 }
             }
@@ -427,6 +534,7 @@ fn search_directory(
                     &path,
                     pattern,
                     precompiled_re,
+                    multiline,
                     case_sensitive,
                     context_lines,
                     output_mode,
@@ -444,6 +552,7 @@ fn search_directory(
                     &path,
                     pattern,
                     precompiled_re,
+                    multiline,
                     case_sensitive,
                     context_lines,
                     output_mode,
@@ -500,10 +609,11 @@ fn perform_file_search(
     max_file_size: u64,
     search_binary: bool,
 ) -> Result<(SearchResponse, usize), String> {
-    // Traversal collects at most `offset + max_results` matches so that the
-    // page starting at `offset` can be filled; the collected count is a
-    // confirmed lower bound of the real total (C1 pagination model).
-    let traversal_cap = offset.saturating_add(max_results);
+    // Traversal collects at most `offset + max_results + 1` matches: the +1 is
+    // a lookahead that proves whether another page exists, so the last page can
+    // be recognised instead of guessed (B11). Without the lookahead `total` is
+    // the exact match count; with it, `total` is a confirmed lower bound.
+    let traversal_cap = offset.saturating_add(max_results).saturating_add(1);
     let precompiled_re = if use_regex {
         let mut regex_str = String::new();
         if !case_sensitive {
@@ -541,6 +651,13 @@ fn perform_file_search(
             regex::Regex::new(&regex_str)
                 .map_err(|e| format!("Invalid pattern '{}': {}", pattern, e))?,
         )
+    } else if multiline {
+        // Literal multiline search: compile the escaped pattern so it can span
+        // line boundaries (B04).
+        Some(
+            regex::Regex::new(&regex::escape(&pattern))
+                .map_err(|e| format!("Invalid pattern '{}': {}", pattern, e))?,
+        )
     } else {
         None
     };
@@ -557,6 +674,7 @@ fn perform_file_search(
     let mut searched_files = 0usize;
     let mut skipped_dirs: Vec<String> = Vec::new();
     let mut skipped_files: Vec<String> = Vec::new();
+    let mut skipped_oversize: usize = 0;
     let mut results: Vec<MatchResult> = Vec::new();
     let mut total_matches = 0usize;
 
@@ -573,6 +691,7 @@ fn perform_file_search(
                         brief_results: None,
                         compact_results: None,
                         location_results: None,
+                        count_results: None,
                         searched_files: 0,
                         skipped_dirs: vec![],
                         skipped_files: vec![format!(
@@ -581,6 +700,7 @@ fn perform_file_search(
                             meta.len(),
                             max_file_size
                         )],
+                        skipped_oversize_files: 1,
                         truncated: false,
                         pagination: Some(PaginationInfo {
                             offset,
@@ -603,9 +723,11 @@ fn perform_file_search(
                     brief_results: None,
                     compact_results: None,
                     location_results: None,
+                    count_results: None,
                     searched_files: 0,
                     skipped_dirs: vec![],
                     skipped_files: vec![],
+                    skipped_oversize_files: 0,
                     truncated: false,
                     pagination: Some(PaginationInfo {
                         offset,
@@ -627,9 +749,11 @@ fn perform_file_search(
                     brief_results: None,
                     compact_results: None,
                     location_results: None,
+                    count_results: None,
                     searched_files: 0,
                     skipped_dirs: vec![],
                     skipped_files: vec![],
+                    skipped_oversize_files: 0,
                     truncated: false,
                     pagination: Some(PaginationInfo {
                         offset,
@@ -649,6 +773,7 @@ fn perform_file_search(
                 &canonical_path,
                 &pattern,
                 precompiled_re.as_ref(),
+                multiline,
                 case_sensitive,
                 context_lines,
                 &output_mode,
@@ -666,6 +791,7 @@ fn perform_file_search(
                 &canonical_path,
                 &pattern,
                 precompiled_re.as_ref(),
+                multiline,
                 case_sensitive,
                 context_lines,
                 &output_mode,
@@ -701,6 +827,7 @@ fn perform_file_search(
             &canonical_path,
             &pattern,
             precompiled_re.as_ref(),
+            multiline,
             case_sensitive,
             file_pattern.as_deref(),
             file_matcher.as_ref(),
@@ -713,17 +840,19 @@ fn perform_file_search(
             &mut searched_files,
             &mut skipped_dirs,
             &mut skipped_files,
+            &mut skipped_oversize,
             &mut results,
             &mut total_matches,
             &output_mode,
         )?;
     }
 
-    // Confirmed lower bound of the total match count, plus the pagination
-    // metadata: `next_offset` is set only when the traversal filled the page
-    // capacity, i.e. more matches may exist beyond `offset + max_results`.
-    let next_offset = if total_matches == traversal_cap {
-        Some(traversal_cap)
+    // Pagination metadata (B11): `next_offset` is set only when the lookahead
+    // match (`offset + max_results + 1`) was actually found, so a full last
+    // page never advertises a phantom next page. When `next_offset` is absent
+    // `total_matches` is the exact total.
+    let next_offset = if total_matches >= traversal_cap {
+        Some(offset.saturating_add(max_results))
     } else {
         None
     };
@@ -786,9 +915,11 @@ fn perform_file_search(
                     brief_results: None,
                     compact_results: Some(compact_results),
                     location_results: None,
+                    count_results: None,
                     searched_files,
                     skipped_dirs,
                     skipped_files,
+                    skipped_oversize_files: skipped_oversize,
                     truncated,
                     pagination: Some(pagination.clone()),
                 },
@@ -813,9 +944,11 @@ fn perform_file_search(
                     brief_results: None,
                     compact_results: None,
                     location_results: Some(location_results),
+                    count_results: None,
                     searched_files,
                     skipped_dirs,
                     skipped_files,
+                    skipped_oversize_files: skipped_oversize,
                     truncated,
                     pagination: Some(pagination.clone()),
                 },
@@ -840,11 +973,42 @@ fn perform_file_search(
                     brief_results: Some(brief_results),
                     compact_results: None,
                     location_results: None,
+                    count_results: None,
                     searched_files,
                     skipped_dirs,
                     skipped_files,
+                    skipped_oversize_files: skipped_oversize,
                     truncated,
                     pagination: Some(pagination.clone()),
+                },
+                found_files,
+            ))
+        }
+        "count" => {
+            let count_results: Vec<CountResult> = final_results
+                .iter()
+                .map(|r| CountResult {
+                    file: r.file.clone(),
+                    format: r.format.clone(),
+                    count: r.matches.len(),
+                })
+                .collect();
+
+            Ok((
+                SearchResponse {
+                    pattern,
+                    total_matches,
+                    results: None,
+                    brief_results: None,
+                    compact_results: None,
+                    location_results: None,
+                    count_results: Some(count_results),
+                    searched_files,
+                    skipped_dirs,
+                    skipped_files,
+                    skipped_oversize_files: skipped_oversize,
+                    truncated,
+                    pagination: Some(pagination),
                 },
                 found_files,
             ))
@@ -857,9 +1021,11 @@ fn perform_file_search(
                 brief_results: None,
                 compact_results: None,
                 location_results: None,
+                count_results: None,
                 searched_files,
                 skipped_dirs,
                 skipped_files,
+                skipped_oversize_files: skipped_oversize,
                 truncated,
                 pagination: Some(pagination),
             },
@@ -900,7 +1066,18 @@ pub async fn file_search(
         .as_deref()
         .unwrap_or("detailed")
         .to_string();
-    let file_pattern = params.file_pattern;
+    // `glob` is the current name; `file_pattern` stays as a deprecated alias.
+    // Supplying both with different values is a caller error, not a silent win.
+    let file_pattern = match (params.glob, params.file_pattern) {
+        (Some(glob), Some(deprecated)) if glob != deprecated => {
+            return Err(format!(
+                "file_pattern is deprecated; use glob (got glob=\"{}\" and file_pattern=\"{}\")",
+                glob, deprecated
+            ));
+        }
+        (Some(glob), _) => Some(glob),
+        (None, deprecated) => deprecated,
+    };
     let include = params.include.unwrap_or_default();
     let exclude = params.exclude.unwrap_or_default();
     let max_depth = params.max_depth.unwrap_or(5).min(MAX_DEPTH);
@@ -963,14 +1140,52 @@ fn json_output_requested(output_format: Option<&str>) -> Result<bool, String> {
 /// Layout: count header first (it survives any later output truncation),
 /// then one block per matching file, then the pagination hint when another
 /// page may exist. `found_files` is the number of files with at least one
-/// match before pagination, so the header always describes the found set
-/// rather than the current page.
+/// match before pagination.
+///
+/// Counts are page-scoped and labelled as such (B11): when the lookahead
+/// proved more matches exist, the header says "at least N ... showing M"; when
+/// the traversal completed, `total_matches` is the exact total.
 fn render_search_text(response: &SearchResponse, found_files: usize) -> String {
+    // `count` is the one mode whose contract is a per-file tally plus a total
+    // line, not the "Found N matches" header + per-file blocks layout. The
+    // pagination hint is shared with the other modes so a paged count can be
+    // continued.
+    if let Some(counts) = &response.count_results {
+        let mut lines: Vec<String> = counts
+            .iter()
+            .map(|r| format!("{}: {}", r.file, r.count))
+            .collect();
+        let total: usize = counts.iter().map(|r| r.count).sum();
+        lines.push(format!(
+            "[Total: {} matches in {} files (this page)]",
+            total,
+            counts.len()
+        ));
+        push_pagination_hint(response, &mut lines);
+        push_oversize_note(response, &mut lines);
+        return lines.join("\n");
+    }
+
     let mut parts = Vec::new();
-    parts.push(format!(
-        "Found {} matches across {} files",
-        response.total_matches, found_files
-    ));
+    let (total, offset, limit, next_offset) = match &response.pagination {
+        Some(p) => (p.total, p.offset, p.limit, p.next_offset),
+        None => (response.total_matches, 0, response.total_matches, None),
+    };
+    let shown = limit.min(total.saturating_sub(offset));
+    let header = if next_offset.is_some() {
+        format!(
+            "Found at least {} matches across {} files; showing {} (offset={}, max_results={})",
+            total, found_files, shown, offset, limit
+        )
+    } else if offset > 0 {
+        format!(
+            "Found {} matches across {} files; showing {} (offset={})",
+            total, found_files, shown, offset
+        )
+    } else {
+        format!("Found {} matches across {} files", total, found_files)
+    };
+    parts.push(header);
 
     if let Some(results) = &response.results {
         for r in results {
@@ -1020,24 +1235,65 @@ fn render_search_text(response: &SearchResponse, found_files: usize) -> String {
                 Some(f) => format!("=== {} ({}) ===", r.file, f),
                 None => format!("=== {} ===", r.file),
             };
-            parts.push(entry);
+            // B08: brief carries the file *and* its line numbers.
+            let lines = r
+                .lines
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("{}\n{}: [{}]", entry, r.file, lines));
         }
     }
 
-    if let Some(pagination) = &response.pagination {
-        if let Some(next) = pagination.next_offset {
-            parts.push(format!(
-                "More matches available: use offset={} (total ≥ {})",
-                next, pagination.total
-            ));
-            parts.push(format!(
-                "[Truncated: results limited to the first {} matches]",
-                pagination.limit
-            ));
-        }
+    if let Some(next) = next_offset {
+        parts.push(format!(
+            "More matches may be available: use offset={} (at least {} matches so far)",
+            next, total
+        ));
+        parts.push(format!(
+            "[Truncated: this page is limited to {} matches]",
+            limit
+        ));
+    }
+
+    let note = oversize_note(response);
+    if !note.is_empty() {
+        parts.push(note);
     }
 
     parts.join("\n\n")
+}
+
+/// Append the shared "more matches may be available" hint to a plain-text response.
+fn push_pagination_hint(response: &SearchResponse, lines: &mut Vec<String>) {
+    if let Some(pagination) = &response.pagination {
+        if let Some(next) = pagination.next_offset {
+            lines.push(format!(
+                "More matches may be available: use offset={} (at least {} matches so far)",
+                next, pagination.total
+            ));
+        }
+    }
+}
+
+/// Visible note for files skipped by `max_file_size` (B07); empty when none.
+fn oversize_note(response: &SearchResponse) -> String {
+    if response.skipped_oversize_files == 0 {
+        return String::new();
+    }
+    format!(
+        "[Note: skipped {} file(s) over max_file_size; raise max_file_size to search them]",
+        response.skipped_oversize_files
+    )
+}
+
+/// Append the oversize-skip note to a plain-text response (B07).
+fn push_oversize_note(response: &SearchResponse, lines: &mut Vec<String>) {
+    let note = oversize_note(response);
+    if !note.is_empty() {
+        lines.push(note);
+    }
 }
 
 #[cfg(test)]
@@ -1054,6 +1310,7 @@ mod tests {
             path: path.to_string(),
             pattern: pattern.to_string(),
             use_regex: None,
+            glob: None,
             file_pattern: None,
             max_depth: None,
             max_results: None,
@@ -1226,15 +1483,19 @@ mod tests {
         )
         .unwrap();
 
-        // Default text form: lower-bound total, pagination hint and the
-        // truncated marker (migrated from the JSON "truncated"/"total_matches").
+        // Default text form: the one-match lookahead proves more matches exist,
+        // so the header is a lower bound and the footer names the next offset
+        // (B11 wording).
         let mut params = make_params(&temp_dir.path().to_string_lossy(), "hello");
         params.case_sensitive = Some(false);
         params.max_results = Some(2);
         let text = run_search(params, temp_dir.path()).await;
-        assert!(text.contains("Found 2 matches across 1 files"));
-        assert!(text.contains("More matches available: use offset=2 (total \u{2265} 2)"));
-        assert!(text.contains("[Truncated: results limited to the first 2 matches]"));
+        assert!(text.contains("Found at least 3 matches across 2 files; showing 2"), "got: {text}");
+        assert!(
+            text.contains("More matches may be available: use offset=2 (at least 3 matches so far)"),
+            "got: {text}"
+        );
+        assert!(text.contains("[Truncated: this page is limited to 2 matches]"));
 
         // Legacy JSON structure via explicit output_format="json".
         let mut params = make_params(&temp_dir.path().to_string_lossy(), "hello");
@@ -1243,7 +1504,7 @@ mod tests {
         params.output_format = Some("json".to_string());
         let json = run_search(params, temp_dir.path()).await;
         assert!(json.contains("\"truncated\": true"));
-        assert!(json.contains("\"total_matches\": 2"));
+        assert!(json.contains("\"total_matches\": 3"));
     }
 
     #[tokio::test]
@@ -1316,8 +1577,9 @@ mod tests {
         assert!(!text.contains("file2.log"));
     }
 
-    /// C1 lower-bound semantics: real total (50) exceeds offset+limit (15),
-    /// so `total` is capped at offset+limit and `next_offset` is Some.
+    /// B11 lookahead semantics: real total (50) exceeds offset+limit (15), so
+    /// the traversal collects one extra match beyond the page; `total` is that
+    /// confirmed lower bound (16) and `next_offset` is offset+limit (15).
     #[tokio::test]
     async fn test_search_offset_pagination_lower_bound() {
         let temp_dir = TempDir::new().unwrap();
@@ -1334,10 +1596,10 @@ mod tests {
         params.output_format = Some("json".to_string());
         let json = run_search(params, temp_dir.path()).await;
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed["total_matches"].as_u64(), Some(15));
+        assert_eq!(parsed["total_matches"].as_u64(), Some(16));
         assert_eq!(parsed["pagination"]["offset"].as_u64(), Some(10));
         assert_eq!(parsed["pagination"]["limit"].as_u64(), Some(5));
-        assert_eq!(parsed["pagination"]["total"].as_u64(), Some(15));
+        assert_eq!(parsed["pagination"]["total"].as_u64(), Some(16));
         assert_eq!(parsed["pagination"]["next_offset"].as_u64(), Some(15));
         assert_eq!(
             parsed["results"][0]["matches"].as_array().map(|a| a.len()),
@@ -1460,5 +1722,84 @@ mod tests {
         let result = file_search(Parameters(params), temp_dir.path()).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Invalid output_format"));
+    }
+
+    // ---- P1/P2: `glob` alias and `output_mode="count"` ----
+
+    #[tokio::test]
+    async fn test_search_glob_filters_files_and_file_pattern_still_works() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("keep.rs"), "needle\n").unwrap();
+        fs::write(temp_dir.path().join("skip.txt"), "needle\n").unwrap();
+        let path = temp_dir.path().to_string_lossy().to_string();
+
+        // New name: `glob`.
+        let mut params = make_params(&path, "needle");
+        params.glob = Some("*.rs".to_string());
+        let text = run_search(params, temp_dir.path()).await;
+        assert!(text.contains("keep.rs"), "got: {text}");
+        assert!(!text.contains("skip.txt"), "got: {text}");
+
+        // Deprecated alias: `file_pattern` keeps its old behavior.
+        let mut params = make_params(&path, "needle");
+        params.file_pattern = Some("*.rs".to_string());
+        let text = run_search(params, temp_dir.path()).await;
+        assert!(text.contains("keep.rs"), "got: {text}");
+        assert!(!text.contains("skip.txt"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_search_glob_conflicting_file_pattern_is_an_error() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("keep.rs"), "needle\n").unwrap();
+        let path = temp_dir.path().to_string_lossy().to_string();
+
+        let mut params = make_params(&path, "needle");
+        params.glob = Some("*.rs".to_string());
+        params.file_pattern = Some("*.txt".to_string());
+        let result = file_search(Parameters(params), temp_dir.path()).await;
+        let err = result.expect_err("conflicting glob/file_pattern must be rejected");
+        assert!(
+            err.contains(
+                "file_pattern is deprecated; use glob (got glob=\"*.rs\" and file_pattern=\"*.txt\")"
+            ),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_output_mode_count() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("a.txt"), "needle\nneedle\nplain\n").unwrap();
+        fs::write(temp_dir.path().join("b.txt"), "plain\nneedle\n").unwrap();
+        let path = temp_dir.path().to_string_lossy().to_string();
+
+        let mut params = make_params(&path, "needle");
+        params.output_mode = Some("count".to_string());
+        let text = run_search(params, temp_dir.path()).await;
+
+        assert!(text.contains("a.txt: 2"), "got: {text}");
+        assert!(text.contains("b.txt: 1"), "got: {text}");
+        assert!(
+            text.contains("[Total: 3 matches in 2 files (this page)]"),
+            "got: {text}"
+        );
+
+        // Empty result keeps the total line and adds no per-file rows.
+        let mut params = make_params(&path, "missing-needle");
+        params.output_mode = Some("count".to_string());
+        let text = run_search(params, temp_dir.path()).await;
+        assert_eq!(text, "[Total: 0 matches in 0 files (this page)]");
+
+        // Pagination slices the matches before counting.
+        let mut params = make_params(&path, "needle");
+        params.output_mode = Some("count".to_string());
+        params.max_results = Some(1);
+        let text = run_search(params, temp_dir.path()).await;
+        assert!(text.contains(": 1"), "got: {text}");
+        assert!(
+            text.contains("[Total: 1 matches in 1 files (this page)]"),
+            "got: {text}"
+        );
     }
 }

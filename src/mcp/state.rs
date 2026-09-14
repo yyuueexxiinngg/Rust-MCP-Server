@@ -1286,8 +1286,11 @@ impl ServerState {
     const TASK_MAX_COUNT: usize = 200;
     const TASK_MAX_TITLE_LEN: usize = 200;
     const TASK_MAX_DESC_LEN: usize = 5000;
-    const TASK_MAX_TAGS: usize = 5;
-    const TASK_MAX_TAG_LEN: usize = 50;
+    /// Documented tag limits (max 5 tags, each max 50 characters). The tool layer
+    /// validates against these before writing (D-04/D-05); the `task_create` /
+    /// `task_update` filters below stay as defense in depth.
+    pub(crate) const TASK_MAX_TAGS: usize = 5;
+    pub(crate) const TASK_MAX_TAG_LEN: usize = 50;
 
     pub async fn task_create(
         &self,
@@ -1320,7 +1323,11 @@ impl ServerState {
         };
         let tags: Vec<String> = tags
             .into_iter()
-            .filter(|t| !t.is_empty() && t.len() <= Self::TASK_MAX_TAG_LEN)
+            .map(|t| t.trim().to_string())
+            // Character count (not bytes): the documented limit is "50 chars",
+            // and the tool layer validates with the same rule, so a compliant
+            // tag can never be dropped here (D-05).
+            .filter(|t| !t.is_empty() && t.chars().count() <= Self::TASK_MAX_TAG_LEN)
             .take(Self::TASK_MAX_TAGS)
             .collect();
         let id = self.tasks_next_id.fetch_add(1, Ordering::SeqCst);
@@ -1466,7 +1473,7 @@ impl ServerState {
                     let validated: Vec<String> = tags
                         .into_iter()
                         .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty() && t.len() <= Self::TASK_MAX_TAG_LEN)
+                        .filter(|t| !t.is_empty() && t.chars().count() <= Self::TASK_MAX_TAG_LEN)
                         .take(Self::TASK_MAX_TAGS)
                         .collect();
                     task.tags = validated;
@@ -1506,6 +1513,7 @@ mod tests {
             allowed_hosts: None,
             disable_allowed_hosts: false,
             git_allowed_hosts: None,
+            allowed_origins: None,
             git_allow_write: false,
             git_allow_network: false,
             preset: "minimal".to_string(),
@@ -1516,6 +1524,7 @@ mod tests {
             web_search_provider: "duckduckgo".to_string(),
             moonshot_search_url: None,
             moonshot_api_key: None,
+            pdf_render_engine: None,
         }
     }
 

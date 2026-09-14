@@ -52,6 +52,40 @@ struct TaskDeleteOutput {
     id: u64,
 }
 
+/// Validate a tag list against the documented limits (max 5 tags, each max 50
+/// characters).
+///
+/// D-05: the storage layer used to silently drop the overflow (a 6th tag, a tag
+/// longer than 50 characters, an empty tag), so `create` returned fewer tags
+/// than the caller asked for with no warning. Validation now happens before the
+/// write, right next to the title/description checks.
+fn validate_tags(tags: &[String], field: &str) -> Result<(), String> {
+    use crate::mcp::state::ServerState;
+    if tags.len() > ServerState::TASK_MAX_TAGS {
+        return Err(format!(
+            "{} must contain at most {} tags (got {}).",
+            field,
+            ServerState::TASK_MAX_TAGS,
+            tags.len()
+        ));
+    }
+    for (idx, tag) in tags.iter().enumerate() {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{}[{}] must not be empty.", field, idx));
+        }
+        if trimmed.chars().count() > ServerState::TASK_MAX_TAG_LEN {
+            return Err(format!(
+                "{}[{}] exceeds the maximum tag length of {} characters.",
+                field,
+                idx,
+                ServerState::TASK_MAX_TAG_LEN
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn task(
     params: Parameters<TaskParams>,
     state: Arc<crate::mcp::state::ServerState>,
@@ -71,6 +105,7 @@ pub async fn task(
             }
             let priority = p.priority.unwrap_or_else(|| "medium".to_string());
             let tags = p.tags.unwrap_or_default();
+            validate_tags(&tags, "tags")?;
             let task = state
                 .task_create(title, description, priority, tags)
                 .await?;
@@ -123,7 +158,11 @@ pub async fn task(
                     );
                 }
             }
-            // Compute merged tags from current task + add_tags - remove_tags
+            // Compute merged tags from current task + add_tags - remove_tags.
+            //
+            // D-04: removals are applied **first**. The historical order
+            // (add while the list was full, then remove) dropped every tag added
+            // in the same call once the task already held 5 tags.
             let mut tags = p.tags;
             if tags.is_none() && (p.add_tags.is_some() || p.remove_tags.is_some()) {
                 let current = state
@@ -131,19 +170,39 @@ pub async fn task(
                     .await
                     .ok_or_else(|| format!("Task {} not found", id))?;
                 let mut merged = current.tags;
-                if let Some(add) = p.add_tags {
-                    for tag in add {
-                        let tag = tag.trim().to_string();
-                        if !tag.is_empty() && !merged.iter().any(|t| t == &tag) && merged.len() < 5
-                        {
-                            merged.push(tag);
-                        }
-                    }
-                }
                 if let Some(remove) = p.remove_tags {
                     merged.retain(|t| !remove.iter().any(|r| r == t));
                 }
+                if let Some(add) = p.add_tags {
+                    for tag in add {
+                        let tag = tag.trim().to_string();
+                        if tag.is_empty() {
+                            return Err("add_tags entries must not be empty.".to_string());
+                        }
+                        if tag.chars().count() > crate::mcp::state::ServerState::TASK_MAX_TAG_LEN {
+                            return Err(format!(
+                                "add_tags entry '{}' exceeds the maximum tag length of {} characters.",
+                                tag,
+                                crate::mcp::state::ServerState::TASK_MAX_TAG_LEN
+                            ));
+                        }
+                        if merged.iter().any(|t| t == &tag) {
+                            continue;
+                        }
+                        // D-04: an overflow is reported instead of dropped.
+                        if merged.len() >= crate::mcp::state::ServerState::TASK_MAX_TAGS {
+                            return Err(format!(
+                                "Cannot add tag '{}': the task already has the maximum of {} tags. Remove a tag first.",
+                                tag,
+                                crate::mcp::state::ServerState::TASK_MAX_TAGS
+                            ));
+                        }
+                        merged.push(tag);
+                    }
+                }
                 tags = Some(merged);
+            } else if let Some(full) = tags.as_ref() {
+                validate_tags(full, "tags")?;
             }
             let req = crate::mcp::state::TaskUpdateRequest {
                 title: p.new_title,
@@ -741,5 +800,145 @@ mod tests {
         let result = task(Parameters(params), state).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("not found"));
+    }
+
+    /// Build params with only the fields a test cares about set.
+    fn params(operation: &str) -> TaskParams {
+        TaskParams {
+            operation: operation.to_string(),
+            title: None,
+            description: None,
+            priority: None,
+            tags: None,
+            id: None,
+            status: None,
+            priority_filter: None,
+            tag_filter: None,
+            limit: None,
+            new_status: None,
+            new_title: None,
+            new_description: None,
+            new_priority: None,
+            add_tags: None,
+            remove_tags: None,
+        }
+    }
+
+    async fn task_json(state: &Arc<ServerState>, params: TaskParams) -> serde_json::Value {
+        let result = task(Parameters(params), state.clone())
+            .await
+            .expect("task call must succeed");
+        let text = result.content[0].as_text().unwrap().text.clone();
+        serde_json::from_str(&text).expect("task JSON")
+    }
+
+    /// D-05: an over-limit tag list is an explicit error instead of a silent
+    /// truncation, and the storage layer keeps every accepted tag.
+    #[tokio::test]
+    async fn d05_task_create_over_limit_tags_error() {
+        let state = ServerState::new(AppConfig::create_test_config());
+
+        // 6 tags: explicit error naming the limit.
+        let mut p = params("create");
+        p.title = Some("six tags".to_string());
+        p.tags = Some(vec![
+            "t1".to_string(),
+            "t2".to_string(),
+            "t3".to_string(),
+            "t4".to_string(),
+            "t5".to_string(),
+            "t6".to_string(),
+        ]);
+        let err = task(Parameters(p), state.clone()).await.unwrap_err();
+        assert!(err.contains("at most 5 tags"), "{}", err);
+        assert!(err.contains("got 6"), "{}", err);
+
+        // A 51-character tag: explicit error.
+        let mut p = params("create");
+        p.title = Some("long tag".to_string());
+        p.tags = Some(vec!["a".repeat(51)]);
+        let err = task(Parameters(p), state.clone()).await.unwrap_err();
+        assert!(err.contains("maximum tag length of 50"), "{}", err);
+
+        // An empty tag: explicit error.
+        let mut p = params("create");
+        p.title = Some("empty tag".to_string());
+        p.tags = Some(vec!["ok".to_string(), "  ".to_string()]);
+        let err = task(Parameters(p), state.clone()).await.unwrap_err();
+        assert!(err.contains("must not be empty"), "{}", err);
+
+        // The exactly-at-limit list is accepted intact (5 tags, 50 chars each).
+        let mut p = params("create");
+        p.title = Some("at limit".to_string());
+        p.tags = Some(vec![
+            "b".repeat(50),
+            "tag2".to_string(),
+            "tag3".to_string(),
+            "tag4".to_string(),
+            "tag5".to_string(),
+        ]);
+        let created = task_json(&state, p).await;
+        assert_eq!(created["tags"].as_array().unwrap().len(), 5, "{}", created);
+        assert_eq!(created["tags"][0].as_str().unwrap().len(), 50);
+    }
+
+    /// D-04: `add_tags` + `remove_tags` in one call must apply the removal
+    /// first (swapping a tag on a full task kept the new tag), and a genuine
+    /// overflow is reported instead of dropped.
+    #[tokio::test]
+    async fn d04_task_update_add_remove_tags_order_and_overflow() {
+        let state = ServerState::new(AppConfig::create_test_config());
+
+        let mut p = params("create");
+        p.title = Some("full tag task".to_string());
+        p.tags = Some(vec![
+            "alpha".to_string(),
+            "beta".to_string(),
+            "gamma".to_string(),
+            "delta".to_string(),
+            "epsilon".to_string(),
+        ]);
+        let created = task_json(&state, p).await;
+        let id = created["id"].as_u64().unwrap();
+
+        // Swap: 5 tags + add "zeta" - remove "alpha" → 5 tags including zeta.
+        let mut p = params("update");
+        p.id = Some(id);
+        p.add_tags = Some(vec!["zeta".to_string()]);
+        p.remove_tags = Some(vec!["alpha".to_string()]);
+        let updated = task_json(&state, p).await;
+        let tags: Vec<String> = updated["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(tags.len(), 5, "{:?}", tags);
+        assert!(tags.contains(&"zeta".to_string()), "{:?}", tags);
+        assert!(!tags.contains(&"alpha".to_string()), "{:?}", tags);
+
+        // Adding without room: explicit error, tags unchanged.
+        let mut p = params("update");
+        p.id = Some(id);
+        p.add_tags = Some(vec!["omega".to_string()]);
+        let err = task(Parameters(p), state.clone()).await.unwrap_err();
+        assert!(err.contains("maximum of 5 tags"), "{}", err);
+
+        let mut p = params("get");
+        p.id = Some(id);
+        let after = task_json(&state, p).await;
+        assert_eq!(after["tags"].as_array().unwrap().len(), 5, "{}", after);
+        assert!(!after["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "omega"));
+
+        // Full replacement is validated too.
+        let mut p = params("update");
+        p.id = Some(id);
+        p.tags = Some(vec!["x".repeat(51)]);
+        let err = task(Parameters(p), state.clone()).await.unwrap_err();
+        assert!(err.contains("maximum tag length of 50"), "{}", err);
     }
 }

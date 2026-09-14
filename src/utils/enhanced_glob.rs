@@ -61,7 +61,7 @@ impl GlobMatcher {
                 let re_str = if use_regex {
                     raw.to_string()
                 } else {
-                    glob_to_regex(raw)
+                    glob_to_regex(normalize_glob_pattern(raw))
                 };
                 let pattern = if case_sensitive {
                     format!("^{}$", re_str)
@@ -111,6 +111,23 @@ impl GlobMatcher {
 
     pub fn is_excluded(&self, name: &str) -> bool {
         self.exclude_patterns.iter().any(|re| re.is_match(name))
+    }
+}
+
+/// Normalize a glob pattern for entry-name matching.
+///
+/// Patterns match the entry name, not a path, so a leading `**/` sequence is
+/// meaningless and is treated as a no-op (`**/*.txt` behaves like `*.txt`,
+/// B12); a bare `**` behaves like `*`.
+fn normalize_glob_pattern(raw: &str) -> &str {
+    let mut pattern = raw;
+    while let Some(rest) = pattern.strip_prefix("**/") {
+        pattern = rest;
+    }
+    if pattern.is_empty() || pattern == "**" {
+        "*"
+    } else {
+        pattern
     }
 }
 
@@ -227,5 +244,18 @@ mod tests {
         .unwrap();
         assert!(matcher.matches("main.rs"));
         assert!(!matcher.matches("lib_test.rs"));
+    }
+
+    /// B12: a leading `**/` is a no-op for entry-name matching.
+    #[test]
+    fn b12_double_star_prefix_is_a_noop() {
+        let matcher = GlobMatcher::new(&["**/*.txt".to_string()], &[], false, true).unwrap();
+        assert!(matcher.matches("p01.txt"));
+        assert!(!matcher.matches("p01.rs"));
+        let bare = GlobMatcher::new(&["**".to_string()], &[], false, true).unwrap();
+        assert!(bare.matches("anything"));
+        // Regex mode is untouched: `**/*.txt` stays a raw regex.
+        let regex = GlobMatcher::new(&[".*\\.txt".to_string()], &[], true, true).unwrap();
+        assert!(regex.matches("p01.txt"));
     }
 }

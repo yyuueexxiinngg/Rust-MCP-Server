@@ -28,7 +28,9 @@ pub struct DiffParams {
     pub output_format: Option<String>,
     #[schemars(description = "Context lines for unified diff (default: 3, max: 20)")]
     pub context_lines: Option<usize>,
-    #[schemars(description = "Ignore whitespace differences (default: false)")]
+    #[schemars(
+        description = "Ignore all whitespace differences: every whitespace run (leading, trailing and inner) is collapsed to a single space before lines are compared (default: false)"
+    )]
     pub ignore_whitespace: Option<bool>,
     #[schemars(description = "Ignore case differences (default: false)")]
     pub ignore_case: Option<bool>,
@@ -156,11 +158,13 @@ pub async fn diff(
 fn normalize_text(text: &str, ignore_ws: bool, ignore_case: bool, ignore_blanks: bool) -> String {
     let mut result = text.to_string();
     if ignore_ws {
-        // Normalize line endings and trailing whitespace per line
+        // Whitespace-insensitive comparison (A-W-01): collapse every whitespace
+        // run — leading, trailing and inner — to a single space before comparing
+        // lines, so "a b" == "a  b" and "\ta" == " a".
         let ends_with_newline = result.ends_with('\n');
         result = result
             .lines()
-            .map(|l| l.trim_end())
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect::<Vec<_>>()
             .join("\n");
         // Preserve exactly one trailing newline if the original had any,
@@ -211,13 +215,16 @@ fn diff_text(
                     ChangeTag::Equal => {}
                 }
             }
+            // Mutually exclusive buckets (A-W-02): paired insert/delete runs
+            // count as "modified", so Added/Removed only carry pure additions
+            // and removals and the three components sum to the total.
             if added > 0 && removed > 0 {
                 modified = added.min(removed);
                 added -= modified;
                 removed -= modified;
             }
             Ok(format!("Diff Summary:\n  Added lines: {}\n  Removed lines: {}\n  Modified lines: {}\n  Total changes: {}",
-                added + modified, removed + modified, modified, added + removed + modified))
+                added, removed, modified, added + removed + modified))
         }
         "side_by_side" => {
             let mut output = String::from("Side-by-Side Diff:\n");
@@ -546,6 +553,16 @@ mod tests {
     fn test_normalize_text_ignore_blanks() {
         // ignore_blanks should filter out blank lines entirely
         assert_eq!(normalize_text("a\n\n\nb", false, false, true), "a\nb");
+    }
+
+    /// A-W-01: ignore_whitespace collapses every whitespace run, not just the
+    /// trailing one.
+    #[test]
+    fn aw01_normalize_text_collapses_inner_whitespace() {
+        assert_eq!(normalize_text("a  b\n", true, false, false), "a b\n");
+        assert_eq!(normalize_text("  a\tb \n", true, false, false), "a b\n");
+        assert_eq!(normalize_text("a b", true, false, false), "a b");
+        assert_eq!(normalize_text("a  b", false, false, false), "a  b");
     }
 
     /// Create a repository with one commit inside `parent` and return its path.

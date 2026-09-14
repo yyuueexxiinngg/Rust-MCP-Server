@@ -1,5 +1,5 @@
 use crate::tool_err;
-use crate::utils::enhanced_glob::{glob_match_simple, GlobMatcher};
+use crate::utils::enhanced_glob::GlobMatcher;
 use crate::utils::file_utils::{
     format_datetime, format_file_size, get_text_file_info_sync, resolve_path, should_skip_dir,
     strip_unc_prefix,
@@ -21,9 +21,11 @@ pub struct GlobParams {
     /// Include hidden files (default: false)
     #[schemars(description = "Include hidden files (default: false)")]
     pub include_hidden: Option<bool>,
-    /// Simple glob pattern to filter entries, e.g. "*.rs" (use patterns for multiple)
+    /// Simple glob pattern to filter entries, e.g. "*.rs" (use patterns for multiple).
+    /// Patterns match the entry name; a leading "**/" is treated as a no-op,
+    /// so "**/*.txt" behaves like "*.txt".
     #[schemars(
-        description = "Simple glob pattern to filter entries, e.g. '*.rs' (use patterns for multiple)"
+        description = "Simple glob pattern to filter entries, e.g. '*.rs' (use patterns for multiple). Patterns match the entry name, not a path: a leading '**/' is a no-op ('**/*.txt' behaves like '*.txt')"
     )]
     pub pattern: Option<String>,
     /// Brief mode: only return name, path, is_dir (default: true)
@@ -38,9 +40,10 @@ pub struct GlobParams {
         description = "Flatten output: return a flat list instead of nested tree (default: false). Text form recommended: each entry on its own line"
     )]
     pub flatten: Option<bool>,
-    /// Multiple glob patterns to match (OR logic: entry matches if it matches any pattern)
+    /// Multiple glob patterns to match (OR logic: entry matches if it matches any pattern);
+    /// a leading "**/" is treated as a no-op.
     #[schemars(
-        description = "Multiple glob patterns to match (OR logic: entry matches if it matches any pattern)"
+        description = "Multiple glob patterns to match (OR logic: entry matches if it matches any pattern); patterns match the entry name and a leading '**/' is a no-op"
     )]
     pub patterns: Option<Vec<String>>,
     /// Use regex patterns instead of glob (default: false)
@@ -66,11 +69,15 @@ pub struct GlobParams {
     /// Maximum file size in bytes
     #[schemars(description = "Maximum file size in bytes")]
     pub max_size: Option<u64>,
-    /// Only include entries modified after this time (ISO 8601, e.g. "2024-01-01T00:00:00Z")
-    #[schemars(description = "Only include entries modified after this time (ISO 8601)")]
+    /// Only include entries modified after this time (ISO 8601, e.g. "2024-01-01T00:00:00Z" or "2024-01-01 00:00:00")
+    #[schemars(
+        description = "Only include entries modified after this time. Accepts ISO 8601 (\"2024-01-01T00:00:00Z\") or \"YYYY-MM-DD HH:MM:SS\"; an unparseable value is rejected with an error"
+    )]
     pub modified_after: Option<String>,
-    /// Only include entries modified before this time (ISO 8601, e.g. "2024-12-31T23:59:59Z")
-    #[schemars(description = "Only include entries modified before this time (ISO 8601)")]
+    /// Only include entries modified before this time (ISO 8601 or "YYYY-MM-DD HH:MM:SS")
+    #[schemars(
+        description = "Only include entries modified before this time. Accepts ISO 8601 (\"2024-12-31T23:59:59Z\") or \"YYYY-MM-DD HH:MM:SS\"; an unparseable value is rejected with an error"
+    )]
     pub modified_before: Option<String>,
     /// Follow symbolic links (default: false)
     #[schemars(description = "Follow symbolic links (default: false)")]
@@ -81,6 +88,11 @@ pub struct GlobParams {
     /// Maximum number of entries to return (default: 500)
     #[schemars(description = "Maximum number of entries to return (default: 500)")]
     pub max_entries: Option<usize>,
+    /// Number of matched entries to skip after sorting (default: 0)
+    #[schemars(
+        description = "Number of matched entries to skip after sorting (default: 0). Use it with max_entries to page through large listings."
+    )]
+    pub offset: Option<usize>,
     /// Recurse into directories that do not match filters (default: false).
     /// When false, directories that fail pattern/type/size/time filters are not traversed,
     /// which improves performance. Set to true if you need to find matching descendants
@@ -143,6 +155,11 @@ struct Summary {
     total_dirs: usize,
     truncated: bool,
     max_depth_reached: bool,
+    /// Number of matched entries skipped after sorting before this page.
+    offset: usize,
+    /// Offset to request the next page; absent when no further page is expected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
 }
 
 fn parse_iso8601(s: &str) -> Option<std::time::SystemTime> {
@@ -152,6 +169,10 @@ fn parse_iso8601(s: &str) -> Option<std::time::SystemTime> {
     } else if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
         use chrono::TimeZone;
         Some(chrono::Utc.from_utc_datetime(&dt).into())
+    } else if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        // Space-separated variant (common shell/`ls` style).
+        use chrono::TimeZone;
+        Some(chrono::Utc.from_utc_datetime(&dt).into())
     } else if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         use chrono::TimeZone;
         let dt = date.and_hms_opt(0, 0, 0)?;
@@ -159,6 +180,17 @@ fn parse_iso8601(s: &str) -> Option<std::time::SystemTime> {
     } else {
         None
     }
+}
+
+/// Parse a `modified_after`/`modified_before` value, rejecting garbage instead
+/// of silently dropping the filter (B06).
+fn parse_modified_time(raw: &str, field: &str) -> Result<std::time::SystemTime, String> {
+    parse_iso8601(raw).ok_or_else(|| {
+        format!(
+            "Invalid {} '{}': expected ISO 8601 (e.g. \"2024-01-01T00:00:00Z\") or \"YYYY-MM-DD HH:MM:SS\"",
+            field, raw
+        )
+    })
 }
 
 fn passes_file_type_filter(is_dir: bool, is_symlink: bool, file_types: &[String]) -> bool {
@@ -238,17 +270,39 @@ pub async fn dir_list(
     let file_types = params.file_types.unwrap_or_default();
     let min_size = params.min_size;
     let max_size = params.max_size;
-    let modified_after = params.modified_after.as_deref().and_then(parse_iso8601);
-    let modified_before = params.modified_before.as_deref().and_then(parse_iso8601);
+    let modified_after = match params.modified_after.as_deref() {
+        Some(raw) => Some(parse_modified_time(raw, "modified_after")?),
+        None => None,
+    };
+    let modified_before = match params.modified_before.as_deref() {
+        Some(raw) => Some(parse_modified_time(raw, "modified_before")?),
+        None => None,
+    };
     let follow_symlinks = params.follow_symlinks.unwrap_or(false);
     let sort_order = params.sort_order.as_deref().unwrap_or("asc").to_lowercase();
     let max_entries = params.max_entries.unwrap_or(500);
+    let offset = params.offset.unwrap_or(0);
+    // The traversal has to collect offset + max_entries matched entries so the
+    // page starting at `offset` can be filled; paging itself happens after the
+    // sort so both the flat and the tree path page a stable order.
+    let traversal_cap = max_entries.saturating_add(offset);
     let recurse_unmatched_dirs = params.recurse_unmatched_dirs.unwrap_or(false);
     let output_format_json = json_output_requested(params.output_format.as_deref())?;
 
-    let glob_matcher = if !patterns.is_empty() || !exclude_patterns.is_empty() {
+    // The singular `pattern` is an include filter just like `patterns`; it is
+    // folded into the same matcher so that include and exclude always combine
+    // (B01) and `use_regex` applies to both spellings (B02). When both are
+    // given, the plural `patterns` list wins.
+    let include_patterns: Vec<String> = if !patterns.is_empty() {
+        patterns
+    } else if let Some(single) = pattern {
+        vec![single]
+    } else {
+        Vec::new()
+    };
+    let glob_matcher = if !include_patterns.is_empty() || !exclude_patterns.is_empty() {
         Some(
-            GlobMatcher::new(&patterns, &exclude_patterns, use_regex, case_sensitive)
+            GlobMatcher::new(&include_patterns, &exclude_patterns, use_regex, case_sensitive)
                 .map_err(|e| format!("Invalid glob pattern: {}", e))?,
         )
     } else {
@@ -282,7 +336,6 @@ pub async fn dir_list(
                 include_hidden,
                 brief,
                 &sort_by,
-                pattern.as_deref(),
                 glob_matcher.as_ref(),
                 file_types.as_slice(),
                 min_size,
@@ -290,7 +343,7 @@ pub async fn dir_list(
                 modified_after,
                 modified_before,
                 follow_symlinks,
-                max_entries,
+                traversal_cap,
                 recurse_unmatched_dirs,
                 &mut total_files,
                 &mut total_dirs,
@@ -298,6 +351,11 @@ pub async fn dir_list(
             )?;
 
             sort_entries(&mut entries, &sort_by, &sort_order, Some(canonical_path));
+
+            let collected = entries.len();
+            let returned = apply_offset_page(&mut entries, offset, max_entries);
+            let next_offset =
+                (truncated || collected > offset + returned).then_some(offset + returned);
 
             let metadata = std::fs::metadata(canonical_path).ok();
             DirListResponse {
@@ -318,10 +376,12 @@ pub async fn dir_list(
                     total_dirs,
                     truncated,
                     max_depth_reached,
+                    offset,
+                    next_offset,
                 },
             }
         } else {
-            let (entry, truncated, max_depth_reached) = match list_directory_recursive(
+            let (mut entry, truncated, max_depth_reached) = match list_directory_recursive(
                 canonical_path,
                 max_depth,
                 min_depth,
@@ -330,7 +390,6 @@ pub async fn dir_list(
                 brief,
                 &sort_by,
                 &sort_order,
-                pattern.as_deref(),
                 glob_matcher.as_ref(),
                 file_types.as_slice(),
                 min_size,
@@ -338,7 +397,7 @@ pub async fn dir_list(
                 modified_after,
                 modified_before,
                 follow_symlinks,
-                max_entries,
+                traversal_cap,
                 recurse_unmatched_dirs,
                 &mut total_files,
                 &mut total_dirs,
@@ -373,6 +432,17 @@ pub async fn dir_list(
                 }
             };
 
+            // The tree path pages the root-level children list: the traversal
+            // cap was widened by `offset`, and the page is taken after the
+            // recursive children sort.
+            let children_collected = entry.children.as_ref().map(|c| c.len()).unwrap_or(0);
+            let mut returned = 0usize;
+            if let Some(children) = entry.children.as_mut() {
+                returned = apply_offset_page(children, offset, max_entries);
+            }
+            let next_offset =
+                (truncated || children_collected > offset + returned).then_some(offset + returned);
+
             DirListResponse {
                 name: entry.name,
                 path: entry.path,
@@ -386,6 +456,8 @@ pub async fn dir_list(
                     total_dirs,
                     truncated,
                     max_depth_reached,
+                    offset,
+                    next_offset,
                 },
             }
         };
@@ -407,6 +479,17 @@ pub async fn dir_list(
             rmcp::model::ContentBlock::text(text),
         ]))
     }
+}
+
+/// Skip `offset` entries after sorting and cap the page at `max_entries`.
+/// Returns the number of entries left in this page.
+fn apply_offset_page(entries: &mut Vec<FileEntry>, offset: usize, max_entries: usize) -> usize {
+    if offset > 0 {
+        let skip = offset.min(entries.len());
+        entries.drain(..skip);
+    }
+    entries.truncate(max_entries);
+    entries.len()
 }
 
 /// Validate `output_format`; returns true when the legacy JSON rendering is requested.
@@ -456,7 +539,28 @@ fn render_glob_text(response: &DirListResponse, flatten: bool) -> String {
         "[Summary: {} files, {} dirs, truncated: {}]",
         response.summary.total_files, response.summary.total_dirs, response.summary.truncated
     ));
+    if let Some(next) = response.summary.next_offset {
+        lines.push(format!("[Next page: offset={}]", next));
+        lines.push(DRIFT_NOTE.to_string());
+    } else if response.summary.offset > 0 && page_entry_count(response) == 0 {
+        // An empty page past the end: still worth saying that the listing is
+        // re-scanned on every call rather than pointing at a dead offset.
+        lines.push(DRIFT_NOTE.to_string());
+    }
     lines.join("\n")
+}
+
+/// Note appended when paging may have drifted between calls.
+const DRIFT_NOTE: &str =
+    "[note: each call re-scans the directory; filesystem changes can shift results between pages]";
+
+/// Number of entries in the response's page (flat list or root children).
+fn page_entry_count(response: &DirListResponse) -> usize {
+    match (&response.entries, &response.children) {
+        (Some(entries), _) => entries.len(),
+        (None, Some(children)) => children.len(),
+        _ => 0,
+    }
 }
 
 fn append_tree_children(entries: &[FileEntry], indent: usize, out: &mut String) {
@@ -486,7 +590,6 @@ fn entry_matches_filters(
     size: u64,
     modified: Option<std::time::SystemTime>,
     current_depth: usize,
-    pattern: Option<&str>,
     glob_matcher: Option<&GlobMatcher>,
     file_types: &[String],
     min_size: Option<u64>,
@@ -515,10 +618,6 @@ fn entry_matches_filters(
         if !matcher.matches(name) {
             return false;
         }
-    } else if let Some(pat) = pattern {
-        if !glob_match_simple(pat, name) {
-            return false;
-        }
     }
 
     true
@@ -535,7 +634,6 @@ fn list_directory_flat(
     include_hidden: bool,
     brief: bool,
     sort_by: &str,
-    pattern: Option<&str>,
     glob_matcher: Option<&GlobMatcher>,
     file_types: &[String],
     min_size: Option<u64>,
@@ -596,7 +694,6 @@ fn list_directory_flat(
             metadata.len(),
             metadata.modified().ok(),
             current_depth,
-            pattern,
             glob_matcher,
             file_types,
             min_size,
@@ -653,7 +750,6 @@ fn list_directory_flat(
                 include_hidden,
                 brief,
                 sort_by,
-                pattern,
                 glob_matcher,
                 file_types,
                 min_size,
@@ -695,7 +791,6 @@ fn list_directory_recursive(
     brief: bool,
     sort_by: &str,
     sort_order: &str,
-    pattern: Option<&str>,
     glob_matcher: Option<&GlobMatcher>,
     file_types: &[String],
     min_size: Option<u64>,
@@ -791,7 +886,6 @@ fn list_directory_recursive(
                 item_metadata.len(),
                 item_metadata.modified().ok(),
                 current_depth + 1,
-                pattern,
                 glob_matcher,
                 file_types,
                 min_size,
@@ -821,7 +915,6 @@ fn list_directory_recursive(
                 brief,
                 sort_by,
                 sort_order,
-                pattern,
                 glob_matcher,
                 file_types,
                 min_size,
@@ -843,13 +936,9 @@ fn list_directory_recursive(
                     }
                     let has_children = !child.children.as_ref().is_none_or(|c| c.is_empty());
                     if child_matched || has_children {
-                        if child_matched {
-                            if child.is_dir {
-                                *total_dirs += 1;
-                            } else {
-                                *total_files += 1;
-                            }
-                        }
+                        // B05: each matched node is counted exactly once, by the
+                        // recursive call that produced it (`added_self`); the
+                        // parent must not add the child a second time.
                         children.push(child);
                     }
                 }
@@ -867,7 +956,6 @@ fn list_directory_recursive(
             entry.raw_size.unwrap_or(0),
             entry.raw_modified,
             current_depth,
-            pattern,
             glob_matcher,
             file_types,
             min_size,
@@ -892,7 +980,6 @@ fn list_directory_recursive(
             entry.raw_size.unwrap_or(0),
             entry.raw_modified,
             current_depth,
-            pattern,
             glob_matcher,
             file_types,
             min_size,
@@ -913,7 +1000,6 @@ fn list_directory_recursive(
             entry.raw_size.unwrap_or(0),
             entry.raw_modified,
             current_depth,
-            pattern,
             glob_matcher,
             file_types,
             min_size,
@@ -928,7 +1014,10 @@ fn list_directory_recursive(
         added_self = true;
     }
 
-    if added_self {
+    // B05: the queried root is reported as the response's own name/path, never
+    // as a child entry, so it must not contribute to the totals (same as the
+    // flat path). Every other matched node is counted here exactly once.
+    if added_self && current_depth > 0 {
         *total_files += if is_dir { 0 } else { 1 };
         *total_dirs += if is_dir { 1 } else { 0 };
     }
@@ -956,7 +1045,8 @@ fn sort_entries(
                 match (a.is_dir, b.is_dir) {
                     (true, false) => std::cmp::Ordering::Less,
                     (false, true) => std::cmp::Ordering::Greater,
-                    _ => size_b.cmp(&size_a).then_with(|| a.name.cmp(&b.name)),
+                    // Ascending means smallest first; `desc` reverses below.
+                    _ => size_a.cmp(&size_b).then_with(|| a.name.cmp(&b.name)),
                 }
             }
             "modified" => {
@@ -965,8 +1055,9 @@ fn sort_entries(
                 match (a.is_dir, b.is_dir) {
                     (true, false) => std::cmp::Ordering::Less,
                     (false, true) => std::cmp::Ordering::Greater,
-                    _ => match (time_b, time_a) {
-                        (Some(tb), Some(ta)) => tb.cmp(&ta).then_with(|| a.name.cmp(&b.name)),
+                    // Ascending means oldest first; `desc` reverses below.
+                    _ => match (time_a, time_b) {
+                        (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.name.cmp(&b.name)),
                         _ => a.name.cmp(&b.name),
                     },
                 }
@@ -1021,6 +1112,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: None,
             output_format: Some("json".to_string()),
         };
@@ -1067,6 +1159,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: None,
             output_format: None,
         };
@@ -1131,6 +1224,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: None,
             output_format: Some("json".to_string()),
         };
@@ -1178,6 +1272,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: None,
             output_format: None,
         };
@@ -1242,6 +1337,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: None,
             output_format: Some("xml".to_string()),
         };
@@ -1285,6 +1381,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: None,
             output_format: None,
         };
@@ -1331,6 +1428,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: None,
             output_format: None,
         };
@@ -1376,6 +1474,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: None,
             output_format: None,
         };
@@ -1435,6 +1534,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: Some(true),
             output_format: None,
         };
@@ -1478,6 +1578,7 @@ mod tests {
             follow_symlinks: None,
             sort_order: None,
             max_entries: None,
+            offset: None,
             recurse_unmatched_dirs: Some(false),
             output_format: None,
         };
@@ -1499,5 +1600,226 @@ mod tests {
             !text_no_recurse.contains("main.rs"),
             "main.rs should NOT appear when recurse_unmatched_dirs=false"
         );
+    }
+
+    // ---- G1: offset paging ----
+
+    fn paged_params(
+        path: &str,
+        flatten: bool,
+        max_entries: Option<usize>,
+        offset: Option<usize>,
+    ) -> GlobParams {
+        GlobParams {
+            path: path.to_string(),
+            max_depth: Some(2),
+            include_hidden: Some(false),
+            pattern: None,
+            brief: Some(true),
+            sort_by: Some("name".to_string()),
+            flatten: Some(flatten),
+            patterns: None,
+            use_regex: None,
+            exclude_patterns: None,
+            case_sensitive: None,
+            min_depth: None,
+            file_types: None,
+            min_size: None,
+            max_size: None,
+            modified_after: None,
+            modified_before: None,
+            follow_symlinks: None,
+            sort_order: None,
+            max_entries,
+            offset,
+            recurse_unmatched_dirs: None,
+            output_format: None,
+        }
+    }
+
+    fn seed_ten_files(dir: &std::path::Path) {
+        for i in 0..10 {
+            fs::write(dir.join(format!("f{i:02}.txt")), "x").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_glob_offset_zero_matches_unpaged_listing() {
+        let temp_dir = TempDir::new().unwrap();
+        seed_ten_files(temp_dir.path());
+
+        let unpaged = render_text_of(
+            dir_list(
+                Parameters(paged_params(
+                    &temp_dir.path().to_string_lossy(),
+                    true,
+                    Some(3),
+                    None,
+                )),
+                temp_dir.path(),
+            )
+            .await,
+        )
+        .await;
+        let offset_zero = render_text_of(
+            dir_list(
+                Parameters(paged_params(
+                    &temp_dir.path().to_string_lossy(),
+                    true,
+                    Some(3),
+                    Some(0),
+                )),
+                temp_dir.path(),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(unpaged, offset_zero, "offset=0 must equal the default page");
+    }
+
+    async fn render_text_of(result: Result<CallToolResult, String>) -> String {
+        result
+            .unwrap()
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_glob_offset_pages_flat_listing() {
+        let temp_dir = TempDir::new().unwrap();
+        seed_ten_files(temp_dir.path());
+        let path = temp_dir.path().to_string_lossy().to_string();
+
+        let page1 = render_text_of(
+            dir_list(
+                Parameters(paged_params(&path, true, Some(4), Some(0))),
+                temp_dir.path(),
+            )
+            .await,
+        )
+        .await;
+        let page2 = render_text_of(
+            dir_list(
+                Parameters(paged_params(&path, true, Some(4), Some(4))),
+                temp_dir.path(),
+            )
+            .await,
+        )
+        .await;
+        let page3 = render_text_of(
+            dir_list(
+                Parameters(paged_params(&path, true, Some(4), Some(8))),
+                temp_dir.path(),
+            )
+            .await,
+        )
+        .await;
+
+        assert!(
+            page1.contains("f00.txt") && page1.contains("f03.txt"),
+            "{page1}"
+        );
+        assert!(!page1.contains("f04.txt"), "{page1}");
+        assert!(page1.contains("[Next page: offset=4]"), "{page1}");
+        assert!(page1.contains(DRIFT_NOTE), "{page1}");
+
+        assert!(
+            page2.contains("f04.txt") && page2.contains("f07.txt"),
+            "{page2}"
+        );
+        assert!(
+            !page2.contains("f00.txt") && !page2.contains("f08.txt"),
+            "{page2}"
+        );
+
+        assert!(
+            page3.contains("f08.txt") && page3.contains("f09.txt"),
+            "{page3}"
+        );
+        assert!(!page3.contains("[Next page:"), "{page3}");
+
+        // Both pages together cover the listing exactly once.
+        let mut seen: Vec<&str> = Vec::new();
+        for text in [&page1, &page2, &page3] {
+            for line in text.lines() {
+                if line.starts_with("f") && line.ends_with(".txt") {
+                    seen.push(line);
+                }
+            }
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 10, "got: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn test_glob_offset_pages_tree_listing() {
+        let temp_dir = TempDir::new().unwrap();
+        seed_ten_files(temp_dir.path());
+        let path = temp_dir.path().to_string_lossy().to_string();
+
+        let page2 = render_text_of(
+            dir_list(
+                Parameters(paged_params(&path, false, Some(4), Some(4))),
+                temp_dir.path(),
+            )
+            .await,
+        )
+        .await;
+
+        assert!(page2.contains("f04.txt"), "{page2}");
+        assert!(!page2.contains("f00.txt"), "{page2}");
+        assert!(page2.contains("[Next page: offset=8]"), "{page2}");
+    }
+
+    #[tokio::test]
+    async fn test_glob_offset_beyond_total_is_empty_with_note() {
+        let temp_dir = TempDir::new().unwrap();
+        seed_ten_files(temp_dir.path());
+        let path = temp_dir.path().to_string_lossy().to_string();
+
+        let page = render_text_of(
+            dir_list(
+                Parameters(paged_params(&path, true, Some(4), Some(50))),
+                temp_dir.path(),
+            )
+            .await,
+        )
+        .await;
+
+        assert!(!page.contains(".txt"), "{page}");
+        assert!(!page.contains("[Next page:"), "{page}");
+        assert!(page.contains(DRIFT_NOTE), "{page}");
+    }
+
+    #[tokio::test]
+    async fn test_glob_offset_json_summary_fields() {
+        let temp_dir = TempDir::new().unwrap();
+        seed_ten_files(temp_dir.path());
+        let path = temp_dir.path().to_string_lossy().to_string();
+
+        let mut params = paged_params(&path, true, Some(4), Some(4));
+        params.output_format = Some("json".to_string());
+        let text = render_text_of(dir_list(Parameters(params), temp_dir.path()).await).await;
+
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("json listing");
+        assert_eq!(parsed["summary"]["offset"], 4, "{text}");
+        assert_eq!(parsed["summary"]["next_offset"], 8, "{text}");
+        assert_eq!(
+            parsed["entries"].as_array().map(|e| e.len()),
+            Some(4),
+            "{text}"
+        );
+
+        // The last page has no next offset.
+        let mut params = paged_params(&path, true, Some(4), Some(8));
+        params.output_format = Some("json".to_string());
+        let text = render_text_of(dir_list(Parameters(params), temp_dir.path()).await).await;
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("json listing");
+        assert!(parsed["summary"]["next_offset"].is_null(), "{text}");
     }
 }

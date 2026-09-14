@@ -34,7 +34,7 @@ Get all tools with their current status.
   "tools": [
     {
       "name": "Read",
-      "description": "Read a text file or image. Text mode: start_line is 1-based (default 1; negative reads from the end, e.g. -100, abs value cap 500), end_line is inclusive (default 500), line_numbers default true, offset_chars is an alternative to start_line; page through large files by adjusting start_line/end_line; output_format=\"json\" restores the legacy JSON structure. Media mode: base64 image for vision models (BMP/TIFF/ICO auto-converted to PNG when decodable; SVG/AVIF/HEIC return conversion guidance instead of an image; single images over 8 MB are rejected with guidance). Office documents (DOCX/PPTX/XLSX/PDF/IPYNB) are handled by the Office tool: call Office with operation=\"read\". Batch mode via 'paths'. Not restricted to working directory.",
+      "description": "Read a text file or image with format auto-detection. mode: auto (default), text, or media. Text mode: start_line is 1-based (default 1; negative reads from the end, e.g. -100, abs value cap 500), end_line is inclusive (default 500), line_numbers default true, highlight_line spotlights one displayed line, offset_chars is an alternative to start_line, and column_offset continues a line that the truncation footer reports as cut; max_chars defaults to 15000 and is capped at 500000; page through large files by adjusting start_line/end_line; output_format=\"json\" restores the legacy JSON structure. Media mode: base64 image for vision models (BMP/TIFF/ICO auto-converted to PNG when decodable; SVG/AVIF/HEIC return conversion guidance instead of an image; single images over 8 MB are rejected with guidance). Batch mode via 'paths'. Not restricted to working directory.",
       "enabled": true,
       "call_count": 42,
       "is_calling": false,
@@ -43,7 +43,7 @@ Get all tools with their current status.
     },
     {
       "name": "Bash",
-      "description": "Execute shell command with optional working_dir, stdin, max_output_chars, and async_mode. Use Monitor tool for async commands.",
+      "description": "Execute shell commands (cmd/powershell/pwsh on Windows; sh/bash/zsh on Unix). Disabled by default (enabled by the coding, system_admin and full_power presets). Prefer dedicated tools first: cat/head/tail -> Read, sed -> Edit, echo > file -> Write, find -> Glob, grep -> Grep. Synchronous runs obey timeout (default 30, max 300); when that timeout elapses the command is not killed - it is converted into a background command tracked by Monitor. In async_mode the timeout is a watchdog: it kills the process tree, but output produced before the timeout is preserved and the final state reads \"timed out (killed by the timeout watchdog)\"; disable_timeout=true applies no process timeout (async_mode only) and exempts the state from idle cleanup; description labels a background task in Monitor responses. Unknown shell names are rejected (supported values are listed in the error). max_output_chars (default 50000) caps output. Supports stdin, env vars, custom shell path, and working_dir/cwd.",
       "enabled": false,
       "call_count": 5,
       "is_calling": false,
@@ -61,7 +61,7 @@ Get all tools with their current status.
     },
     {
       "name": "Office",
-      "description": "Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB). 22 operations. operation=read extracts text/images/a structure listing (read_mode: text|outline|images|with_images, sheet_name, image_dpi, image_format); operation=create builds a new document (DOCX: blocks or markdown; XLSX: sheets/csv; PPTX: slides with elements/notes; IPYNB: cells; PDF: markdown) - fails if the file exists; operation=create_from_template fills a template DOCX with blocks or markdown content; operation=insert/replace/replace_text/delete/format/insert_table/insert_image/set_cell edits DOCX/PPTX/XLSX with format_options/table_options/image_options and DOCX block replacement (location=block_below/block_between); operation=add_slide/move_slide/set_notes/delete_slide edits PPTX slide structure; operation=set_properties writes docx/pptx core properties; operation=merge_documents appends DOCX sources to a target; operation=pdf_delete_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_merge edits PDFs. All create/edit paths restricted to working directory; read paths unrestricted (same as Read). For cell-level ipynb editing use NotebookEdit.",
+      "description": "Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB). operation=read extracts text/images/structure (read_mode (family-scoped): text|outline|images|with_images|comments|info|layouts|paragraph|search; outline lists DOCX paragraph/table indices or PPTX page/shape/notes indices; comments lists DOCX comments with author/date/anchor; info reports document properties and stats (docx/pptx/xlsx/ipynb) or PDF metadata; layouts lists the PPTX master/layout inventory; paragraph reads one DOCX paragraph by paragraph_index with its style/heading facts; search reports find_text matches with match_case/whole_word as paragraph_index or slide_index+shape_index plus position/context; sheet_name, image_dpi, image_format, password for encrypted PDFs, page_index to read a single page of a PDF); operation=create builds a new document (markdown/blocks/paragraphs/sheets/csv/slides/cells; slides take title/content/layout/elements/notes) - fails if the file exists; operation=create_from_template fills a template DOCX with markdown or blocks content; operation=insert/replace/delete/format/insert_table/insert_image edit DOCX/PPTX content and set_cell edits DOCX/XLSX cell values (blocks, format_options, table_options, image_options with the insertion-time rotation/crop/grayscale transform, end_text, shape_index; replace also needs find_text (shape_index only narrows the search); insert with location=\"placeholder\" fills a p:ph placeholder named by element_type); operation=replace_text rewrites text (docx/pptx/xlsx); operation=add_slide/move_slide/set_notes/delete_slide manage PPTX slide structure (add_slide takes title/content like create, plus layout/elements/source_slide_index/notes; delete removes the shape addressed by shape_index or element_type+table_index, never the slide itself; set_notes replaces the whole notes text; chart_data replaces the data of an existing chart through operation=set_chart_data with slide_index+shape_index; the chart type and the series/point counts must match, and pie/doughnut/bubble accept a single series only; each series name becomes that series' title/legend text and the workbook header, and an optional series color writes its fill); operation=set_properties writes DOCX/PPTX document properties or PDF Info (creator/producer/creation_date/modification_date for PDF); operation=merge_documents merges DOCX files (merge_paths, page_breaks) and pdf_merge keeps the pages of 'path' and appends merge_paths after them; operation=pdf_delete_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_merge/pdf_rotate_page/pdf_insert_page/pdf_move_page/pdf_extract_pages edit PDFs (password decrypts an encrypted input and the output is not encrypted; rotation, page_indices, output_path/output_dir, to_index with page_index or page_indices for pdf_move_page, pdf_insert_text position_x/position_y/font_size/color/font_file). All create/edit paths restricted to working directory; read paths unrestricted (same as Read). Parameters are scoped to their operation: passing one to an operation that does not consume it returns an explicit error. For cell-level ipynb editing use NotebookEdit.",
       "enabled": false,
       "call_count": 0,
       "is_calling": false,
@@ -70,7 +70,7 @@ Get all tools with their current status.
     },
     {
       "name": "Diff",
-      "description": "Compare text, files, or directories. Output formats: unified (standard @@ hunks, default), inline_unified (compact inline), side_by_side, summary, inline. Supports git_diff_file, ignore_blank_lines, and configurable context_lines.",
+      "description": "Compare text, files, or directories. Output formats: unified (standard @@ hunks, default), inline_unified (compact inline), side_by_side, summary, inline (word-level). Supports git_diff_file, ignore_blank_lines, and configurable context_lines. Compares against HEAD.",
       "enabled": true,
       "call_count": 0,
       "is_calling": false,
@@ -79,7 +79,7 @@ Get all tools with their current status.
     },
     {
       "name": "NoteStorage",
-      "description": "AI assistant's short-term memory scratchpad with CRUD, search, export/import JSON. Notes auto-expire after 30 minutes of inactivity.",
+      "description": "The AI assistant's short-term memory scratchpad. Creates, lists, reads, updates, deletes, searches, and appends notes. Supports export to JSON and import from JSON (import restores title/content/tags/category only: exported ids and timestamps are not preserved - each imported note gets a fresh id and current timestamps). Notes are stored only in memory and auto-expire after 30 minutes of inactivity.",
       "enabled": true,
       "call_count": 0,
       "is_calling": false,
@@ -129,7 +129,7 @@ Get detailed information about a tool.
 ```json
 {
   "name": "Read",
-  "description": "Read text file content with line range support",
+  "description": "Read a text file or image with format auto-detection. mode: auto (default), text, or media. Text mode: start_line is 1-based (default 1; negative reads from the end, e.g. -100, abs value cap 500), end_line is inclusive (default 500), line_numbers default true, highlight_line spotlights one displayed line, offset_chars is an alternative to start_line, and column_offset continues a line that the truncation footer reports as cut; max_chars defaults to 15000 and is capped at 500000; page through large files by adjusting start_line/end_line; output_format=\"json\" restores the legacy JSON structure. Media mode: base64 image for vision models (BMP/TIFF/ICO auto-converted to PNG when decodable; SVG/AVIF/HEIC return conversion guidance instead of an image; single images over 8 MB are rejected with guidance). Batch mode via 'paths'. Not restricted to working directory.",
   "usage": "Usage: Provide a 'path' parameter with optional 'start_line' and 'end_line'...",
   "enabled": true,
   "is_dangerous": false
@@ -191,32 +191,32 @@ Get all available tool presets.
   {
     "name": "minimal",
     "description": "Minimal safe mode: read-only, computation, and sandboxed Python tools only",
-    "tool_count": 8
+    "tool_count": 7
   },
   {
     "name": "coding",
     "description": "Coding & development: full file operations, git, commands, Python with FS access, Archive, Office, NotebookEdit",
-    "tool_count": 19
+    "tool_count": 18
   },
   {
     "name": "data_analysis",
     "description": "Data analysis: Python with FS access, web tools, file reading/writing, Diff, Archive, Office, NotebookEdit",
-    "tool_count": 15
+    "tool_count": 14
   },
   {
     "name": "system_admin",
     "description": "System administration: system info, processes, commands, Python with FS access, file operations, Archive, Office, Monitor",
-    "tool_count": 18
+    "tool_count": 17
   },
   {
     "name": "research",
     "description": "Research & documentation: web search, content fetching, file reading, notes, task tracking, user elicitation, NotebookEdit",
-    "tool_count": 10
+    "tool_count": 9
   },
   {
     "name": "full_power",
-    "description": "Full power: all 21 tools enabled",
-    "tool_count": 21
+    "description": "Full power: all 20 tools enabled",
+    "tool_count": 20
   }
 ]
 ```
@@ -246,12 +246,12 @@ Apply a tool preset. This atomically enables/disables tools according to the pre
 **Persistence:** The preset name and resulting `disable_tools` list are saved to `config.json`. If persistence fails, the endpoint returns `500 Internal Server Error`.
 
 **Available presets:**
-- `minimal`: Safe read-only tools + sandboxed Python (8 tools, `ExecutePython` fs=false)
-- `coding`: Development-focused tools including file editing, task management, and command execution (19 tools, `ExecutePython` fs=true)
-- `data_analysis`: Data analysis tools including Python, Diff, Archive, and web tools (15 tools, `ExecutePython` fs=true)
-- `system_admin`: System administration tools including system info, processes, commands, and file operations (18 tools, `ExecutePython` fs=true)
-- `research`: Research & documentation tools including web search, web fetch, and file reading (10 tools, `ExecutePython` fs=false)
-- `full_power`: All 21 tools enabled (`ExecutePython` fs=true)
+- `minimal`: Safe read-only tools + sandboxed Python (7 tools, `ExecutePython` fs=false)
+- `coding`: Development-focused tools including file editing, task management, and command execution (18 tools, `ExecutePython` fs=true)
+- `data_analysis`: Data analysis tools including Python, Diff, Archive, and web tools (14 tools, `ExecutePython` fs=true)
+- `system_admin`: System administration tools including system info, processes, commands, and file operations (17 tools, `ExecutePython` fs=true)
+- `research`: Research & documentation tools including web search, web fetch, and file reading (9 tools, `ExecutePython` fs=false)
+- `full_power`: All 20 tools enabled (`ExecutePython` fs=true)
 
 ### Server Status
 
@@ -424,7 +424,7 @@ Enable or disable filesystem access for the `ExecutePython` tool.
 }
 ```
 
-**Note:** When filesystem access is disabled (default), `ExecutePython` runs in sandbox mode where `builtins.open`, `_io.FileIO`, and `os`/`nt`/`posix` modules are blocked. When enabled, Python code can access files within the configured working directory.
+**Note:** With filesystem access disabled (default), `ExecutePython` runs in sandbox mode where the filesystem primitives (`builtins.open`, `_io.open`, `io.open`, `os`/`nt`/`posix` entry points) raise `OSError`, and the metadata predicates `os.path.{exists,isfile,isdir,lexists,islink,isjunction}` plus `pathlib.Path.{exists,is_dir,is_file}` **return `False`** (no existence oracle; reads and writes stay blocked). With filesystem access enabled, the wrapped entry points are limited to the configured working directory, relative paths resolve against the interpreter working directory, out-of-tree metadata predicates return `False`, and `os.chdir` rejects targets outside the tree without touching the process cwd. Pre-existing boundary: with filesystem access enabled, `os.open` / `pathlib.Path.open` are not wrapped, so absolute paths may still reach outside the working directory. Python subprocesses are not covered by the Bash dangerous-command review, and `os.environ` is a per-call overlay that never modifies the server process.
 
 ### Search
 
@@ -445,7 +445,7 @@ Get server version and metadata.
 ```json
 {
   "name": "rust-mcp-server",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A high-performance MCP server with WebUI control panel"
 }
 ```
@@ -560,7 +560,7 @@ Response:
     "tools": [
       {
         "name": "Read",
-        "description": "Read a text file or image. Text mode: 1-based line numbers (negative reads from the end), offset_chars, max_chars, line_numbers, highlight_line; media mode returns base64 image content for vision models (BMP/TIFF/ICO auto-converted to PNG when decodable; SVG/AVIF/HEIC return conversion guidance; single images over 8 MB are rejected). Office documents are handled by the Office tool (operation=\"read\").",
+        "description": "Read a text file or image with format auto-detection. mode: auto (default), text, or media. Text mode: start_line is 1-based (default 1; negative reads from the end, e.g. -100, abs value cap 500), end_line is inclusive (default 500), line_numbers default true, highlight_line spotlights one displayed line, offset_chars is an alternative to start_line, and column_offset continues a line that the truncation footer reports as cut; max_chars defaults to 15000 and is capped at 500000; page through large files by adjusting start_line/end_line; output_format=\"json\" restores the legacy JSON structure. Media mode: base64 image for vision models (BMP/TIFF/ICO auto-converted to PNG when decodable; SVG/AVIF/HEIC return conversion guidance instead of an image; single images over 8 MB are rejected with guidance). Batch mode via 'paths'. Not restricted to working directory.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -569,7 +569,8 @@ Response:
             "start_line": {"type": "integer", "description": "Starting line number, 1-based (1 = first line, default: 1); negative values read from the end of the file (abs capped at 500), cannot be combined with end_line/offset_chars; 0 is invalid"},
             "end_line": {"type": "integer", "description": "Ending line number, 1-based and INCLUSIVE (default: 500); must be >= start_line"},
             "offset_chars": {"type": "integer", "description": "Character offset to start reading (alternative to start_line)"},
-            "max_chars": {"type": "integer", "description": "Maximum characters to return (default: 15000)"},
+            "max_chars": {"type": "integer", "description": "Maximum characters to return (default: 15000, capped at 500000)"},
+            "column_offset": {"type": "integer", "description": "Zero-based character offset within the first displayed line (forward reads only); continues a line that the truncation footer reports as cut; cannot be combined with a negative start_line or offset_chars"},
             "line_numbers": {"type": "boolean", "description": "Prefix each line with its 1-based line number (default: true)"},
             "highlight_line": {"type": "integer", "description": "Line number to highlight (1-based, equals the displayed line number)"},
             "output_format": {"type": "string", "description": "Output format: \"text\" (default, plain text with footer hints) or \"json\" (legacy JSON structure, compat fallback); not applicable to media mode"},
@@ -596,7 +597,7 @@ Response:
       },
       {
         "name": "Edit",
-        "description": "Edit text files. Text modes: string_replace (default), line_replace, insert, delete, patch. In string_replace the old_string is taken verbatim from the Read output view (LF line endings); occurrence: 1=first (default), 2=second, 0=all. line_replace/insert/delete use 1-based line numbers. Office documents (DOCX/PPTX/XLSX/PDF) are handled by the Office tool: call Office with operation=\"insert\"/\"replace_text\"/\"set_cell\" or a pdf_* operation. Restricted to working directory; can create new files.",
+        "description": "Edit one or more text files in a single batch. Text modes: string_replace (default), line_replace, insert, delete, patch. In string_replace the old_string is taken verbatim from the Read output view (LF line endings, even for CRLF files); occurrence: 1=first (default), 2=second, 0=all. line_replace/insert/delete use 1-based line numbers. Restricted to working directory; can create new files.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -623,14 +624,14 @@ Response:
       },
       {
         "name": "Office",
-        "description": "Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB). 22 operations (17 original + add_slide, move_slide, set_notes, set_properties, merge_documents); create/edit paths are restricted to the working directory, read paths are not. Disabled by default.",
+        "description": "Create, read, and edit Office documents (DOCX/PPTX/XLSX/PDF/IPYNB). operation=read extracts text/images/structure (read_mode (family-scoped): text|outline|images|with_images|comments|info|layouts|paragraph|search; outline lists DOCX paragraph/table indices or PPTX page/shape/notes indices; comments lists DOCX comments with author/date/anchor; info reports document properties and stats (docx/pptx/xlsx/ipynb) or PDF metadata; layouts lists the PPTX master/layout inventory; paragraph reads one DOCX paragraph by paragraph_index with its style/heading facts; search reports find_text matches with match_case/whole_word as paragraph_index or slide_index+shape_index plus position/context; sheet_name, image_dpi, image_format, password for encrypted PDFs, page_index to read a single page of a PDF); operation=create builds a new document (markdown/blocks/paragraphs/sheets/csv/slides/cells; slides take title/content/layout/elements/notes) - fails if the file exists; operation=create_from_template fills a template DOCX with markdown or blocks content; operation=insert/replace/delete/format/insert_table/insert_image edit DOCX/PPTX content and set_cell edits DOCX/XLSX cell values (blocks, format_options, table_options, image_options with the insertion-time rotation/crop/grayscale transform, end_text, shape_index; replace also needs find_text (shape_index only narrows the search); insert with location=\"placeholder\" fills a p:ph placeholder named by element_type); operation=replace_text rewrites text (docx/pptx/xlsx); operation=add_slide/move_slide/set_notes/delete_slide manage PPTX slide structure (add_slide takes title/content like create, plus layout/elements/source_slide_index/notes; delete removes the shape addressed by shape_index or element_type+table_index, never the slide itself; set_notes replaces the whole notes text; chart_data replaces the data of an existing chart through operation=set_chart_data with slide_index+shape_index; the chart type and the series/point counts must match, and pie/doughnut/bubble accept a single series only; each series name becomes that series' title/legend text and the workbook header, and an optional series color writes its fill); operation=set_properties writes DOCX/PPTX document properties or PDF Info (creator/producer/creation_date/modification_date for PDF); operation=merge_documents merges DOCX files (merge_paths, page_breaks) and pdf_merge keeps the pages of 'path' and appends merge_paths after them; operation=pdf_delete_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_merge/pdf_rotate_page/pdf_insert_page/pdf_move_page/pdf_extract_pages edit PDFs (password decrypts an encrypted input and the output is not encrypted; rotation, page_indices, output_path/output_dir, to_index with page_index or page_indices for pdf_move_page, pdf_insert_text position_x/position_y/font_size/color/font_file). All create/edit paths restricted to working directory; read paths unrestricted (same as Read). Parameters are scoped to their operation: passing one to an operation that does not consume it returns an explicit error. For cell-level ipynb editing use NotebookEdit.",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "operation": {"type": "string", "enum": ["read", "create", "create_from_template", "replace_text", "insert", "replace", "delete", "format", "insert_table", "insert_image", "delete_slide", "set_cell", "pdf_delete_page", "pdf_insert_image", "pdf_insert_text", "pdf_replace_text", "pdf_merge", "merge_documents", "set_properties", "add_slide", "move_slide", "set_notes"]},
+            "operation": {"type": "string", "enum": ["read", "create", "create_from_template", "insert", "replace", "delete", "format", "insert_table", "insert_image", "add_slide", "move_slide", "set_notes", "set_chart_data", "delete_slide", "set_cell", "set_properties", "replace_text", "merge_documents", "pdf_delete_page", "pdf_insert_image", "pdf_insert_text", "pdf_replace_text", "pdf_merge", "pdf_rotate_page", "pdf_insert_page", "pdf_move_page", "pdf_extract_pages"], "description": "27 operations."},
             "file_type": {"type": "string", "enum": ["docx", "pptx", "xlsx", "pdf", "ipynb"], "description": "File type; required for read and create/create_from_template (docx covers .doc, pptx covers .ppt, xlsx covers .xls)"},
             "path": {"type": "string", "description": "Target file path. read paths are not restricted to the working directory; create/edit paths are restricted."},
-            "read_mode": {"type": "string", "enum": ["text", "outline", "images", "with_images"], "description": "read mode: text (default) | outline (docx/pptx only: structure listing with paragraph/table/shape indices, layout and notes) | images (docx/pptx/pdf) | with_images (docx only)"},
+            "read_mode": {"type": "string", "enum": ["text", "outline", "images", "with_images", "comments", "info", "layouts", "paragraph", "search"], "description": "read mode (family-scoped): docx = text|with_images|images|outline|comments|info|paragraph|search; pptx = text|images|outline|info|layouts|search; xlsx/ipynb = text|info; pdf = text|images|info; doc = text|with_images|images; ppt = text|images; xls = text. outline: structure listing with paragraph/table/shape indices and notes; comments: DOCX comment entries (author/date/anchor paragraph); info: document properties and stats (docx/pptx/xlsx/ipynb) or PDF metadata (format pdf_info); layouts: PPTX master/layout/placeholder inventory; paragraph: one DOCX paragraph by paragraph_index (style/heading facts); search: find_text matches with match_case/whole_word reported as paragraph_index or slide_index+shape_index"},
             "sheet_name": {"type": "string", "description": "XLS/XLSX: specific sheet name to read"},
             "image_dpi": {"type": "integer", "description": "DPI for PDF/PPTX page image rendering, default 150"},
             "image_format": {"type": "string", "enum": ["png", "jpg"], "description": "Image output format for PDF/PPTX rendering (default: png)"},
@@ -644,57 +645,56 @@ Response:
             "template_path": {"type": "string", "description": "Template DOCX path for create_from_template (restricted to working directory)"},
             "old_string": {"type": "string", "description": "replace_text: text to replace (document-level for docx/pptx, whole-sheet rebuild for xlsx)"},
             "new_string": {"type": "string", "description": "replace_text: replacement text"},
-            "occurrence": {"type": "integer", "description": "replace_text: 1=first (default), 0=all occurrences"},
-            "find_text": {"type": "string", "description": "Anchor text used to locate the insertion/replacement point"},
-            "location": {"type": "string", "description": "Placement relative to find_text: before | after | replace | block_below | block_between (block_below/block_between are DOCX replace/delete block semantics; block_between also takes end_text)"},
-            "element_type": {"type": "string", "description": "Element type for delete: paragraph | table | image | heading | any"},
+            "occurrence": {"type": "integer", "description": "replace_text: 1=first (default), 0=all occurrences; read_mode=search: 0=all, n=the n-th match"},
+            "find_text": {"type": "string", "description": "Anchor text for insert/replace/delete, or the search term of read_mode=\"search\"; read_mode=\"paragraph\" does not accept it (that mode addresses one paragraph by paragraph_index, and passing find_text fails loudly)"},
+            "location": {"type": "string", "description": "Placement relative to find_text: before | after | replace | block_below | block_between (block_below/block_between are DOCX replace/delete block semantics; block_between also takes end_text). location=\"placeholder\" (PPTX insert) fills the p:ph placeholder selected by element_type instead"},
+            "element_type": {"type": "string", "description": "delete (find_text path): paragraph | table | image | heading | any; insert + location=\"placeholder\" (PPTX): the placeholder type name (title/body/ctrTitle/subTitle/obj..., optional \"type=\" prefix), idx=<n>, or a bare number"},
             "format_type": {"type": "string", "description": "Format shortcut: bold | italic | heading1..6 | strikethrough (DOCX); bold | italic | underline | strikethrough | hyperlink (PPTX)"},
             "format_options": {"type": "object", "description": "Structured formatting for operation=format (DOCX targets auto/text/paragraph/table/document; PPTX targets text/paragraph/background; target_ref selects paragraph_index/table_index/char_range)"},
-            "table_options": {"type": "object", "description": "Table presentation options for operation=insert_table (DOCX): style | header | header_fill | border | column_widths | align | cell_padding | merge | vertical_align"},
+            "table_options": {"type": "object", "description": "insert_table: DOCX accepts style | header | header_fill | alternating_rows | alternating_fill | border | layout | width | column_widths | align | cell_padding | cell_margins | merge | vertical_align | cell_fill; PPTX accepts the subset header | header_fill | column_widths | align | vertical_align. With explicit column_widths the PPTX table ext@cx is the sum of the column widths"},
             "image_path": {"type": "string", "description": "Image file path for insert_image (restricted to working directory)"},
-            "image_width": {"type": "number", "description": "Image width in inches for insert_image (DOCX only; ignored for PPTX)"},
-            "slide_index": {"type": "integer", "description": "PPTX: slide index (0-based); add_slide: insert position (default append); move_slide: source slide; set_notes/delete_slide: target slide"},
-            "shape_index": {"type": "integer", "description": "PPTX: address a shape by its index in p:spTree (the same order read_mode=outline reports) for format/delete/replace"},
-            "page_index": {"type": "integer", "description": "PDF: page index (0-based)"},
+            "image_width": {"type": "number", "description": "Image width in inches for insert_image (DOCX only; PPTX rejects it - use placement instead)"},
+            "slide_index": {"type": "integer", "description": "PPTX: slide index (0-based); add_slide: insert position (default append); move_slide: source slide; set_notes/delete_slide/set_chart_data: target slide"},
+            "shape_index": {"type": "integer", "description": "PPTX: address a shape by its index in p:spTree (the same order read_mode=outline reports): format/delete address that shape directly; replace still requires find_text to select the text and uses shape_index only to narrow the search to that shape (use replace_text to rewrite a shape's whole text)"},
+            "page_index": {"type": "integer", "description": "PDF: page index (0-based); read_mode=text reads just that page, and it targets/anchors pdf_rotate_page/pdf_insert_page/pdf_insert_image/pdf_insert_text/pdf_replace_text/pdf_delete_page/pdf_move_page"},
             "table_index": {"type": "integer", "description": "Table index (0-based) for set_cell/delete"},
-            "row_index": {"type": "integer", "description": "set_cell: row index (0-based)"},
-            "col_index": {"type": "integer", "description": "set_cell: column index (0-based)"},
+            "row_index": {"type": "integer", "description": "set_cell / format target=table (DOCX): row index (0-based; DOCX resolves merged regions by grid column). set_cell addresses the raw cell order"}, 
+            "col_index": {"type": "integer", "description": "set_cell / format target=table (DOCX): column index (0-based, counted over grid columns)"},
             "cell_text": {"type": "string", "description": "set_cell: new cell text"},
-            "merge_paths": {"type": "array", "items": {"type": "string"}, "description": "Source file paths: PDF files for pdf_merge, DOCX files for merge_documents (each restricted to working directory)"},
+            "merge_paths": {"type": "array", "items": {"type": "string"}, "description": "Source file paths: PDF files for pdf_merge (kept in the page order of path, appended after its pages), DOCX files for merge_documents (each restricted to working directory)"},
             "page_breaks": {"type": "boolean", "description": "merge_documents: insert a page break before each appended source document (default: true)"},
             "end_text": {"type": "string", "description": "replace/delete with location=block_between: text of the terminating anchor"},
-            "properties": {"type": "object", "description": "set_properties: document properties to write (docx/pptx): title/author/subject/keywords/comments (core.xml) and category (app.xml); create also reads properties.author for the creator"},
-            "image_options": {"type": "object", "description": "insert_image (DOCX): image size/alignment override, e.g. {\"height\":2,\"align\":\"center\"}"},
+            "properties": {"type": "object", "description": "set_properties: DOCX/PPTX document properties (title/author/subject/keywords/comments in core.xml, category in app.xml); PDF writes Info (title/author/subject/keywords/creator/producer/creation_date/modification_date); create also reads properties.author for the creator"},
+            "image_options": {"type": "object", "description": "insert_image (DOCX): size/alignment override ({height, width, align}) plus the insertion-time transform {rotation (multiple of 90), crop {x, y, width, height} in source-image pixels, grayscale}. The source file is never modified; PPTX rejects image_options - use placement instead"},
             "elements": {"type": "array", "items": {"type": "object"}, "description": "add_slide (PPTX): slide elements (text_box/table/chart/image/shape/connector/background); images and charts carry their parts over"},
             "layout": {"type": "string", "description": "add_slide (PPTX): layout of the new slide (crate preset names or the deck's own layout names)"},
             "source_slide_index": {"type": "integer", "description": "add_slide (PPTX): copy this existing slide instead of building a new one; mutually exclusive with elements/layout"},
+            "title": {"type": "string", "description": "add_slide (PPTX): title of the new slide (written into the layout title placeholder, addressable later through insert location=\"placeholder\"; mutually exclusive with source_slide_index)"},
+            "content": {"type": "array", "items": {"type": "string"}, "description": "add_slide (PPTX): bullet points of the new slide, written into the layout body placeholder (mutually exclusive with source_slide_index)"},
             "to_index": {"type": "integer", "description": "move_slide (PPTX): target position (0-based)"},
-            "notes": {"type": "string", "description": "add_slide/set_notes (PPTX): speaker notes; an empty string clears them (set_notes)"}
+            "notes": {"type": "string", "description": "add_slide/set_notes (PPTX): speaker notes; an empty string clears them (set_notes), which replaces the whole notes text of the slide (no append form)"},
+            "paragraph_index": {"type": "integer", "description": "DOCX paragraph index (0-based, same order as read_mode=outline [pN]); insert/replace/delete/format, and read_mode=paragraph. Mutually exclusive with find_text"}, 
+            "placement": {"type": "object", "description": "PPTX insert_image/insert_table geometry {left, top, width, height} in inches; omitted values keep the fixed defaults"}, 
+            "chart_data": {"type": "object", "description": "set_chart_data (PPTX): {categories, series: [{name, values, color?}]} replaces the data of the chart addressed by slide_index+shape_index. Same chart type and series/point counts required; pie/doughnut/bubble accept a single series; each series name replaces that series’ title/legend text and the workbook header, an optional color writes the series fill. Nothing is written when validation fails"}, 
+            "match_case": {"type": "boolean", "description": "read_mode=search: case-sensitive matching (default: false)"}, 
+            "whole_word": {"type": "boolean", "description": "read_mode=search: only match whole words (default: false)"}, 
+            "password": {"type": "string", "description": "Encrypted PDF input (read/pdf_* operations and set_properties on a PDF). Never echoed back in responses, previews or logs"}, 
+            "rotation": {"type": "integer", "description": "pdf_rotate_page: rotation in degrees"}, 
+            "page_indices": {"type": "array", "items": {"type": "integer"}, "description": "pdf_delete_page/pdf_extract_pages/pdf_move_page: 0-based page indices (multi-page); pdf_move_page moves them as one block in the given order, starting at to_index"}, 
+            "output_path": {"type": "string", "description": "pdf_extract_pages: single-file output path (mutually exclusive with output_dir)"}, 
+            "output_dir": {"type": "string", "description": "pdf_extract_pages: split output directory ({stem}_page_{n}.pdf per page, never overwrites)"}, 
+            "position_x": {"type": "number", "description": "pdf_insert_text: x position in PDF points (default 72)"}, 
+            "position_y": {"type": "number", "description": "pdf_insert_text: y position in PDF points (default 700)"}, 
+            "font_size": {"type": "number", "description": "pdf_insert_text: font size (default 12)"}, 
+            "color": {"type": "string", "description": "pdf_insert_text: text color as RRGGBB"}, 
+            "font_file": {"type": "string", "description": "pdf_insert_text: font file (restricted to the working directory; TrueType/glyf outlines only, max 64 MiB)"}
           },
           "required": ["operation", "path"]
         }
       },
       {
-        "name": "FileStat",
-        "description": "Get metadata for one or more files or directories, or check path existence (mode: full/exist)",
-        "inputSchema": {
-          "type": "object",
-          "properties": {
-            "paths": {
-              "type": "array",
-              "items": {"type": "string"}
-            },
-            "mode": {
-              "type": "string",
-              "enum": ["full", "exist"]
-            }
-          },
-          "required": ["paths"]
-        }
-      },
-      {
         "name": "Git",
-        "description": "Run git commands (status, diff, log, show, branch, tag, blame, init, add, commit, config, checkout, merge, reset, stash, remote, clone, fetch, pull, push) with or without a system git install: engine=auto (default) uses system git when available and falls back to the built-in libgit2 engine; engine=libgit2 or engine=system forces one engine. Read actions use rev/path filters, max_count, format/stat/cached and blame line ranges. Write and network actions are opt-in (git_allow_write / git_allow_network, both default false) and always run on the built-in engine. Network remotes are https or local paths (SSRF-checked; optional git_allowed_hosts allow-list); read paths are unrestricted, write paths must stay inside the working directory.",
+        "description": "Run git commands (status, diff, log, show, branch, tag, blame, init, add, commit, config, checkout, merge, reset, stash, remote, clone, fetch, pull, push) with or without a system git install: engine=auto (default) uses system git when available and falls back to the built-in libgit2 engine; engine=libgit2 or engine=system forces one engine. Reads use rev/path filters, max_count, format/stat/cached and blame line ranges; the system engine maps the same structured parameters (rev, cached, format, stat, context_lines, max_chars, all), and an unresolvable rev or path is an explicit error. Writes are opt-in (--git-allow-write / MCP_GIT_ALLOW_WRITE / config.json \"git_allow_write\") and always run on the built-in engine: init, add (paths/all), commit (message, all, author_name/author_email; completes an in-progress merge with both parents), branch and tag create/delete (name/create/delete/force/start_point), config (get/set repository-level user.name and user.email; core.autocrlf readable), checkout (target, create, start_point, force), merge (rev; sub_action start|continue|abort; a conflict keeps MERGE_HEAD and is finished by commit or merge continue), reset (rev, mode soft|mixed|hard), stash (sub_action list|push|pop|apply|show|drop; a conflicted pop keeps the stash entry for a later drop). Network actions are opt-in too (--git-allow-network / MCP_GIT_ALLOW_NETWORK / \"git_allow_network\") and accept only https remotes or local paths (fetch/pull/push local endpoints must be inside the working directory; clone sources may be any local path): clone (url/dest/branch), fetch, pull (remote/branch/ff_only), push (remote/refspecs/force), remote (list/add). Every https URL passes the SSRF check and, when git_allowed_hosts is set, the host allow-list; auth{username,password} credentials are never echoed. Read paths are unrestricted; write paths must stay inside the working directory.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -746,19 +746,26 @@ Response:
       },
       {
       "name": "ExecutePython",
-      "description": "Execute Python code for calculations, data processing, and logic evaluation. Set __result for return value. All Python standard library modules are available. Filesystem access is toggleable via WebUI.",
+      "description": "Execute Python code or a .py script in an embedded RustPython interpreter (no CPython dependency). Provide exactly one of code (max 10000 characters) or script_path (a .py file, max 1 MiB, executed as __main__); args become sys.argv[1:] (sys.argv[0] is the script path or \"-c\"); stdin feeds sys.stdin (empty by default, so input() raises EOFError). timeout is in seconds (default 30, clamped to 1-300); the deprecated timeout_ms alias is still accepted and timeout wins. working_dir must stay inside the server working directory and becomes the interpreter working directory (relative paths and os.chdir are confined to it); env adds per-call variables and os.environ is an interpreter-local overlay that never modifies the server process. Assign __result to return a value (code mode also evaluates a trailing expression); returns mode/result/stdout/stderr/exit_code, with stdout and stderr each truncated at max_output_chars (default 50000). All Python standard library modules plus 48 bundled third-party pure-Python distribution packages are frozen into the binary; requests works out of the box (the interpreter's own materialized CA bundle is readable as a read-only asset, while writes stay confined to the working directory); in sandbox mode (no filesystem access) every bundled package works except anyio, aiofiles, loguru and dotenv, which need filesystem access enabled. The process working directory and environment are never modified.",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "code": {"type": "string", "description": "Python code to execute"},
-            "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 30000, "default": 5000}
+            "code": {"type": "string", "description": "Python code to execute (max 10000 characters). Assign __result for the return value; code mode also evaluates a trailing expression. Mutually exclusive with script_path"},
+            "script_path": {"type": "string", "description": "Path to a .py script executed as __main__ (max 1 MiB, read-only; relative paths resolve against working_dir). Mutually exclusive with code"},
+            "args": {"type": "array", "items": {"type": "string"}, "description": "sys.argv[1:]; sys.argv[0] is the script path (script mode) or \"-c\" (code mode)"},
+            "stdin": {"type": "string", "description": "Content fed to sys.stdin; when omitted, sys.stdin is empty and input() raises EOFError"},
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 300, "default": 30, "description": "Execution timeout in seconds (default: 30, max: 300)"},
+            "timeout_ms": {"type": "integer", "description": "Deprecated millisecond alias; timeout takes precedence when both are given"},
+            "working_dir": {"type": "string", "description": "Interpreter working directory (must stay inside the server working directory; relative paths and os.chdir are confined to it)"},
+            "env": {"type": "object", "description": "Extra environment variables for this execution only; os.environ is an interpreter-local overlay and the server process environment is never modified"},
+            "max_output_chars": {"type": "integer", "default": 50000, "description": "Maximum characters kept for stdout and stderr each before truncation (default: 50000)"}
           },
-          "required": ["code"]
+          "required": []
         }
       },
       {
         "name": "AskUser",
-        "description": "Ask the user a question via MCP elicitation. Requires client elicitation support: clients that do not declare the elicitation.form capability fail immediately. Disabled by default (included in the default --disable-tools list).",
+        "description": "Ask the user a question with optional timeout and default_value. Supports multi-choice options via MCP elicitation. Requires client elicitation support: clients that do not declare the elicitation.form capability fail immediately.",
         "inputSchema": {
           "type": "object",
           "properties": {

@@ -1,8 +1,9 @@
 use crate::tool_err;
 use crate::utils::file_utils::{
     check_file_size, format_file_size, get_file_extension, is_probably_text_file, is_text_file,
-    read_file_tail, read_file_with_options, resolve_read_path, strip_unc_prefix,
-    truncate_line_content, ReadFileOutput, MAX_LINE_RENDER_CHARS, MAX_READ_FILE_SIZE,
+    read_file_tail, read_file_with_options, read_text_or_nul_error, resolve_read_path,
+    strip_unc_prefix, truncate_line_content, ReadFileOutput, TextEncoding, MAX_LINE_RENDER_CHARS,
+    MAX_READ_FILE_SIZE,
 };
 use crate::utils::image_utils::{
     get_image_dimensions, get_image_dimensions_from_bytes, get_image_mime_type,
@@ -23,13 +24,26 @@ const IMAGE_EXTENSIONS: &[&str] = &[
 /// Upper bound for negative `start_line` tail reads (abs value cap).
 const TAIL_READ_MAX_LINES: usize = 500;
 
+/// Default character budget for one text read (`max_chars` default).
+const DEFAULT_MAX_CHARS: usize = 15_000;
+
+/// Hard cap for `max_chars` requests (Kimi Code parity; larger requests are
+/// truncated to this value and the footer says so).
+const MAX_CHARS_LIMIT: usize = 500_000;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadParams {
-    #[schemars(description = "The file path to read. Supports text files and images.")]
+    /// The file path to read. Required unless `paths` is used for batch mode:
+    /// the schema marks it optional (serde default) so a batch-only call can
+    /// omit it; `file_read` rejects a call that provides neither.
+    #[serde(default)]
+    #[schemars(
+        description = "The file path to read. Supports text files and images. Required unless 'paths' is used for batch mode."
+    )]
     pub path: String,
 
     #[schemars(
-        description = "Reading mode. Default: auto.\n- auto: auto-detect text or image\n- text: force plain text with line numbers/offset\n- media: return base64 image content for vision models. BMP/TIFF/ICO are auto-converted to PNG when decodable; SVG/AVIF/HEIC return conversion guidance instead of an image; single images over 8 MB are rejected with guidance\n\nOffice documents (DOCX/PPTX/XLSX/PDF/IPYNB) are handled by the Office tool: call Office with operation=\"read\" (read_mode text|images|with_images)."
+        description = "Reading mode. Default: auto.\n- auto: auto-detect text or image\n- text: force plain text with line numbers/offset\n- media: return base64 image content for vision models. BMP/TIFF/ICO are auto-converted to PNG when decodable; SVG/AVIF/HEIC return conversion guidance instead of an image; single images over 8 MB are rejected with guidance"
     )]
     pub mode: Option<String>,
 
@@ -43,7 +57,11 @@ pub struct ReadParams {
     pub end_line: Option<usize>,
     #[schemars(description = "Character offset to start reading from (alternative to start_line)")]
     pub offset_chars: Option<usize>,
-    #[schemars(description = "Maximum characters to return (default: 15000)")]
+    #[schemars(
+        description = "Zero-based character offset within the first displayed line (forward reads only). Use it to continue a line that the truncated-lines footer reports as cut; cannot be combined with a negative start_line or offset_chars."
+    )]
+    pub column_offset: Option<usize>,
+    #[schemars(description = "Maximum characters to return (default: 15000, max: 500000)")]
     pub max_chars: Option<usize>,
     #[schemars(description = "Show line numbers in output (default: true)")]
     pub line_numbers: Option<bool>,
@@ -76,7 +94,11 @@ pub struct ReadItem {
     pub end_line: Option<usize>,
     #[schemars(description = "Character offset to start reading from (alternative to start_line)")]
     pub offset_chars: Option<usize>,
-    #[schemars(description = "Maximum characters to return (default: 15000)")]
+    #[schemars(
+        description = "Zero-based character offset within the first displayed line (forward reads only). Use it to continue a line that the truncated-lines footer reports as cut; cannot be combined with a negative start_line or offset_chars."
+    )]
+    pub column_offset: Option<usize>,
+    #[schemars(description = "Maximum characters to return (default: 15000, max: 500000)")]
     pub max_chars: Option<usize>,
     #[schemars(description = "Show line numbers in output (default: true)")]
     pub line_numbers: Option<bool>,
@@ -108,6 +130,9 @@ pub(crate) struct ReadResult {
     pub(crate) format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) page_count: Option<usize>,
+    /// PDF text reads that were narrowed to one page (`page_index`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) page_index: Option<usize>,
 }
 
 /// Rendered output of a single Read call.
@@ -184,6 +209,7 @@ pub async fn file_read(
                     item.start_line,
                     item.end_line,
                     item.offset_chars,
+                    item.column_offset,
                     item.max_chars,
                     item.line_numbers,
                     item.highlight_line,
@@ -228,12 +254,21 @@ pub async fn file_read(
 
     // Validate output_format early; read_single re-validates internally
     json_output_requested(params.output_format.as_deref())?;
+    // Batch mode is driven by `paths`; a single read needs a non-empty `path`
+    // (the schema no longer requires it, so the check lives here).
+    if params.path.is_empty() {
+        return Err(
+            "Missing 'path': pass 'path' for a single read or a non-empty 'paths' list for batch mode"
+                .to_string(),
+        );
+    }
     let contents = read_single(
         &params.path,
         params.mode.as_deref(),
         params.start_line,
         params.end_line,
         params.offset_chars,
+        params.column_offset,
         params.max_chars,
         params.line_numbers,
         params.highlight_line,
@@ -257,6 +292,7 @@ async fn read_single(
     start_line: Option<isize>,
     end_line: Option<usize>,
     offset_chars: Option<usize>,
+    column_offset: Option<usize>,
     max_chars: Option<usize>,
     line_numbers: Option<bool>,
     highlight_line: Option<usize>,
@@ -298,6 +334,7 @@ async fn read_single(
             start_line,
             end_line,
             offset_chars,
+            column_offset,
             max_chars,
             line_numbers,
             highlight_line,
@@ -333,6 +370,7 @@ async fn read_single(
             start_line,
             end_line,
             offset_chars,
+            column_offset,
             max_chars,
             line_numbers,
             highlight_line,
@@ -345,7 +383,7 @@ async fn read_single(
         &err_result(
             path_str,
             format!(
-                "Cannot read '{}': the extension is not recognized and the content does not look like UTF-8 text (binary or unsupported encoding). Use mode=\"text\" to force a text read, or mode=\"media\" for images.",
+                "Cannot read '{}': the extension is not recognized and the content does not look like UTF-8 text (binary or unsupported encoding). Convert it to UTF-8 (e.g. `iconv -f GBK -t UTF-8`) and retry, or use mode=\"media\" for images.",
                 path_str
             ),
         ),
@@ -459,6 +497,7 @@ async fn read_text_mode(
     start_line: Option<isize>,
     end_line: Option<usize>,
     offset_chars: Option<usize>,
+    column_offset: Option<usize>,
     max_chars: Option<usize>,
     line_numbers: Option<bool>,
     highlight_line: Option<usize>,
@@ -466,7 +505,8 @@ async fn read_text_mode(
 ) -> Result<ReadSingleOutput, String> {
     tracing::info!(path = %path_ref.display(), mode = "text", "Reading text file");
     let canonical_display = strip_unc_prefix(&path_ref.to_string_lossy());
-    let max_chars = max_chars.unwrap_or(15000);
+    let requested_max_chars = max_chars.unwrap_or(DEFAULT_MAX_CHARS);
+    let max_chars = requested_max_chars.min(MAX_CHARS_LIMIT);
     let line_numbers = line_numbers.unwrap_or(true);
     let is_text = is_text_file(path_ref);
 
@@ -480,6 +520,7 @@ async fn read_text_mode(
         truncated: None,
         format: Some("text".to_string()),
         page_count: None,
+        page_index: None,
     };
 
     // --- parameter validation (1-based line semantics) ---
@@ -513,20 +554,40 @@ async fn read_text_mode(
         }
     }
 
+    // --- column_offset validation (forward reads only) ---
+    if column_offset.is_some() {
+        if matches!(start_line, Some(sl) if sl < 0) {
+            return read_result_to_output(
+                &err_read_result(
+                    "column_offset is only supported for forward reads (start_line must be >= 1)"
+                        .to_string(),
+                ),
+                json_output,
+            );
+        }
+        if offset_chars.is_some() {
+            return read_result_to_output(
+                &err_read_result("column_offset cannot be combined with offset_chars".to_string()),
+                json_output,
+            );
+        }
+    }
+
     let result = if let Some(offset) = offset_chars {
         if let Ok(meta) = tokio::fs::metadata(path_ref).await {
             if meta.len() > MAX_READ_FILE_SIZE {
                 return read_result_to_output(
                     &err_read_result(format!(
-                        "File too large ({} bytes). Use start_line/end_line instead of offset_chars for large files.",
-                        meta.len()
+                        "File too large ({}) for the {}-byte read limit. Use Bash (e.g. head/sed) to read part of it, or process it with a script.",
+                        format_file_size(meta.len()),
+                        format_file_size(MAX_READ_FILE_SIZE)
                     )),
                     json_output,
                 );
             }
         }
-        let raw_content = match tokio::fs::read_to_string(path_ref).await {
-            Ok(c) => c,
+        let (raw_content, encoding, lossy_decoding) = match read_text_or_nul_error(path_ref).await {
+            Ok(v) => v,
             Err(e) => {
                 let msg = if !is_text {
                     format!(
@@ -534,22 +595,11 @@ async fn read_text_mode(
                         original_path, e
                     )
                 } else {
-                    tool_err!(format!("read file '{}'", path_ref.display()), e)
+                    e
                 };
                 return read_result_to_output(&err_read_result(msg), json_output);
             }
         };
-
-        // NUL bytes mean binary content — refuse instead of emitting garbled text
-        if raw_content.contains('\0') {
-            return read_result_to_output(
-                &err_read_result(format!(
-                    "File '{}' is not readable as UTF-8 text: content contains NUL bytes. This is likely a binary file — use mode=\"media\" or Bash instead.",
-                    original_path
-                )),
-                json_output,
-            );
-        }
 
         // Normalize line endings so \r\n and \r are treated as \n for consistent offset/line math
         let file_content = raw_content.replace("\r\n", "\n").replace('\r', "\n");
@@ -575,6 +625,7 @@ async fn read_text_mode(
         let mut truncated_val = false;
         let mut slice_char_pos = 0;
         let mut truncated_lines: Vec<usize> = Vec::new();
+        let mut blocked_line: Option<(usize, usize)> = None;
 
         for (idx, line) in slice.lines().enumerate() {
             if idx > 0 {
@@ -598,6 +649,9 @@ async fn read_text_mode(
 
             if chars_count + formatted.len() > max_chars {
                 truncated_val = true;
+                if idx == 0 {
+                    blocked_line = Some((line_num, line_text.chars().count()));
+                }
                 break;
             }
             // Register only lines actually rendered: a line cut by the budget
@@ -615,50 +669,112 @@ async fn read_text_mode(
         }
 
         let mut response = content;
-        if truncated_val {
+        let zero_lines = lines_included == 0 && truncated_val;
+
+        // Column at which the first displayed line's fragment starts: an
+        // `offset_chars` landing mid-line means the fragment covers
+        // [c0, c0 + MAX_LINE_RENDER_CHARS), so the continuation column is
+        // c0 + MAX_LINE_RENDER_CHARS (S2 uses the same formula through
+        // `line_fragment_end`).
+        let first_line_column = prefix
+            .rsplit('\n')
+            .next()
+            .map(|tail| tail.chars().count())
+            .unwrap_or(0);
+        let first_line_cut = truncated_lines.first() == Some(&computed_start_line);
+        let fragment_end = if first_line_cut {
+            first_line_column + MAX_LINE_RENDER_CHARS
+        } else {
+            MAX_LINE_RENDER_CHARS
+        };
+
+        if zero_lines {
+            // The first candidate line alone exceeds the budget: the historical
+            // start_line/offset_chars hints pointed back at that same line, so
+            // emit explicit guidance instead of a looping hint.
+            let (line_num, line_len) = blocked_line.unwrap_or((computed_start_line, 0));
+            push_footer(
+                &mut response,
+                &format!(
+                    "[Line {} ({} characters) does not fit in max_chars={}: raise max_chars (>= {}) or read the line in fragments with start_line={} column_offset=...]",
+                    line_num, line_len, max_chars, line_len, line_num
+                ),
+            );
+        } else if truncated_val {
             let next_start = if offset + slice_char_pos < total_chars {
                 offset + slice_char_pos
             } else {
                 offset + chars_count
             };
             let next_start_lines = computed_start_line + lines_included;
-            response.push_str(&format!(
-                "\n\n[... Content truncated at {} characters. To continue, use start_line={} or offset_chars={} ...]",
-                max_chars, next_start_lines, next_start
-            ));
+            let mut banner = format!(
+                "[... Content truncated at {} characters. To continue, use ",
+                max_chars
+            );
+            if first_line_cut {
+                // Bind the column to the line it belongs to: `column_offset`
+                // cannot be combined with `offset_chars`.
+                banner.push_str(&format!(
+                    "start_line={} column_offset={}, or offset_chars={}",
+                    computed_start_line, fragment_end, next_start
+                ));
+            } else {
+                banner.push_str(&format!(
+                    "start_line={} or offset_chars={}",
+                    next_start_lines, next_start
+                ));
+            }
+            banner.push_str(" ...]");
+            push_footer(&mut response, &banner);
         }
 
         let has_more = offset + slice_char_pos < total_chars;
-        let is_partial = lines_included < total_lines;
-
-        if is_partial || has_more {
-            response.push_str(&format!(
-                "\n\n[File info: total_lines={}, lines_displayed={}",
-                total_lines, lines_included
-            ));
-            if has_more {
-                let hint_start_lines = computed_start_line + lines_included;
-                let hint_offset = offset + slice_char_pos;
-                response.push_str(&format!(
-                    ", hint: start_line={} end_line={} or offset_chars={}]",
-                    hint_start_lines,
-                    hint_start_lines + TAIL_READ_MAX_LINES - 1,
-                    hint_offset
-                ));
-            } else {
-                response.push(']');
-            }
-        }
+        let hint = if has_more && !zero_lines {
+            let hint_start_lines = computed_start_line + lines_included;
+            let hint_offset = offset + slice_char_pos;
+            Some(format!(
+                "hint: start_line={} end_line={} or offset_chars={}",
+                hint_start_lines,
+                hint_start_lines + TAIL_READ_MAX_LINES - 1,
+                hint_offset
+            ))
+        } else {
+            None
+        };
+        push_footer(
+            &mut response,
+            &region_status_line(
+                total_lines,
+                computed_start_line,
+                lines_included,
+                max_chars,
+                truncated_val,
+                hint,
+            ),
+        );
         if !truncated_lines.is_empty() {
-            response.push_str(&format!(
-                "\n\n[Lines {} were truncated (max {} characters per line)]",
-                truncated_lines
-                    .iter()
-                    .map(|n| n.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                MAX_LINE_RENDER_CHARS
-            ));
+            push_footer(
+                &mut response,
+                &format!(
+                    "[Lines {} were truncated (max {} characters per line)]\n[Continue line {} with column_offset={}]",
+                    truncated_lines
+                        .iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    MAX_LINE_RENDER_CHARS,
+                    truncated_lines[0],
+                    fragment_end
+                ),
+            );
+        }
+        for note in [
+            encoding_note(encoding, lossy_decoding),
+            max_chars_cap_note(requested_max_chars, max_chars),
+        ] {
+            if !note.is_empty() {
+                push_footer(&mut response, &note);
+            }
         }
 
         ReadResult {
@@ -671,6 +787,7 @@ async fn read_text_mode(
             truncated: Some(truncated_val),
             format: Some("text".to_string()),
             page_count: None,
+            page_index: None,
         }
     } else if matches!(start_line, Some(sl) if sl < 0) {
         // Tail read: negative start_line counts back from the end of the file
@@ -685,6 +802,7 @@ async fn read_text_mode(
                 highlight_line,
                 line_numbers,
                 max_chars,
+                requested_max_chars,
             ),
             Err(e) => {
                 let msg = if !is_text {
@@ -701,13 +819,15 @@ async fn read_text_mode(
     } else {
         let start = start_line.map(|v| v as usize).unwrap_or(1);
         let end = end_line.unwrap_or(500);
-        match read_file_with_options(path_ref, start, end, max_chars, line_numbers).await {
+        let column = column_offset.unwrap_or(0);
+        match read_file_with_options(path_ref, start, end, max_chars, line_numbers, column).await {
             Ok(region) => compose_region_result(
                 canonical_display,
                 &region,
                 highlight_line,
                 line_numbers,
                 max_chars,
+                requested_max_chars,
             ),
             Err(e) => {
                 let msg = if !is_text {
@@ -764,52 +884,74 @@ fn apply_highlight(
 }
 
 /// Compose the response body for a region read (start_line or tail path):
-/// highlight, truncation marker, file-info footer and per-line truncation note.
+/// highlight, truncation banner, always-on status line, per-line truncation
+/// note (with its `column_offset` continuation) and the encoding notes.
 fn compose_region_result(
     canonical_display: String,
     region: &ReadFileOutput,
     highlight_line: Option<usize>,
     line_numbers: bool,
     max_chars: usize,
+    requested_max_chars: usize,
 ) -> ReadResult {
     let mut content = apply_highlight(&region.text, highlight_line, region, line_numbers);
+    let zero_lines = region.lines_included == 0 && region.truncated;
 
-    if region.truncated {
+    if zero_lines {
+        // The first candidate line alone exceeds the budget: the historical
+        // `hint: start_line=…` pointed back at that same line (loop), so emit
+        // explicit guidance instead.
+        let (line_num, line_len) = region.blocked_line.unwrap_or((region.first_line_number, 0));
+        push_footer(
+            &mut content,
+            &format!(
+                "[Line {} ({} characters) does not fit in max_chars={}: raise max_chars (>= {}) or read the line in fragments with start_line={} column_offset=...]",
+                line_num, line_len, max_chars, line_len, line_num
+            ),
+        );
+    } else if region.truncated {
         let next_start = region.first_line_number + region.lines_included;
-        content.push_str(&format!(
-            "\n\n[... Content truncated at {} characters. To continue, use start_line={} ...]",
+        let mut banner = format!(
+            "[... Content truncated at {} characters. To continue, use start_line={}",
             max_chars, next_start
-        ));
-    }
-
-    let last_displayed = if region.lines_included == 0 {
-        region.first_line_number.saturating_sub(1)
-    } else {
-        region.first_line_number + region.lines_included - 1
-    };
-    let has_more = region.truncated || last_displayed < region.total_lines;
-    let is_partial = region.lines_included < region.total_lines;
-
-    if is_partial || has_more {
-        content.push_str(&format!(
-            "\n\n[File info: total_lines={}, lines_displayed={}",
-            region.total_lines, region.lines_included
-        ));
-        if has_more {
-            let hint_start = region.first_line_number + region.lines_included;
-            content.push_str(&format!(
-                ", hint: start_line={} end_line={}]",
-                hint_start,
-                hint_start + TAIL_READ_MAX_LINES - 1
-            ));
-        } else {
-            content.push(']');
+        );
+        if region.truncated_lines.first() == Some(&region.first_line_number) {
+            if let Some(fragment_end) = region.line_fragment_end {
+                banner.push_str(&format!(" column_offset={}", fragment_end));
+            }
         }
+        banner.push_str(" ...]");
+        push_footer(&mut content, &banner);
     }
+
+    let hint = if !zero_lines
+        && (region.truncated
+            || region.first_line_number + region.lines_included - 1 < region.total_lines)
+    {
+        let hint_start = region.first_line_number + region.lines_included;
+        Some(format!(
+            "hint: start_line={} end_line={}",
+            hint_start,
+            hint_start + TAIL_READ_MAX_LINES - 1
+        ))
+    } else {
+        None
+    };
+    push_footer(
+        &mut content,
+        &region_status_line(
+            region.total_lines,
+            region.first_line_number,
+            region.lines_included,
+            max_chars,
+            region.truncated,
+            hint,
+        ),
+    );
 
     if !region.truncated_lines.is_empty() {
-        content.push_str(&format!(
-            "\n\n[Lines {} were truncated (max {} characters per line)]",
+        let mut note = format!(
+            "[Lines {} were truncated (max {} characters per line)]",
             region
                 .truncated_lines
                 .iter()
@@ -817,7 +959,23 @@ fn compose_region_result(
                 .collect::<Vec<_>>()
                 .join(", "),
             MAX_LINE_RENDER_CHARS
-        ));
+        );
+        if let Some(fragment_end) = region.line_fragment_end {
+            note.push_str(&format!(
+                "\n[Continue line {} with column_offset={}]",
+                region.truncated_lines[0], fragment_end
+            ));
+        }
+        push_footer(&mut content, &note);
+    }
+
+    for note in [
+        encoding_note(region.encoding, region.lossy_decoding),
+        max_chars_cap_note(requested_max_chars, max_chars),
+    ] {
+        if !note.is_empty() {
+            push_footer(&mut content, &note);
+        }
     }
 
     ReadResult {
@@ -830,6 +988,87 @@ fn compose_region_result(
         truncated: Some(region.truncated),
         format: Some("text".to_string()),
         page_count: None,
+        page_index: None,
+    }
+}
+
+/// Append one footer block, separated from existing content by a blank line.
+fn push_footer(out: &mut String, block: &str) {
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(block);
+}
+
+/// Always-on status line for a rendered region (§2.3 C2 4c).
+///
+/// A whole-file read reports `[Read: lines 1-N of N, max_chars=…, end of file]`;
+/// every other shape keeps the historical `[File info: …]` line, carries the
+/// caller's hint when more lines remain, and names the end-of-file state.
+fn region_status_line(
+    total_lines: usize,
+    first_line_number: usize,
+    lines_included: usize,
+    max_chars: usize,
+    truncated: bool,
+    hint: Option<String>,
+) -> String {
+    if lines_included > 0 && first_line_number == 1 && !truncated && lines_included == total_lines {
+        return format!(
+            "[Read: lines 1-{} of {}, max_chars={}, end of file]",
+            total_lines, total_lines, max_chars
+        );
+    }
+    let last_displayed = if lines_included == 0 {
+        first_line_number.saturating_sub(1)
+    } else {
+        first_line_number + lines_included - 1
+    };
+    let end_of_file = !truncated && last_displayed >= total_lines;
+    let mut line = format!(
+        "[File info: total_lines={}, lines_displayed={}",
+        total_lines, lines_included
+    );
+    if let Some(hint) = hint {
+        line.push_str(", ");
+        line.push_str(&hint);
+    }
+    line.push_str(if end_of_file {
+        ", end of file]"
+    } else {
+        ", end of file: no]"
+    });
+    line
+}
+
+/// Encoding footer for a transcoded source encoding, plus the lossy warning.
+/// Empty for plain UTF-8 without lossy decoding.
+fn encoding_note(encoding: TextEncoding, lossy: bool) -> String {
+    let mut note = String::new();
+    if encoding != TextEncoding::Utf8 {
+        note.push_str(&format!(
+            "[Encoding: {} (transcoded to UTF-8 for display); Edit/Write expect UTF-8 — convert the file (e.g. iconv) before writing]",
+            encoding.label()
+        ));
+    }
+    if lossy {
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str("[Lossy UTF-16 decoding: malformed sequences were replaced with U+FFFD]");
+    }
+    note
+}
+
+/// Note for a `max_chars` request that was capped at [`MAX_CHARS_LIMIT`].
+fn max_chars_cap_note(requested: usize, effective: usize) -> String {
+    if requested > effective {
+        format!(
+            "[Requested max_chars={} was capped at the {}-character limit]",
+            requested, effective
+        )
+    } else {
+        String::new()
     }
 }
 
@@ -846,6 +1085,7 @@ pub(crate) fn err_result(path_str: &str, error: String) -> ReadResult {
         truncated: None,
         format: None,
         page_count: None,
+        page_index: None,
     }
 }
 
@@ -860,12 +1100,14 @@ pub(crate) fn text_result(path: String, text: String, format: &str) -> ReadResul
         truncated: None,
         format: Some(format.to_string()),
         page_count: None,
+        page_index: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::file_utils::detect_text_encoding;
     use std::fs;
     use tempfile::TempDir;
 
@@ -881,6 +1123,7 @@ mod tests {
             start_line: Some(1),
             end_line: Some(2),
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -920,6 +1163,7 @@ mod tests {
                 start_line: None,
                 end_line: Some(2),
                 offset_chars: None,
+                column_offset: None,
                 max_chars: None,
                 line_numbers: Some(true),
                 highlight_line: None,
@@ -954,6 +1198,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -971,7 +1216,11 @@ mod tests {
                     "got: {}",
                     text.text
                 );
-                assert!(text.text.contains("mode=\"text\""), "got: {}", text.text);
+                assert!(
+                    !text.text.contains("use mode=\"text\" to force a text read"),
+                    "the mode=text advice is not actionable: {}",
+                    text.text
+                );
                 assert!(text.text.contains("mode=\"media\""), "got: {}", text.text);
             }
         }
@@ -992,6 +1241,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -1016,6 +1266,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1047,6 +1298,7 @@ mod tests {
             start_line: Some(1),
             end_line: Some(10),
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: Some(3),
@@ -1074,6 +1326,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1101,6 +1354,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1133,6 +1387,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: Some(6),
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -1166,6 +1421,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1176,6 +1432,7 @@ mod tests {
                     start_line: Some(1),
                     end_line: Some(10),
                     offset_chars: None,
+                    column_offset: None,
                     max_chars: None,
                     line_numbers: Some(true),
                     highlight_line: None,
@@ -1187,6 +1444,7 @@ mod tests {
                     start_line: Some(1),
                     end_line: Some(10),
                     offset_chars: None,
+                    column_offset: None,
                     max_chars: None,
                     line_numbers: Some(true),
                     highlight_line: None,
@@ -1233,6 +1491,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1281,6 +1540,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1473,6 +1733,7 @@ mod tests {
             start_line: Some(0),
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1511,6 +1772,7 @@ mod tests {
             start_line: Some(5),
             end_line: Some(3),
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1544,6 +1806,7 @@ mod tests {
             start_line: Some(2),
             end_line: Some(5),
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -1576,6 +1839,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1598,6 +1862,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(false),
             highlight_line: None,
@@ -1628,6 +1893,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -1666,6 +1932,7 @@ mod tests {
             start_line: Some(-3),
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -1700,6 +1967,7 @@ mod tests {
             start_line: Some(-500),
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -1730,6 +1998,7 @@ mod tests {
             start_line: Some(-3),
             end_line: Some(5),
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1757,6 +2026,7 @@ mod tests {
             start_line: Some(-3),
             end_line: None,
             offset_chars: Some(4),
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1793,6 +2063,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -1838,6 +2109,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: Some(0),
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -1876,6 +2148,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: Some(0),
+            column_offset: None,
             max_chars: Some(100),
             line_numbers: Some(true),
             highlight_line: None,
@@ -1918,6 +2191,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -1955,6 +2229,7 @@ mod tests {
             start_line: Some(1),
             end_line: Some(1),
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -2001,6 +2276,7 @@ mod tests {
             start_line: Some(1),
             end_line: Some(2),
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: Some(true),
             highlight_line: None,
@@ -2043,6 +2319,7 @@ mod tests {
             start_line: None,
             end_line: None,
             offset_chars: None,
+            column_offset: None,
             max_chars: None,
             line_numbers: None,
             highlight_line: None,
@@ -2055,5 +2332,517 @@ mod tests {
         if let Err(e) = result {
             assert!(e.contains("Invalid output_format"), "got: {}", e);
         }
+    }
+
+    // ---- C1/C2: column_offset, status line and the zero-line guidance ----
+
+    /// Base `ReadParams` for the text-mode tests below (defaults + text mode).
+    fn text_params(path: &std::path::Path) -> ReadParams {
+        ReadParams {
+            path: path.to_string_lossy().to_string(),
+            mode: Some("text".to_string()),
+            start_line: None,
+            end_line: None,
+            offset_chars: None,
+            column_offset: None,
+            max_chars: None,
+            line_numbers: Some(true),
+            highlight_line: None,
+            output_format: None,
+            paths: None,
+        }
+    }
+
+    async fn read_text_of(params: ReadParams, dir: &std::path::Path) -> String {
+        let result = file_read(Parameters(params), dir).await;
+        assert!(result.is_ok());
+        result
+            .unwrap()
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_file_read_column_offset_continues_line_fragment() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("long.txt");
+        let long_line = "x".repeat(3000);
+        fs::write(&file_path, format!("short\n{}\n", long_line)).unwrap();
+
+        let mut params = text_params(&file_path);
+        params.start_line = Some(2);
+        params.end_line = Some(2);
+        params.column_offset = Some(2900);
+        let text = read_text_of(params, temp_dir.path()).await;
+
+        // Columns 2900..3000 of line 2: exactly 100 characters, no cut marker.
+        assert!(
+            text.contains(&format!("   2 | {}", "x".repeat(100))),
+            "got: {text}"
+        );
+        assert!(!text.contains("..."), "fragment must not be cut: {text}");
+        assert!(
+            text.contains("[File info: total_lines=2, lines_displayed=1, end of file]"),
+            "got: {text}"
+        );
+
+        // A whole-file read with a column offset on its first line keeps the
+        // concise status line and renders the tail fragment of that line.
+        let short_path = temp_dir.path().join("short-two.txt");
+        fs::write(&short_path, "abcdef\nsecond\n").unwrap();
+        let mut params = text_params(&short_path);
+        params.column_offset = Some(3);
+        let text = read_text_of(params, temp_dir.path()).await;
+        assert!(text.contains("   1 | def"), "got: {text}");
+        assert!(text.contains("   2 | second"), "got: {text}");
+        assert!(
+            text.contains("[Read: lines 1-2 of 2, max_chars=15000, end of file]"),
+            "got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_read_column_offset_fragment_footer() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("long2.txt");
+        let long_line = "x".repeat(3000);
+        fs::write(&file_path, format!("short\n{}\n", long_line)).unwrap();
+
+        let mut params = text_params(&file_path);
+        params.start_line = Some(2);
+        params.end_line = Some(2);
+        params.column_offset = Some(500);
+        let text = read_text_of(params, temp_dir.path()).await;
+
+        assert!(text.contains("[Lines 2 were truncated"), "got: {text}");
+        assert!(
+            text.contains("[Continue line 2 with column_offset=2500]"),
+            "got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_read_column_offset_out_of_range() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("short.txt");
+        fs::write(&file_path, "short\n").unwrap();
+
+        let mut params = text_params(&file_path);
+        params.column_offset = Some(10);
+        let text = read_text_of(params, temp_dir.path()).await;
+
+        assert!(
+            text.contains("column_offset=10 is past the end of line 1 (length 5 characters)"),
+            "got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_read_column_offset_conflicts() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("conflict.txt");
+        fs::write(&file_path, "a\nb\nc\n").unwrap();
+
+        // Negative start_line (tail read) cannot carry a column offset.
+        let mut params = text_params(&file_path);
+        params.start_line = Some(-2);
+        params.column_offset = Some(1);
+        let text = read_text_of(params, temp_dir.path()).await;
+        assert!(
+            text.contains(
+                "column_offset is only supported for forward reads (start_line must be >= 1)"
+            ),
+            "got: {text}"
+        );
+
+        // offset_chars is already a within-file offset: combining is rejected.
+        let mut params = text_params(&file_path);
+        params.offset_chars = Some(0);
+        params.column_offset = Some(1);
+        let text = read_text_of(params, temp_dir.path()).await;
+        assert!(
+            text.contains("column_offset cannot be combined with offset_chars"),
+            "got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_read_zero_lines_region_path_guidance() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("one-long-line.txt");
+        fs::write(&file_path, format!("{}\n", "x".repeat(3000))).unwrap();
+
+        let mut params = text_params(&file_path);
+        params.max_chars = Some(100);
+        let text = read_text_of(params, temp_dir.path()).await;
+
+        assert!(
+            text.contains(
+                "[Line 1 (2003 characters) does not fit in max_chars=100: raise max_chars (>= 2003) or read the line in fragments with start_line=1 column_offset=...]"
+            ),
+            "got: {text}"
+        );
+        // The historical looping hint (`hint: start_line=1`, pointing back at
+        // the very line that did not fit) must be gone.
+        assert!(!text.contains("hint: start_line="), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_file_read_zero_lines_offset_path_guidance() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("one-long-line-offset.txt");
+        fs::write(&file_path, format!("{}\n", "x".repeat(3000))).unwrap();
+
+        let mut params = text_params(&file_path);
+        params.offset_chars = Some(0);
+        params.max_chars = Some(100);
+        let text = read_text_of(params, temp_dir.path()).await;
+
+        assert!(
+            text.contains(
+                "[Line 1 (2003 characters) does not fit in max_chars=100: raise max_chars (>= 2003) or read the line in fragments with start_line=1 column_offset=...]"
+            ),
+            "got: {text}"
+        );
+        assert!(!text.contains("hint:"), "got: {text}");
+    }
+
+    /// P2-2: the offset_chars path reports the real continuation column, which
+    /// is the first displayed line's start column plus the per-line cap (the
+    /// S2 site uses the same formula through `line_fragment_end`).
+    #[tokio::test]
+    async fn test_file_read_offset_path_continue_column_is_exact() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("mid-line-offset.txt");
+        // The offset lands 50 characters into the first line, whose fragment is
+        // then cut by MAX_LINE_RENDER_CHARS; a second long line triggers the
+        // budget truncation so the banner is emitted too.
+        fs::write(
+            &file_path,
+            format!(
+                "{}{}\n{}\n",
+                "a".repeat(50),
+                "x".repeat(3000),
+                "y".repeat(3000)
+            ),
+        )
+        .unwrap();
+
+        let mut params = text_params(&file_path);
+        params.offset_chars = Some(50);
+        params.max_chars = Some(3000);
+        let text = read_text_of(params, temp_dir.path()).await;
+
+        assert!(
+            text.contains("[Continue line 1 with column_offset=2050]"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("use start_line=1 column_offset=2050, or offset_chars="),
+            "the banner must bind column_offset to its start_line: {text}"
+        );
+        assert!(
+            !text.contains("column_offset=2000"),
+            "the hard-coded column must be gone: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_read_status_line_shapes() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("three.txt");
+        fs::write(&file_path, "a\nb\nc\n").unwrap();
+
+        // Whole-file read: the concise [Read: …] status line, marked end of file.
+        let text = read_text_of(text_params(&file_path), temp_dir.path()).await;
+        assert!(
+            text.contains("[Read: lines 1-3 of 3, max_chars=15000, end of file]"),
+            "got: {text}"
+        );
+
+        // Partial page: the historical [File info: …] line now names the
+        // end-of-file state and keeps the next-page hint.
+        let mut params = text_params(&file_path);
+        params.end_line = Some(2);
+        let text = read_text_of(params, temp_dir.path()).await;
+        assert!(
+            text.contains(
+                "[File info: total_lines=3, lines_displayed=2, hint: start_line=3 end_line=502, end of file: no]"
+            ),
+            "got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_read_max_chars_cap_note() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("small.txt");
+        fs::write(&file_path, "a\nb\n").unwrap();
+
+        let mut params = text_params(&file_path);
+        params.max_chars = Some(MAX_CHARS_LIMIT + 1);
+        let text = read_text_of(params, temp_dir.path()).await;
+
+        assert!(
+            text.contains(&format!(
+                "[Requested max_chars={} was capped at the {}-character limit]",
+                MAX_CHARS_LIMIT + 1,
+                MAX_CHARS_LIMIT
+            )),
+            "got: {text}"
+        );
+        assert!(
+            text.contains(&format!("max_chars={}", MAX_CHARS_LIMIT)),
+            "got: {text}"
+        );
+    }
+
+    // ---- C3: UTF-16 transcoding and encoding footers ----
+
+    fn utf16_bytes(text: &str, little_endian: bool, bom: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if bom {
+            bytes.extend_from_slice(if little_endian {
+                &[0xFF, 0xFE]
+            } else {
+                &[0xFE, 0xFF]
+            });
+        }
+        for unit in text.encode_utf16() {
+            let pair = if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            };
+            bytes.extend_from_slice(&pair);
+        }
+        bytes
+    }
+
+    #[tokio::test]
+    async fn test_file_read_utf16le_bom_reports_encoding() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("utf16le.txt");
+        fs::write(
+            &file_path,
+            utf16_bytes("hello utf16\nsecond line\n", true, true),
+        )
+        .unwrap();
+
+        let text = read_text_of(text_params(&file_path), temp_dir.path()).await;
+        assert!(text.contains("   1 | hello utf16"), "got: {text}");
+        assert!(text.contains("   2 | second line"), "got: {text}");
+        assert!(
+            text.contains("[Encoding: UTF-16 LE (transcoded to UTF-8 for display); Edit/Write expect UTF-8 — convert the file (e.g. iconv) before writing]"),
+            "got: {text}"
+        );
+        assert!(!text.contains("Lossy"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_file_read_utf16be_bom_reports_encoding() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("utf16be.txt");
+        fs::write(
+            &file_path,
+            utf16_bytes("hello utf16\nsecond line\n", false, true),
+        )
+        .unwrap();
+
+        let text = read_text_of(text_params(&file_path), temp_dir.path()).await;
+        assert!(text.contains("   1 | hello utf16"), "got: {text}");
+        assert!(text.contains("[Encoding: UTF-16 BE"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_file_read_bomless_utf16_heuristic() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("utf16-nobom.txt");
+        fs::write(&file_path, utf16_bytes("bomless utf16 text\n", true, false)).unwrap();
+
+        let text = read_text_of(text_params(&file_path), temp_dir.path()).await;
+        assert!(text.contains("   1 | bomless utf16 text"), "got: {text}");
+        assert!(text.contains("[Encoding: UTF-16 LE"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_file_read_utf16_lossy_warning() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("utf16-lossy.txt");
+        // LE with BOM: 'h', lone high surrogate (malformed), 'i'.
+        fs::write(&file_path, [0xFF, 0xFE, 0x68, 0x00, 0x00, 0xD8, 0x69, 0x00]).unwrap();
+
+        let text = read_text_of(text_params(&file_path), temp_dir.path()).await;
+        assert!(text.contains("[Encoding: UTF-16 LE"), "got: {text}");
+        assert!(
+            text.contains("[Lossy UTF-16 decoding: malformed sequences were replaced with U+FFFD]"),
+            "got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_read_utf16_tail_path_reports_encoding() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("utf16-tail.txt");
+        fs::write(
+            &file_path,
+            utf16_bytes("first\nsecond\nthird\n", true, true),
+        )
+        .unwrap();
+
+        let mut params = text_params(&file_path);
+        params.start_line = Some(-2);
+        let text = read_text_of(params, temp_dir.path()).await;
+        assert!(text.contains("   2 | second"), "got: {text}");
+        assert!(text.contains("[Encoding: UTF-16 LE"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_file_read_utf16_offset_chars_path_reports_encoding() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("utf16-offset.txt");
+        fs::write(
+            &file_path,
+            utf16_bytes("first\nsecond\nthird\n", true, true),
+        )
+        .unwrap();
+
+        let mut params = text_params(&file_path);
+        params.offset_chars = Some(0);
+        let text = read_text_of(params, temp_dir.path()).await;
+        assert!(text.contains("   1 | first"), "got: {text}");
+        assert!(text.contains("[Encoding: UTF-16 LE"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn test_file_read_utf16_sniffed_as_text_without_mode() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("payload.dat");
+        fs::write(&file_path, utf16_bytes("sniffed utf16\n", true, true)).unwrap();
+
+        // Unknown extension + auto mode: the content sniff must accept UTF-16
+        // instead of reporting a binary file.
+        let mut params = text_params(&file_path);
+        params.mode = None;
+        let text = read_text_of(params, temp_dir.path()).await;
+        assert!(text.contains("   1 | sniffed utf16"), "got: {text}");
+        assert!(
+            !text.contains("does not look like UTF-8 text"),
+            "got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_read_gbk_content_reports_conversion_guidance() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("gbk.dat");
+        fs::write(&file_path, [0xD6u8, 0xD0, 0xCE, 0xC4]).unwrap();
+
+        // Auto mode: the content is not UTF-8/UTF-16 -> fallback guidance.
+        let mut params = text_params(&file_path);
+        params.mode = None;
+        let text = read_text_of(params, temp_dir.path()).await;
+        assert!(text.contains("iconv -f GBK -t UTF-8"), "got: {text}");
+        assert!(
+            !text.contains("use mode=\"text\" to force a text read"),
+            "the mode=text advice is not actionable and must be gone: {text}"
+        );
+
+        // Forced text mode: the shared reader reports the same guidance.
+        let text = read_text_of(text_params(&file_path), temp_dir.path()).await;
+        assert!(text.contains("Cannot read"), "got: {text}");
+        assert!(text.contains("iconv -f GBK -t UTF-8"), "got: {text}");
+    }
+
+    // ---- B09: BOM-less UTF-16 CJK heuristic ----
+
+    #[test]
+    fn b09_bomless_utf16_heuristic_accepts_cjk_samples() {
+        // Mixed CJK + ASCII like the fulltest fixture: the LE sample has one
+        // even-index NUL (U+4E00 "一" stores 00 4E) and many odd-index NULs,
+        // so the old "strictly one parity" rule failed (B09).
+        let text = "第一行：Hello 世界\nSecond line 的结束\n第3行 end\n";
+        let mut le = Vec::new();
+        let mut be = Vec::new();
+        for unit in text.encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(
+            detect_text_encoding(&le),
+            TextEncoding::Utf16Le,
+            "LE sample: {le:?}"
+        );
+        assert_eq!(
+            detect_text_encoding(&be),
+            TextEncoding::Utf16Be,
+            "BE sample: {be:?}"
+        );
+
+        // Pure CJK has no NUL bytes at all, so the parity heuristic cannot pick
+        // a direction; the sample stays in the UTF-8 bucket (documented
+        // limitation — the report's failing fixture was CJK + ASCII).
+        let mut pure_le = Vec::new();
+        for unit in "中文字符测试".encode_utf16() {
+            pure_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(detect_text_encoding(&pure_le), TextEncoding::Utf8);
+
+        // Binary noise must still be rejected: balanced NULs across parities.
+        assert_eq!(detect_text_encoding(&[0u8; 8]), TextEncoding::Utf8);
+        assert_eq!(
+            detect_text_encoding(&[0x00u8, 0x01, 0x00, 0x02, 0x01, 0x00, 0x02, 0x00]),
+            TextEncoding::Utf8
+        );
+        // A single stray NUL must not carry a small binary sample in.
+        assert_eq!(
+            detect_text_encoding(b"abc\x00def\n"),
+            TextEncoding::Utf8
+        );
+    }
+
+    // ---- B10: lone CR escape in the region rendering ----
+
+    #[tokio::test]
+    async fn b10_lone_cr_is_rendered_as_escape() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("mixed-eol.txt");
+        fs::write(
+            &file_path,
+            b"line1-crlf\r\nline2-lf\nline3-lone-cr\rline4-after-cr\nline5-final\n",
+        )
+        .unwrap();
+
+        let text = read_text_of(text_params(&file_path), temp_dir.path()).await;
+        assert!(!text.contains('\r'), "raw CR leaked: {text:?}");
+        assert!(
+            text.contains("line3-lone-cr\\rline4-after-cr"),
+            "got: {text:?}"
+        );
+    }
+
+    // ---- A-W-03: batch mode is reachable without `path` ----
+
+    #[test]
+    fn aw03_read_schema_path_is_optional() {
+        let schema = schemars::schema_for!(ReadParams);
+        let value = serde_json::to_value(&schema).unwrap();
+        let required = value["required"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !required.iter().any(|v| v == "path"),
+            "path must be optional so batch-only calls validate: {value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn aw03_missing_path_reports_explicit_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut params = text_params(&temp_dir.path().join("whatever.txt"));
+        params.path = String::new();
+        let err = file_read(Parameters(params), temp_dir.path()).await.unwrap_err();
+        assert!(err.contains("Missing 'path'"), "got: {err}");
     }
 }

@@ -15,8 +15,20 @@ use tokio::signal::windows::{ctrl_close, ctrl_shutdown};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // PDF creation font injection (r6-pdf-cd, plan §5.4): pdfrs only reads the
+    // font path from `PDFRS_UNICODE_FONT_PATH`. Set it exactly once here, at
+    // the very start of the `main` body — before any `tokio::spawn`, server
+    // task or child process can observe the environment.
+    rust_mcp_server::utils::pdf_create::init_creation_font_env();
+
     // Parse command line arguments
     let config = AppConfig::parse_args();
+
+    // PDF page rendering engine policy (`auto` | `pdfium` | `legacy`); read once
+    // here because `legacy` is the field escape hatch for PDFium troubles.
+    rust_mcp_server::utils::pdfium::set_render_engine(
+        config.pdf_render_engine.as_deref().unwrap_or("auto"),
+    );
 
     // The status channel must exist before logging is initialized so the log
     // layer can forward this crate's events into the WebUI SSE stream.

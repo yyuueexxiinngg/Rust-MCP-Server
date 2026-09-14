@@ -269,16 +269,28 @@ fn short_ref(name: &str) -> String {
         .to_string()
 }
 
+/// Render a commit timestamp in the commit's **own** timezone.
+///
+/// `git2::Time` carries `offset_minutes`, so the built-in engine can render the
+/// same instant the git CLI shows (`+0800`) instead of a bare UTC wall clock;
+/// this is the D-07 date alignment.
 fn format_time(when: git2::Time) -> String {
-    chrono::DateTime::from_timestamp(when.seconds(), 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_else(|| when.seconds().to_string())
+    let offset = chrono::FixedOffset::east_opt(when.offset_minutes() * 60);
+    match (chrono::DateTime::from_timestamp(when.seconds(), 0), offset) {
+        (Some(utc), Some(offset)) => utc
+            .with_timezone(&offset)
+            .format("%Y-%m-%d %H:%M:%S %z")
+            .to_string(),
+        _ => when.seconds().to_string(),
+    }
 }
 
 fn format_date(when: git2::Time) -> String {
-    chrono::DateTime::from_timestamp(when.seconds(), 0)
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| when.seconds().to_string())
+    let offset = chrono::FixedOffset::east_opt(when.offset_minutes() * 60);
+    match (chrono::DateTime::from_timestamp(when.seconds(), 0), offset) {
+        (Some(utc), Some(offset)) => utc.with_timezone(&offset).format("%Y-%m-%d").to_string(),
+        _ => when.seconds().to_string(),
+    }
 }
 
 fn truncate_chars(text: String, max_chars: Option<usize>) -> String {
@@ -292,6 +304,41 @@ fn truncate_chars(text: String, max_chars: Option<usize>) -> String {
         }
         _ => text,
     }
+}
+
+/// `max_chars` contract shared with the built-in engine: applied to the system
+/// (git CLI) engine output as well, so `engine=auto` cannot silently ignore the
+/// parameter (D-03).
+pub(crate) fn apply_max_chars(text: String, max_chars: Option<usize>) -> String {
+    truncate_chars(text, max_chars)
+}
+
+/// Does `rel_path` exist in the worktree, the index, or `tree`?
+///
+/// Used by `diff` to turn "empty output for a path filter" into an explicit
+/// error when the path exists nowhere (D-06), while keeping legitimately empty
+/// diffs (unchanged file, tracked-but-deleted file) intact.
+fn path_present_in_repo(
+    repo: &git2::Repository,
+    tree: Option<&git2::Tree<'_>>,
+    rel_path: &str,
+) -> bool {
+    if let Some(workdir) = repo.workdir() {
+        if workdir.join(rel_path).exists() {
+            return true;
+        }
+    }
+    if let Ok(index) = repo.index() {
+        if index.get_path(Path::new(rel_path), 0).is_some() {
+            return true;
+        }
+    }
+    if let Some(tree) = tree {
+        if tree.get_path(Path::new(rel_path)).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------- status ----
@@ -577,6 +624,18 @@ fn diff(repo: &git2::Repository, params: &GitOpsParams) -> Result<String, String
     } else {
         render_patch(&diff)?
     };
+    // D-06: an empty diff for a path that exists nowhere (worktree, index or the
+    // compared tree) is an error — "no output" used to be indistinguishable from
+    // "no changes", which is exactly what an agent needs to know.
+    if let (Some(raw_path), Some(rel)) = (params.path.as_deref(), rel_path.as_deref()) {
+        if text.trim().is_empty() && !path_present_in_repo(repo, tree.as_ref(), rel) {
+            return Err(format!(
+                "Path '{}' does not exist in the repository (checked the worktree, the index and the compared revision '{}'); no diff was produced.",
+                raw_path,
+                params.rev.as_deref().unwrap_or("HEAD")
+            ));
+        }
+    }
     Ok(truncate_chars(text, params.max_chars))
 }
 
@@ -910,9 +969,51 @@ mod tests {
         execute(action, &params, dir)
     }
 
+    /// D-06 (built-in engine): a path filter that exists nowhere is an explicit
+    /// error; an existing (even unchanged) path still returns an empty diff.
     #[test]
-    fn test_status_clean_dirty_untracked() {
+    fn d06_libgit2_missing_path_filter_is_error() {
         let temp = TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        commit_file(&repo, temp.path(), "a.txt", "hello\n", "init");
+
+        let err = try_execute(temp.path(), "diff", |p| {
+            p.path = Some("no-such-file.txt".to_string());
+        })
+        .expect_err("missing path must fail");
+        assert!(err.contains("does not exist in the repository"), "{}", err);
+
+        // Untracked-but-existing file: empty diff, but not an error.
+        std::fs::write(temp.path().join("untracked.txt"), "x\n").unwrap();
+        let ok = try_execute(temp.path(), "diff", |p| {
+            p.path = Some("untracked.txt".to_string());
+        })
+        .expect("existing untracked path must not error");
+        assert!(ok.trim().is_empty(), "{}", ok);
+    }
+
+    /// D-07: commit timestamps carry the commit's own UTC offset, so the
+    /// built-in engine no longer prints a timezone-less wall clock next to the
+    /// CLI's `+0800` rendering.
+    #[test]
+    fn d07_libgit2_timestamps_carry_offset() {
+        // 2026-09-13 08:59:19 UTC == 16:59:19 +0800
+        let secs = chrono::DateTime::parse_from_rfc3339("2026-09-13T08:59:19Z")
+            .expect("reference timestamp")
+            .timestamp();
+        let time = git2::Time::new(secs, 480);
+        let formatted = format_time(time);
+        assert!(formatted.ends_with("+0800"), "{}", formatted);
+        assert_eq!(formatted, "2026-09-13 16:59:19 +0800");
+        assert_eq!(format_date(time), "2026-09-13");
+
+        // A negative offset renders as -0500 (no colon, matching `git log`).
+        let time = git2::Time::new(secs, -300);
+        assert!(format_time(time).ends_with("-0500"), "{}", format_time(time));
+    }
+
+    #[test]
+    fn test_status_clean_dirty_untracked() {        let temp = TempDir::new().unwrap();
         let repo = init_repo(temp.path());
         commit_file(&repo, temp.path(), "a.txt", "hello\n", "init");
 

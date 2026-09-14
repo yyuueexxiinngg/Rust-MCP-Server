@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::mcp::state::ServerState;
 use crate::utils::async_command::{
-    AsyncCommandManager, OutputLine, StreamType, GLOBAL_ASYNC_COMMANDS,
+    AsyncCommandManager, OutputLine, StreamType, GLOBAL_ASYNC_COMMANDS, TIMEOUT_EXIT_SENTINEL,
 };
 use crate::utils::file_utils::{ensure_path_within_working_dir, is_path_within_working_dir};
 use crate::utils::output_limiter::{truncate_total, DEFAULT_MAX_OUTPUT_CHARS};
@@ -52,7 +52,7 @@ const BLOCKED_ENV_KEYS: &[&str] = &[
     "PYTHONHOME",
 ];
 
-fn validate_env_key(key: &str) -> Result<(), String> {
+pub(crate) fn validate_env_key(key: &str) -> Result<(), String> {
     let upper = key.to_uppercase();
     if BLOCKED_ENV_KEYS.contains(&upper.as_str()) {
         return Err(format!(
@@ -63,7 +63,10 @@ fn validate_env_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_env_entry<'a>(key: &str, value: &'a serde_json::Value) -> Result<&'a str, String> {
+pub(crate) fn validate_env_entry<'a>(
+    key: &str,
+    value: &'a serde_json::Value,
+) -> Result<&'a str, String> {
     validate_env_key(key)?;
     value.as_str().ok_or_else(|| {
         format!(
@@ -110,6 +113,16 @@ pub struct ExecuteCommandParams {
         description = "Execute asynchronously and return a command_id for monitoring (default: false)"
     )]
     pub async_mode: Option<bool>,
+    /// Short description for the background task
+    #[schemars(
+        description = "A short description for the background task (stored with the command id and echoed by Monitor)."
+    )]
+    pub description: Option<String>,
+    /// Disable the process timeout (async_mode only)
+    #[schemars(
+        description = "If true, no timeout is applied to the background command (async_mode only) and its state is exempt from idle cleanup."
+    )]
+    pub disable_timeout: Option<bool>,
 }
 
 /// Truncate output if too large (UTF-8 safe).
@@ -141,30 +154,226 @@ fn non_interactive_env_defaults() -> Vec<(&'static str, &'static str)> {
     }
 }
 
-/// Tip appended to sync-mode timeout errors, steering long-running commands
-/// toward `async_mode` + Monitor instead of raising the timeout.
-const TIMEOUT_TIP: &str = "Tip: for long-running commands use async_mode=true and the Monitor tool";
-
-/// Append [`TIMEOUT_TIP`] when the error is a timeout; other errors pass through.
-fn append_timeout_tip(err: String) -> String {
-    if err.contains("timed out") {
-        format!("{}\n{}", err, TIMEOUT_TIP)
-    } else {
-        err
-    }
-}
-
 /// Build the async-mode start response: the original contract text plus the
 /// child pid and pull-based completion guidance (this project has no push
 /// notification — poll Monitor only when needed, prefer other work first).
-fn async_start_message(command_id: &str, pid: Option<u32>) -> String {
+/// The optional `description` line is appended last and omitted when absent.
+fn async_start_message(command_id: &str, pid: Option<u32>, description: Option<&str>) -> String {
     let pid_text = pid
         .map(|p| p.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    format!(
+    let mut message = format!(
         "Command started in async mode. Use Monitor tool with command_id: {}\npid: {}\nnext_step: completion is not pushed automatically — poll Monitor(wait) only when needed; prefer doing other work first",
         command_id, pid_text
+    );
+    if let Some(description) = description {
+        message.push_str(&format!("\ndescription: {}", description));
+    }
+    message
+}
+
+/// Response for a sync command whose timeout elapsed: the process was **not**
+/// killed, it is now tracked like an async command (A1).
+fn converted_to_background_message(
+    command_id: &str,
+    pid: Option<u32>,
+    timeout_secs: u64,
+    description: Option<&str>,
+) -> String {
+    format!(
+        "Command exceeded the {}s timeout and was converted to a background command (it keeps running, no timeout is applied).\n{}",
+        timeout_secs,
+        async_start_message(command_id, pid, description)
     )
+}
+
+/// Generate a fresh Monitor command id.
+fn next_command_id() -> String {
+    format!(
+        "cmd_{}",
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    )
+}
+
+/// A spawned child plus the parameters of its background lifecycle.
+///
+/// The stdout/stderr pipes are carried explicitly because a sync run converted
+/// to the background (A1) has already taken them from the child before the
+/// lifecycle starts.
+struct MonitoredCommand {
+    command_id: String,
+    child: tokio::process::Child,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    pid: Option<u32>,
+    tx: broadcast::Sender<OutputLine>,
+    timeout: Option<u64>,
+    max_output: usize,
+}
+
+impl MonitoredCommand {
+    /// Take the child's pipes (freshly spawned `async_mode` child).
+    fn take_pipes(
+        command_id: String,
+        mut child: tokio::process::Child,
+        pid: Option<u32>,
+        tx: broadcast::Sender<OutputLine>,
+        timeout: Option<u64>,
+        max_output: usize,
+    ) -> Self {
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        Self {
+            command_id,
+            child,
+            stdout,
+            stderr,
+            pid,
+            tx,
+            timeout,
+            max_output,
+        }
+    }
+}
+
+/// Run the background lifecycle of a registered command: stream stdout/stderr
+/// into the live channel and the bounded capture, wait for the child (no
+/// timeout when `timeout` is `None`), publish the full-output snapshot and the
+/// exit code.
+///
+/// Shared by `async_mode` runs and by sync runs converted to the background
+/// after their timeout elapsed (A1).
+fn spawn_monitored_lifecycle(monitored: MonitoredCommand) {
+    let MonitoredCommand {
+        command_id,
+        mut child,
+        stdout,
+        stderr,
+        pid,
+        tx,
+        timeout,
+        max_output,
+    } = monitored;
+
+    tokio::spawn(async move {
+        // Spawn streaming readers: bounded capture (spill-to-disk) plus
+        // line-by-line emission for the live channel and history.
+        let tx_stdout = tx.clone();
+        let tx_stderr = tx.clone();
+        let cid_stdout = command_id.clone();
+        let cid_stderr = command_id.clone();
+        let capture_enabled = max_output > 0;
+        let stdout_task = tokio::spawn(async move {
+            let capture = StreamCapture::new(&cid_stdout, "stdout", capture_enabled);
+            match stdout {
+                Some(reader) => {
+                    pump_stream(reader, StreamType::Stdout, tx_stdout, cid_stdout, capture).await
+                }
+                None => capture,
+            }
+        });
+        let stderr_task = tokio::spawn(async move {
+            let capture = StreamCapture::new(&cid_stderr, "stderr", capture_enabled);
+            match stderr {
+                Some(reader) => {
+                    pump_stream(reader, StreamType::Stderr, tx_stderr, cid_stderr, capture).await
+                }
+                None => capture,
+            }
+        });
+
+        // Wait for child to exit (with or without a timeout).
+        //
+        // A `Some(cmd_timeout)` is the watchdog of `async_mode` (E-SYS-08): the
+        // process tree is killed when it elapses, but everything produced before
+        // the timeout is kept — the readers below still drain the pipes, and the
+        // timeout notice is emitted through `emit_output_line` so it lands in the
+        // Monitor history as well as on the live channel (it used to reach only
+        // live subscribers and vanish from `wait`/`stream` output).
+        let exit_code = match timeout {
+            Some(cmd_timeout) => {
+                match tokio::time::timeout(Duration::from_secs(cmd_timeout), child.wait()).await {
+                    Ok(Ok(status)) => status.code().unwrap_or(-1),
+                    Ok(Err(e)) => {
+                        emit_output_line(
+                            &StreamType::Stderr,
+                            format!("Process wait error: {}", e).as_bytes(),
+                            &tx,
+                            &command_id,
+                        )
+                        .await;
+                        -1
+                    }
+                    Err(_) => {
+                        // Timeout: kill the process tree
+                        if let Some(p) = pid {
+                            let _ = AsyncCommandManager::send_signal(p, "kill").await;
+                        } else {
+                            child.start_kill().ok();
+                        }
+                        emit_output_line(
+                            &StreamType::Stderr,
+                            format!(
+                                "Command timed out after {} seconds: the timeout watchdog killed the process tree. Output produced before the timeout is preserved; use disable_timeout=true to run without a timeout.",
+                                cmd_timeout
+                            )
+                            .as_bytes(),
+                            &tx,
+                            &command_id,
+                        )
+                        .await;
+                        // Reap the child; the exit status itself is meaningless
+                        // after a forced kill, so the terminal state is reported
+                        // through the timeout sentinel instead (Monitor maps it
+                        // to "timed out (killed by the timeout watchdog)").
+                        let _ = child.wait().await;
+                        TIMEOUT_EXIT_SENTINEL
+                    }
+                }
+            }
+            None => match child.wait().await {
+                Ok(status) => status.code().unwrap_or(-1),
+                Err(e) => {
+                    emit_output_line(
+                        &StreamType::Stderr,
+                        format!("Process wait error: {}", e).as_bytes(),
+                        &tx,
+                        &command_id,
+                    )
+                    .await;
+                    -1
+                }
+            },
+        };
+
+        // Wait for the reader tasks to drain the pipes. A JoinError only
+        // happens on panic/abort; drop that capture (and its spool file)
+        // and report the command result without a snapshot.
+        match tokio::join!(stdout_task, stderr_task) {
+            (Ok(stdout_capture), Ok(stderr_capture)) => {
+                save_async_full_output(&command_id, stdout_capture, stderr_capture, max_output)
+                    .await;
+            }
+            (stdout, stderr) => {
+                if let Ok(capture) = stdout {
+                    capture.discard().await;
+                }
+                if let Ok(capture) = stderr {
+                    capture.discard().await;
+                }
+            }
+        }
+
+        // Update monitor state (first-writer-wins to avoid races with monitor::signal)
+        let mut manager = GLOBAL_ASYNC_COMMANDS.lock().await;
+        manager.try_set_exit_code(&command_id, exit_code);
+
+        // Cleanup: drop tx to allow channel to close gracefully
+        drop(tx);
+    });
 }
 
 /// Save a full-output snapshot when the output exceeded `max_output` and
@@ -447,6 +656,33 @@ fn is_system_shell_path(path: &Path) -> bool {
     }
 }
 
+/// Shell names accepted by the `shell` parameter on this platform (the
+/// documented value domain; `shell_arg`/`shell_path` override `shell`).
+fn supported_shell_names() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["cmd", "powershell", "pwsh"]
+    }
+    #[cfg(not(windows))]
+    {
+        &["sh", "bash", "zsh"]
+    }
+}
+
+/// Build the E-SYS-05 spawn error: always name the executable, and for a missing
+/// program point at the shell selection so "program not found" is actionable.
+fn spawn_error(program: &str, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "Failed to spawn command: program not found: '{}'. Check that the shell is installed and available on PATH (supported shell values on this platform: {}).",
+            program,
+            supported_shell_names().join(", ")
+        )
+    } else {
+        format!("Failed to spawn command '{}': {}", program, error)
+    }
+}
+
 /// Determine shell executable and argument based on platform and user request.
 /// Priority: shell_arg > shell_path (with inference) > shell shortcut > default
 fn resolve_shell(
@@ -546,23 +782,40 @@ fn resolve_shell(
         return Ok((path_str.to_string(), arg));
     }
 
-    // Fall back to shell shortcut name
+    // Fall back to shell shortcut name. E-SYS-03: an unknown name must error
+    // instead of silently falling back to the platform default shell — a typo
+    // (`zsh` on Windows, `definitely-not-a-shell`) would otherwise run the
+    // command in a different interpreter than the caller asked for.
+    let shell_token = match shell {
+        Some(raw) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if !supported_shell_names().contains(&normalized.as_str()) {
+                return Err(format!(
+                    "Invalid shell '{}'. Supported values on this platform: {}. Omit 'shell' to use the platform default; 'shell_path' overrides 'shell' for a custom executable.",
+                    raw,
+                    supported_shell_names().join(", ")
+                ));
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+
     #[cfg(windows)]
     {
-        let result = match shell {
+        let result = match shell_token.as_deref() {
             Some("powershell") => ("powershell.exe".to_string(), "-Command".to_string()),
             Some("pwsh") => ("pwsh.exe".to_string(), "-Command".to_string()),
-            Some("cmd") => ("cmd".to_string(), "/C".to_string()),
             _ => ("cmd".to_string(), "/C".to_string()),
         };
         Ok(result)
     }
     #[cfg(not(windows))]
     {
-        let result = match shell {
+        let result = match shell_token.as_deref() {
             Some("bash") => ("bash".to_string(), "-c".to_string()),
             Some("zsh") => ("zsh".to_string(), "-c".to_string()),
-            Some("sh") | _ => ("sh".to_string(), "-c".to_string()),
+            _ => ("sh".to_string(), "-c".to_string()),
         };
         Ok(result)
     }
@@ -965,7 +1218,7 @@ pub async fn execute_command(
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Failed to spawn command: {}", e))?;
+            .map_err(|e| spawn_error(&shell_exec, &e))?;
 
         let pid = child.id();
 
@@ -979,118 +1232,55 @@ pub async fn execute_command(
             }
         }
 
-        // Register in global manager
-        let reg_err = {
+        // Register in global manager (the manager returns the id actually
+        // stored, which may carry a collision suffix).
+        let persistent = params.disable_timeout.unwrap_or(false);
+        let command_id = {
             let mut manager = GLOBAL_ASYNC_COMMANDS.lock().await;
-            manager.register(command_id.clone(), pid, tx.clone()).err()
-        };
-        if let Some(e) = reg_err {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(e);
-        }
-
-        let cid = command_id.clone();
-        let cmd_timeout = timeout_secs;
-
-        tokio::spawn(async move {
-            // Take stdout/stderr readers
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-
-            // Spawn streaming readers: bounded capture (spill-to-disk) plus
-            // line-by-line emission for the live channel and history.
-            let tx_stdout = tx.clone();
-            let tx_stderr = tx.clone();
-            let cid_stdout = cid.clone();
-            let cid_stderr = cid.clone();
-            let capture_enabled = max_output > 0;
-            let stdout_task = tokio::spawn(async move {
-                let capture = StreamCapture::new(&cid_stdout, "stdout", capture_enabled);
-                match stdout {
-                    Some(reader) => {
-                        pump_stream(reader, StreamType::Stdout, tx_stdout, cid_stdout, capture)
-                            .await
-                    }
-                    None => capture,
-                }
-            });
-            let stderr_task = tokio::spawn(async move {
-                let capture = StreamCapture::new(&cid_stderr, "stderr", capture_enabled);
-                match stderr {
-                    Some(reader) => {
-                        pump_stream(reader, StreamType::Stderr, tx_stderr, cid_stderr, capture)
-                            .await
-                    }
-                    None => capture,
-                }
-            });
-
-            // Wait for child to exit with timeout
-            let exit_code =
-                match tokio::time::timeout(Duration::from_secs(cmd_timeout), child.wait()).await {
-                    Ok(Ok(status)) => status.code().unwrap_or(-1),
-                    Ok(Err(e)) => {
-                        let _ = tx.send(OutputLine {
-                            stream: StreamType::Stderr,
-                            line: format!("Process wait error: {}", e),
-                        });
-                        -1
-                    }
-                    Err(_) => {
-                        // Timeout: kill the process tree
-                        if let Some(p) = pid {
-                            let _ = AsyncCommandManager::send_signal(p, "kill").await;
-                        } else {
-                            child.start_kill().ok();
-                        }
-                        let _ = tx.send(OutputLine {
-                            stream: StreamType::Stderr,
-                            line: format!("Command timed out after {} seconds", cmd_timeout),
-                        });
-                        match child.wait().await {
-                            Ok(s) => s.code().unwrap_or(-1),
-                            Err(_) => -1,
-                        }
-                    }
-                };
-
-            // Wait for the reader tasks to drain the pipes. A JoinError only
-            // happens on panic/abort; drop that capture (and its spool file)
-            // and report the command result without a snapshot.
-            match tokio::join!(stdout_task, stderr_task) {
-                (Ok(stdout_capture), Ok(stderr_capture)) => {
-                    save_async_full_output(&cid, stdout_capture, stderr_capture, max_output).await;
-                }
-                (stdout, stderr) => {
-                    if let Ok(capture) = stdout {
-                        capture.discard().await;
-                    }
-                    if let Ok(capture) = stderr {
-                        capture.discard().await;
-                    }
+            match manager.register(
+                command_id,
+                pid,
+                tx.clone(),
+                params.description.clone(),
+                persistent,
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(e);
                 }
             }
+        };
 
-            // Update monitor state (first-writer-wins to avoid races with monitor::signal)
-            let mut manager = GLOBAL_ASYNC_COMMANDS.lock().await;
-            manager.try_set_exit_code(&cid, exit_code);
-
-            // Cleanup: drop tx to allow channel to close gracefully
-            drop(tx);
-        });
+        // `disable_timeout` removes the process timeout entirely; otherwise the
+        // async branch keeps its historical timeout-and-kill behavior.
+        let monitor_timeout = if persistent { None } else { Some(timeout_secs) };
+        spawn_monitored_lifecycle(MonitoredCommand::take_pipes(
+            command_id.clone(),
+            child,
+            pid,
+            tx,
+            monitor_timeout,
+            max_output,
+        ));
 
         info!(
-            "[AUDIT] Command started in async mode: id={}, pid={:?}, cwd={}, resolved_cwd={}, command={}",
+            "[AUDIT] Command started in async mode: id={}, pid={:?}, cwd={}, resolved_cwd={}, command={}, persistent={}",
             command_id,
             pid,
             effective_cwd,
             resolved_cwd.display(),
-            command
+            command,
+            persistent
         );
 
         return Ok(CallToolResult::success(vec![
-            rmcp::model::ContentBlock::text(async_start_message(&command_id, pid)),
+            rmcp::model::ContentBlock::text(async_start_message(
+                &command_id,
+                pid,
+                params.description.as_deref(),
+            )),
         ]));
     }
 
@@ -1127,6 +1317,9 @@ pub async fn execute_command(
         }
     }
 
+    // A1: a timeout no longer kills the process. The child is handed back and
+    // converted into a Monitor-tracked background command instead, so long
+    // tasks survive their `timeout` window.
     let output = match crate::utils::async_command::CommandRunner::run_with_timeout(
         &mut cmd,
         timeout_secs,
@@ -1134,16 +1327,67 @@ pub async fn execute_command(
     )
     .await
     {
-        Ok(o) => o,
-        Err(e) => {
-            if e.contains("timed out") {
-                warn!(
-                    "[AUDIT] Command timed out: timeout={}, cwd={}, command={}",
-                    timeout_secs, effective_cwd, command
-                );
-            }
-            return Err(append_timeout_tip(e));
+        Ok(crate::utils::async_command::SyncWait::Finished(output)) => output,
+        Ok(crate::utils::async_command::SyncWait::TimedOut(pending)) => {
+            let (tx, _rx) = broadcast::channel(64);
+            // A converted command is no longer bound by any timeout and must
+            // stay observable while it runs, so it is registered persistent.
+            // `register` returns the id actually stored (collision-proof).
+            let command_id = {
+                let mut manager = GLOBAL_ASYNC_COMMANDS.lock().await;
+                match manager.register(
+                    next_command_id(),
+                    pending.pid,
+                    tx.clone(),
+                    params.description.clone(),
+                    true,
+                ) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        // No monitor slot available: kill the process rather than
+                        // leaving an untracked child behind.
+                        if let Some(p) = pending.pid {
+                            let _ = AsyncCommandManager::send_signal(p, "kill").await;
+                        } else {
+                            let mut child = pending.child;
+                            let _ = child.start_kill();
+                        }
+                        warn!(
+                            "[AUDIT] Command timed out and could not be converted to a background command: cwd={}, command={}, error={}",
+                            effective_cwd, command, e
+                        );
+                        return Err(format!(
+                            "Command timed out after {} seconds and could not be converted to a background command: {}",
+                            timeout_secs, e
+                        ));
+                    }
+                }
+            };
+            let pid = pending.pid;
+            spawn_monitored_lifecycle(MonitoredCommand {
+                command_id: command_id.clone(),
+                child: pending.child,
+                stdout: pending.stdout,
+                stderr: pending.stderr,
+                pid,
+                tx,
+                timeout: None,
+                max_output,
+            });
+            warn!(
+                "[AUDIT] Command timed out and was converted to a background command: id={}, pid={:?}, timeout={}, cwd={}, command={}",
+                command_id, pid, timeout_secs, effective_cwd, command
+            );
+            return Ok(CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text(converted_to_background_message(
+                    &command_id,
+                    pid,
+                    timeout_secs,
+                    params.description.as_deref(),
+                )),
+            ]));
         }
+        Err(e) => return Err(e),
     };
 
     let stdout_full = decode_console_text(&output.stdout);
@@ -1223,22 +1467,33 @@ mod tests {
 
     #[test]
     fn test_async_start_message_contains_pid_and_next_step() {
-        let msg = async_start_message("cmd_42", Some(1234));
+        let msg = async_start_message("cmd_42", Some(1234), None);
         assert!(msg.contains("command_id: cmd_42"));
         assert!(msg.contains("pid: 1234"));
         assert!(msg.contains("next_step:"));
         assert!(msg.contains("poll Monitor"));
         assert!(msg.contains("prefer doing other work first"));
-        assert!(async_start_message("cmd_42", None).contains("pid: unknown"));
-    }
+        assert!(async_start_message("cmd_42", None, None).contains("pid: unknown"));
 
-    #[test]
-    fn test_timeout_error_appends_async_tip() {
-        let tipped = append_timeout_tip("Command timed out after 30 seconds".to_string());
-        assert!(tipped.starts_with("Command timed out after 30 seconds"));
-        assert!(tipped.contains(TIMEOUT_TIP));
-        let other = append_timeout_tip("Failed to spawn command: boom".to_string());
-        assert!(!other.contains("Tip:"));
+        // B2: the optional description line is appended, never invented.
+        let described = async_start_message("cmd_42", Some(1234), Some("build watcher"));
+        assert!(
+            described.ends_with("\ndescription: build watcher"),
+            "{described}"
+        );
+        assert!(!msg.contains("description:"), "{msg}");
+
+        // A1 conversion notice keeps the async three-line contract intact.
+        let converted = converted_to_background_message("cmd_7", Some(9), 30, Some("long task"));
+        assert!(
+            converted.contains("exceeded the 30s timeout"),
+            "{converted}"
+        );
+        assert!(converted.contains("command_id: cmd_7"), "{converted}");
+        assert!(
+            converted.contains("\ndescription: long task"),
+            "{converted}"
+        );
     }
 
     #[test]
@@ -1306,6 +1561,8 @@ mod tests {
             stdin: None,
             max_output_chars: Some(50),
             async_mode: None,
+            description: None,
+            disable_timeout: None,
         });
         let result = execute_command(params, temp_dir.path(), state, context)
             .await
@@ -1383,6 +1640,8 @@ mod tests {
             stdin: None,
             max_output_chars: Some(max_output_chars),
             async_mode: Some(async_mode),
+            description: None,
+            disable_timeout: None,
         });
         execute_command(params, temp_dir.path(), state, context).await
     }
@@ -1423,6 +1682,296 @@ mod tests {
                 command_id
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Run `params` through the tool against a fresh temp working directory.
+    async fn run_execute_command_params(
+        temp_dir: &tempfile::TempDir,
+        params: ExecuteCommandParams,
+    ) -> Result<CallToolResult, String> {
+        let mut config = AppConfig::create_test_config();
+        config.working_dir = temp_dir.path().to_path_buf();
+        let state = ServerState::new(config.clone());
+        let handler = crate::mcp::handler::McpHandler::new(state.clone(), &config);
+        let (server_transport, _client_transport) = tokio::io::duplex(4096);
+        let running = rmcp::service::serve_directly(handler, server_transport, None);
+        let context = RequestContext::new(
+            rmcp::model::NumberOrString::Number(1),
+            running.peer().clone(),
+        );
+        execute_command(Parameters(params), temp_dir.path(), state, context).await
+    }
+
+    /// Sync params for `command` with the given timeout.
+    fn sync_params(command: &str, timeout: u64) -> ExecuteCommandParams {
+        ExecuteCommandParams {
+            command: command.to_string(),
+            cwd: None,
+            timeout: Some(timeout),
+            env: None,
+            shell: None,
+            shell_path: None,
+            shell_arg: None,
+            working_dir: None,
+            stdin: None,
+            max_output_chars: Some(50000),
+            async_mode: None,
+            description: None,
+            disable_timeout: None,
+        }
+    }
+
+    /// S4: the sync non-timeout path is byte-for-byte unchanged.
+    #[tokio::test]
+    async fn test_sync_path_unchanged_without_timeout() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        #[cfg(windows)]
+        let ok_command = "echo sync_ok";
+        #[cfg(not(windows))]
+        let ok_command = "echo sync_ok";
+
+        let result = run_execute_command_params(&temp_dir, sync_params(ok_command, 15))
+            .await
+            .expect("sync command runs");
+        assert!(!result.is_error.unwrap_or(false), "sync success result");
+        // Byte-for-byte contract: exit line, blank line, STDOUT section, no footer.
+        #[cfg(windows)]
+        let expected_ok = "Exit code: 0\n\nSTDOUT:\nsync_ok\r\n";
+        #[cfg(not(windows))]
+        let expected_ok = "Exit code: 0\n\nSTDOUT:\nsync_ok\n";
+        assert_eq!(result_text(&result), expected_ok);
+
+        // A failing command keeps the error result and the same section layout.
+        #[cfg(windows)]
+        let fail_command = "echo before_fail& exit /b 3";
+        #[cfg(not(windows))]
+        let fail_command = "echo before_fail; exit 3";
+        let result = run_execute_command_params(&temp_dir, sync_params(fail_command, 15))
+            .await
+            .expect("sync failing command still returns a result");
+        assert!(
+            result.is_error.unwrap_or(false),
+            "non-zero exit is an error"
+        );
+        #[cfg(windows)]
+        let expected_fail = "Exit code: 3\n\nSTDOUT:\nbefore_fail\r\n";
+        #[cfg(not(windows))]
+        let expected_fail = "Exit code: 3\n\nSTDOUT:\nbefore_fail\n";
+        assert_eq!(result_text(&result), expected_fail);
+    }
+
+    /// S1 + S2: a sync timeout no longer kills the process — it is handed to
+    /// the Monitor machinery, keeps running, and its pre-timeout output is not
+    /// lost. This is the A1 conversion contract.
+    #[tokio::test]
+    async fn test_sync_timeout_converts_to_background_command() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        #[cfg(windows)]
+        let command = "echo before_timeout & ping -n 3 127.0.0.1 > nul & exit /b 7";
+        #[cfg(not(windows))]
+        let command = "echo before_timeout; sleep 2; exit 7";
+
+        let result = run_execute_command_params(&temp_dir, sync_params(command, 1))
+            .await
+            .expect("converted run returns a start response");
+        let text = result_text(&result);
+        assert!(
+            text.contains("exceeded the 1s timeout and was converted to a background command"),
+            "got: {text}"
+        );
+        let command_id = async_command_id(&text);
+
+        // S1: the process is still alive right after the conversion.
+        {
+            let manager = GLOBAL_ASYNC_COMMANDS.lock().await;
+            let state = manager.get(&command_id).expect("registered state");
+            assert!(
+                state.exit_code.is_none(),
+                "converted process must still be running"
+            );
+            assert!(state.persistent, "converted command is persistent");
+        }
+
+        // S2: output produced before the timeout survives into the monitor.
+        let stream = monitor(Parameters(MonitorParams {
+            command_id: command_id.clone(),
+            operation: Some("stream".to_string()),
+            timeout: Some(1),
+            signal: None,
+            max_lines: None,
+        }))
+        .await
+        .expect("monitor stream");
+        assert!(
+            result_text(&stream).contains("before_timeout"),
+            "pre-timeout output must not be lost: {}",
+            result_text(&stream)
+        );
+
+        // S1: Monitor observes the real final exit code (no kill happened).
+        assert_eq!(wait_for_async_exit(&command_id).await, 7);
+
+        let wait = monitor(Parameters(MonitorParams {
+            command_id: command_id.clone(),
+            operation: Some("wait".to_string()),
+            timeout: Some(5),
+            signal: None,
+            max_lines: None,
+        }))
+        .await
+        .expect("monitor wait");
+        assert!(
+            result_text(&wait).contains("exit code: 7"),
+            "got: {}",
+            result_text(&wait)
+        );
+    }
+
+    /// E-SYS-08: in async mode the `timeout` is a watchdog — it kills the
+    /// process tree, but the output produced before the timeout and an explicit
+    /// "timed out" terminal state must both survive (the report saw
+    /// `exit code: 1` and no output at all).
+    #[tokio::test]
+    async fn esys08_async_timeout_watchdog_preserves_output_and_state() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        #[cfg(windows)]
+        let command = "echo before-timeout & ping -n 20 127.0.0.1 > nul & echo after-timeout";
+        #[cfg(not(windows))]
+        let command = "echo before-timeout; sleep 20; echo after-timeout";
+
+        let mut params = sync_params(command, 1);
+        params.async_mode = Some(true);
+        let result = run_execute_command_params(&temp_dir, params)
+            .await
+            .expect("async start");
+        let command_id = async_command_id(&result_text(&result));
+
+        // Wait for the watchdog to fire and the state to settle.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(19);
+        loop {
+            let exit = {
+                let mgr = GLOBAL_ASYNC_COMMANDS.lock().await;
+                mgr.get(&command_id).and_then(|state| state.exit_code)
+            };
+            if let Some(code) = exit {
+                assert_eq!(
+                    code, TIMEOUT_EXIT_SENTINEL,
+                    "the timeout must be reported through the sentinel, not a bare exit code"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the async timeout watchdog never fired"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let wait = monitor(Parameters(MonitorParams {
+            command_id: command_id.clone(),
+            operation: Some("wait".to_string()),
+            timeout: Some(5),
+            signal: None,
+            max_lines: None,
+        }))
+        .await
+        .expect("monitor wait");
+        let text = result_text(&wait);
+        assert!(
+            text.contains("timed out (killed by the timeout watchdog)"),
+            "got: {text}"
+        );
+        // Output produced before the timeout is preserved...
+        assert!(text.contains("before-timeout"), "got: {text}");
+        // ...and the reason is visible in the buffered history as well.
+        assert!(
+            text.contains("Command timed out after 1 seconds"),
+            "got: {text}"
+        );
+        // The post-timeout line never happened.
+        assert!(!text.contains("after-timeout"), "got: {text}");
+    }
+
+    /// B2: the description is echoed by the async start response and by Monitor.
+    #[tokio::test]
+    async fn test_bash_description_echoed_by_async_and_monitor() {        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let mut params = sync_params("echo described", 15);
+        params.async_mode = Some(true);
+        params.description = Some("build watcher".to_string());
+
+        let result = run_execute_command_params(&temp_dir, params)
+            .await
+            .expect("async start");
+        let text = result_text(&result);
+        assert!(text.ends_with("\ndescription: build watcher"), "{text}");
+        let command_id = async_command_id(&text);
+        assert_eq!(wait_for_async_exit(&command_id).await, 0);
+
+        let wait = monitor(Parameters(MonitorParams {
+            command_id: command_id.clone(),
+            operation: Some("wait".to_string()),
+            timeout: Some(5),
+            signal: None,
+            max_lines: None,
+        }))
+        .await
+        .expect("monitor wait");
+        let text = result_text(&wait);
+        assert!(
+            text.starts_with("description: build watcher\n"),
+            "got: {text}"
+        );
+    }
+
+    /// B3: `disable_timeout` removes the process timeout and keeps the state
+    /// out of idle cleanup while the command runs.
+    #[tokio::test]
+    async fn test_bash_disable_timeout_skips_timeout_and_cleanup() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        #[cfg(windows)]
+        let command = "echo patient & ping -n 4 127.0.0.1 > nul & exit /b 0";
+        #[cfg(not(windows))]
+        let command = "echo patient; sleep 3; exit 0";
+
+        let mut params = sync_params(command, 1);
+        params.async_mode = Some(true);
+        params.disable_timeout = Some(true);
+
+        let result = run_execute_command_params(&temp_dir, params)
+            .await
+            .expect("async start");
+        let command_id = async_command_id(&result_text(&result));
+
+        // The 1s timeout must not fire; the state survives an aggressive
+        // cleanup pass while the process is still running.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        {
+            let mut manager = GLOBAL_ASYNC_COMMANDS.lock().await;
+            assert!(
+                manager.get(&command_id).is_some(),
+                "running command must still be registered"
+            );
+            assert!(
+                manager.get(&command_id).expect("state").exit_code.is_none(),
+                "disable_timeout must not kill the process at the timeout"
+            );
+            manager.cleanup_expired(0);
+            assert!(
+                manager.get(&command_id).is_some(),
+                "a running persistent command is exempt from cleanup"
+            );
+        }
+
+        assert_eq!(wait_for_async_exit(&command_id).await, 0);
+        // After completion the state ages out normally (bounded memory).
+        {
+            let mut manager = GLOBAL_ASYNC_COMMANDS.lock().await;
+            manager.cleanup_expired(0);
+            assert!(
+                manager.get(&command_id).is_none(),
+                "a finished command is collected again"
+            );
         }
     }
 
@@ -1716,6 +2265,8 @@ mod tests {
             stdin: None,
             max_output_chars: Some(50),
             async_mode: None,
+            description: None,
+            disable_timeout: None,
         });
         execute_command(params, temp_dir.path(), state, context).await
     }
@@ -1994,6 +2545,75 @@ mod tests {
         }
     }
 
+    /// E-SYS-03: an unknown `shell` name must be rejected explicitly instead of
+    /// silently falling back to the platform default shell; the documented names
+    /// stay accepted (case-insensitively) and `shell_path`/`shell_arg` still
+    /// override `shell`.
+    #[test]
+    fn esys03_invalid_shell_name_is_rejected() {
+        // Names from the other platform are invalid here — that is exactly the
+        // typo class that used to run in the wrong interpreter.
+        let mut bogus: Vec<&str> = if cfg!(windows) {
+            vec!["zsh", "bash", "sh"]
+        } else {
+            vec!["cmd", "powershell", "pwsh"]
+        };
+        bogus.extend(["definitely-not-a-shell", "cmd.exe", "C:\\Windows\\cmd.exe"]);
+        for name in bogus {
+            let err = resolve_shell(Some(name), None, None, None).unwrap_err();
+            assert!(err.contains("Invalid shell"), "{} -> {}", name, err);
+            assert!(err.contains(name), "{} -> {}", name, err);
+            for supported in supported_shell_names() {
+                assert!(
+                    err.contains(supported),
+                    "supported value '{}' missing from: {}",
+                    supported,
+                    err
+                );
+            }
+        }
+
+        for name in supported_shell_names() {
+            // Case-insensitive and whitespace-tolerant.
+            let upper = name.to_ascii_uppercase();
+            assert!(
+                resolve_shell(Some(&upper), None, None, None).is_ok(),
+                "uppercase '{}' must resolve",
+                upper
+            );
+            assert!(
+                resolve_shell(Some(&format!(" {} ", name)), None, None, None).is_ok(),
+                "padded '{}' must resolve",
+                name
+            );
+        }
+
+        // shell_path / shell_arg take precedence and are unaffected by the
+        // (ignored) shell value: the override keeps its documented behavior.
+        assert_eq!(
+            resolve_shell(None, None, Some("/C"), None).unwrap(),
+            ("cmd".to_string(), "/C".to_string())
+        );
+    }
+
+    /// E-SYS-05: a spawn failure names the missing executable and points at PATH
+    /// (the report showed a bare "program not found" with no mention of `pwsh`).
+    #[test]
+    fn esys05_spawn_error_names_program_and_hints_path() {
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "program not found");
+        let message = spawn_error("pwsh.exe", &not_found);
+        assert!(message.contains("pwsh.exe"), "{}", message);
+        assert!(message.contains("PATH"), "{}", message);
+        for name in supported_shell_names() {
+            assert!(message.contains(name), "{}", message);
+        }
+
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+        let message = spawn_error("powershell.exe", &denied);
+        assert!(message.contains("powershell.exe"), "{}", message);
+        assert!(message.contains("access denied"), "{}", message);
+    }
+
     #[test]
     fn test_split_shell_tokens() {
         assert_eq!(split_shell_tokens("sh evil.sh"), vec!["sh", "evil.sh"]);
@@ -2110,6 +2730,8 @@ mod tests {
             stdin: None,
             max_output_chars: Some(5000),
             async_mode: None,
+            description: None,
+            disable_timeout: None,
         });
         execute_command(params, temp_dir.path(), state, context).await
     }

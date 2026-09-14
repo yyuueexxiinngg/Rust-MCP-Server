@@ -13,7 +13,7 @@ Rust MCP Server 实现了多层安全机制，在为 AI 助手提供强大功能
 │  第1层：工作目录限制                                          │
 │  └── 所有文件操作限制在配置目录内                               │
 ├─────────────────────────────────────────────────────────────┤
-│  第2层：危险命令黑名单（20种模式）                              │
+│  第2层：危险命令黑名单（22种模式）                              │
 │  └── 阻止 rm、format、dd、fork 炸弹等                         │
 ├─────────────────────────────────────────────────────────────┤
 │  第3层：脚本执行启发检测                                       │
@@ -38,7 +38,7 @@ Rust MCP Server 实现了多层安全机制，在为 AI 助手提供强大功能
 │  └── mutating WebUI 端点可选 `Authorization: Bearer <token>` │
 ├─────────────────────────────────────────────────────────────┤
 │  第10层：CORS 限制                                            │
-│  └── 来源限制为 localhost / 127.0.0.1 / ::1                   │
+│  └── 来源限制为 localhost / 127.0.0.1 / ::1 + null            │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -46,7 +46,7 @@ Rust MCP Server 实现了多层安全机制，在为 AI 助手提供强大功能
 
 ### 1. 工作目录限制
 
-写操作工具（Write、Edit、Office create/edit、FileOps、Bash、ExecutePython、Archive、Diff、NotebookEdit，以及 `Git` 的写/网络操作）被限制在可配置的工作目录内，防止未授权修改敏感系统文件。只读工具（Glob、Read、Office read、Grep、FileStat、NoteStorage）与 `Git` 的读操作可以访问文件系统中的任意路径。
+写操作工具（Write、Edit、Office create/edit、FileOps、Bash、ExecutePython、Archive、Diff、NotebookEdit，以及 `Git` 的写/网络操作）被限制在可配置的工作目录内，防止未授权修改敏感系统文件。只读工具（Glob、Read、Office read、Grep、NoteStorage）与 `Git` 的读操作可以访问文件系统中的任意路径。PDF 编辑在内存中解密加密输入，产物永不加密（见第 15 节）。
 
 **`Git` 安全说明**：读操作不受工作目录限制（与其他只读工具一致）。写与网络操作**默认关闭**，由 `git_allow_write` / `git_allow_network` 门控；开启后写路径（`repo_path`、`paths` 以及由它们发现到的仓库根）必须落在工作目录内，且 checkout/merge/reset-hard 拒绝穿过「已存在且解析到工作树之外」的目录符号链接/联接（含 Windows reparse point）。网络远端仅 https 或本地路径，先过 Web 工具同款 SSRF 校验，再按可选的 `git_allowed_hosts` 白名单过滤；凭据绝不回显、绝不落盘。详见第 14 节。
 
@@ -85,7 +85,7 @@ fn validate_path(path: &Path, working_dir: &Path) -> bool {
 
 ### 2. 危险命令黑名单
 
-`Bash` 工具默认阻止 20 种危险命令模式。
+`Bash` 工具默认阻止 22 种危险命令模式。
 
 **被阻止的命令：**
 
@@ -111,6 +111,8 @@ fn validate_path(path: &Path, working_dir: &Path) -> bool {
 | 18 | powercfg | `powercfg /` | Windows | 电源设置 |
 | 19 | bcdedit | `bcdedit /` | Windows | 启动配置 |
 | 20 | wevtutil | `wevtutil cl` | Windows | 事件日志清除 |
+| 21 | PowerShell Remove-Item | `powershell … Remove-Item` + `-Recurse`/`-Force` | Windows | 递归/强制删除（与 `rm -rf` 等价） |
+| 22 | PowerShell 磁盘破坏 | `powershell … Format-Volume`/`Clear-Disk`/`Initialize-Disk`/`diskpart` | Windows | 卷/磁盘销毁 |
 
 **允许特定命令：**
 ```bash
@@ -120,7 +122,7 @@ fn validate_path(path: &Path, working_dir: &Path) -> bool {
 
 ### 3. 命令审查模型（黑名单 + 脚本启发）
 
-Bash 命令审查采用两条启发式防线——**危险命令黑名单（20 模式）**与**脚本执行启发链**——命中时由**两步确认**机制（见第 4 节）兜底。经用户批准的决策（对齐命令注入防线弱化），命令注入模式检测链已移除：shell 运算符、命令替换与重定向等元字符不再触发确认，含这些符号的命令普遍直接执行。
+Bash 命令审查采用两条启发式防线——**危险命令黑名单（22 模式）**与**脚本执行启发链**——命中时由**两步确认**机制（见第 4 节）兜底。经用户批准的决策（对齐命令注入防线弱化），命令注入模式检测链已移除：shell 运算符、命令替换与重定向等元字符不再触发确认，含这些符号的命令普遍直接执行。
 
 **直接执行（无确认）：**
 
@@ -138,7 +140,7 @@ echo $(whoami)
 
 **仍触发两步确认：**
 
-1. 危险命令黑名单 20 模式——命令起始位匹配黑名单前缀（如 `rm -rf /`、`eval $(whoami)`）或命中纯子串模式（如 fork 炸弹）
+1. 危险命令黑名单 22 模式——命令起始位匹配黑名单前缀（如 `rm -rf /`、`eval $(whoami)`）或命中纯子串模式（如 fork 炸弹）
 2. 脚本执行启发链——解释器/脚本文件包装（`sh evil.sh`、`cmd /C evil.bat`、`source file`、`. file`、反引号开头命令）与规避形态（裸 TAB、宽 Unicode 空白、`$IFS`）
 
 **已知边界（如实声明）：** 黑名单大多按命令**起始前缀**锚定匹配（少数纯子串模式如 fork 炸弹不受起始位置限制）。命令串中**非首位**的危险原语——如 `echo ok; rm -rf /`、`cat a | rm -rf /`、`echo $(rm -rf /)`——不会被黑名单拦截，注入确认兜底也已随检测链移除；该暴露为用户批准的设计取舍。缓解恒存：所有命令经 [AUDIT] 审计日志留痕；Bash 默认禁用（minimal 预设不启用、默认 `--disable-tools` 含 Bash）；WebUI 可随时启停工具；`--allow-dangerous-commands` 开启属管理员显式动作。
@@ -147,7 +149,7 @@ echo $(whoami)
 
 ### 4. 两步确认机制
 
-危险命令（黑名单 20 模式命中）与脚本执行模式（脚本启发链命中）需要通过 AI 助手进行明确的用户确认。
+危险命令（黑名单 22 模式命中）与脚本执行模式（脚本启发链命中）需要通过 AI 助手进行明确的用户确认。
 
 **流程：**
 ```
@@ -218,7 +220,7 @@ RUST_LOG=debug ./rust-mcp-server
 - **默认：** 30 秒
 - **最大：** 300 秒（5 分钟）
 - **配置：** 每个命令的超时参数
-- **行为：** 超时后终止子进程，而非仅断开等待
+- **行为：** **同步**命令超时后**不会**被杀，而是转换为由 `Monitor` 跟踪的后台命令（超时前已产生的输出保留，进程身份不变，`Monitor wait` 能取到真实退出码）。`async_mode=true` 时超时作用于后台命令；`disable_timeout=true`（仅 async）不施加进程超时且免于空闲清理
 
 ### 8. 输出与内容大小限制
 
@@ -229,25 +231,38 @@ RUST_LOG=debug ./rust-mcp-server
 - **媒体图片：** 单图 8MB 上限（超出返回可操作指引，不发送必然被客户端丢弃的图片块）；通用文件读取上限 100MB
 - **网页抓取：** 单响应 50MB 上限（WebFetch），超出拒绝
 - **网页正文抽取：** text 模式的 HTML 正文抽取设 8 MB 输入门；超过输入门跳过抽取并回退整页纯文本剥离（抽取失败同样回退）
-- **Python 代码：** 最大 10,000 字符
+- **Read 文本：** `max_chars` 默认 15,000，上限 500,000 字符（超出上限的请求会收敛并在状态行说明）
+- **Python 代码：** 最大 10,000 字符；`script_path` 文件上限 1 MiB 且必须是 `.py`
+- **PDF 字体/图片：** 显式 `font_file` 上限 64 MiB，PDF 创建引用的 markdown 图片上限 8 MiB（两者均先经元数据尺寸检查再读取）
 - **Shell 命令：** 最大 10,000 字符
 - **Markdown 行内解析器：** 最大递归深度 50，防止栈溢出 DoS 攻击
 
 ### 9. Python 沙箱
 
-`ExecutePython` 工具在 RustPython 解释器中运行用户代码，并启用沙箱隔离。
+`ExecutePython` 工具在 RustPython 解释器中以沙箱方式运行用户代码；文件系统访问可按服务器经 WebUI/API 切换。
 
-**沙箱特性：**
-- 禁用文件系统访问时，`builtins.open` 和 `_io.open` / `_io.FileIO` 被替换为阻塞存根
-- `os` 模块的文件系统函数（`listdir`、`mkdir`、`remove`、`rename`、`stat`、`walk` 等）在沙箱模式下被替换为阻塞存根
-- `subprocess` 和 `ctypes` 作为安全基线被阻止
-- 通过 WebUI 启用文件系统访问后，`open()` 和 `os` 文件系统函数被包装为仅限工作目录内路径
-- 符号链接通过 `os.path.realpath` 解析后再进行路径前缀校验，防止符号链接逃逸
-- 执行超时由 Rust watchdog 线程强制执行，超时后发送 `KeyboardInterrupt`
+**sandbox 模式（未开启文件系统访问，默认）：**
+- `builtins.open`、`_io.open`/`io.open`、`_io.FileIO` 与 `os`/`nt`/`posix` 的文件系统函数（`listdir`、`mkdir`、`remove`、`rename`、`stat`、`walk` 等）抛 `OSError`
+- `subprocess` 与 `ctypes` 作为安全基线被拦截
+- 元数据谓词 `os.path.{exists,isfile,isdir,lexists,islink,isjunction}` 与 `pathlib.Path.{exists,is_dir,is_file}` **返回 `False`**——与「不可访问」同答，因此不能作为存在性 oracle（上述读写类原语仍抛错）
 
-**重要声明：沙箱模式不限制网络访问**
-- 沙箱模式（`allow_fs_access = false`）仅限制文件系统访问，不限制网络访问。`socket`、`urllib`、`http.client`、`ftplib`、`ssl` 等标准库模块仍然可用。
-- ⚠️ **警告**：在不受信任的环境中执行 Python 代码时，即使关闭了文件系统访问，攻击者仍可能通过 `urllib.request.urlopen` 下载并执行远程代码。
+**开启文件系统访问后：**
+- 被包装的入口点限制在工作目录内；路径前缀校验前先用 `os.path.realpath` 解析符号链接
+- 相对路径以解释器工作目录为基准（`working_dir` 本身必须位于服务器工作目录内）；越界的元数据谓词返回 `False`（零信息泄露）
+- `os.chdir` 拒绝树外目标，且永不改变进程工作目录
+- `lexists`/`islink` 额外要求父目录也解析到树内（保留悬空链接语义）
+
+**预存在边界（0.6.0 未改）：** 开启文件系统访问时，`os.open` 与 `pathlib.Path.open` **未**被包装，传给它们的绝对路径仍可能越出工作目录。谓词已于 0.6.0 收紧（此前同时绕过包装层与沙箱拦截）；上述写类原语仍是已知且有文档记录的边界。
+
+**子进程不受审查：** 开启文件系统访问后，`subprocess`/`os.system` 可启动任意进程，这些进程**不**经过 Bash 的危险命令审查，其 cwd 与写入也不受本服务器限制。`env`/`os.environ` 为单次调用覆盖层：服务器进程环境永不被修改，`os.environ` 仅该次执行可见。
+
+**其他运行期事实：** `script_path` 为只读、经 canonicalize、必须是 ≤1 MiB 的 `.py` 文件，其所在目录会前插到 `sys.path`（因此可 import 同目录模块）；traceback 可能回显该文件的源码行。兼容 shim 套件（`MCP_PYTHON_NO_SHIM=1` 可关闭）只补 VM 缺口，不放宽拦截面。冻结的第三方库不改变拦截面；其非 `.py` 数据文件由二进制内嵌表提供（CA 包另会物化到进程私有临时路径，仅 Rust 侧 TLS 读取）。
+
+**执行超时** 由 Rust watchdog 强制：超时后本次调用返回错误，但底层执行线程不会被执行器强杀；重复超时可能累积线程（计数到 3 个卡死线程后拒绝新执行）。
+
+**重要：sandbox 模式不限制网络访问**
+- sandbox 模式（`allow_fs_access = false`）只限制文件系统访问，不限制网络。`socket`、`urllib`、`http.client`、`ftplib`、`ssl` 等标准库模块完全可用。
+- ⚠️ **警告**：在不受信任的环境中执行 Python 代码时，即便关闭文件系统访问，攻击者仍可通过 `urllib.request.urlopen` 下载并执行远程代码。
 
 **已知限制：超时不终止执行线程**
 - `ExecutePython` 工具在超时后仅返回错误响应，不会强制终止底层 RustPython 执行线程。重复执行超时代码可能导致线程和内存资源累积。建议在不受信任的环境中限制该工具的使用频率。
@@ -299,6 +314,8 @@ RUST_LOG=debug ./rust-mcp-server
 
 WebUI CORS 层限制为 `localhost`、`127.0.0.1` 和 `::1` 来源（`http` 和 `https`）。已完全移除 `AllowOrigin::any()` 回退，防止不受信任域名的跨源攻击。
 
+MCP 端点（`/mcp`）采用同样的显式列表，且永不输出 `*`：WebUI 端口、MCP 端口与两套 scheme 下的回环别名，外加浏览器对**不透明来源**（`file://` 页面、沙箱 iframe、`data:` 等）发送的字面量 `null` 来源。`--allowed-origins` / `MCP_ALLOWED_ORIGINS` / `config.json "allowed_origins"` 可扩展该名单，但只接受回环来源（`http(s)://localhost|127.0.0.1|[::1]`，端口任意）——其它条目一律忽略并告警。预检响应显式列出允许的请求头（`accept`、`authorization`、`content-type`、`mcp-protocol-version`、`mcp-session-id`），因为 `*` 不覆盖 `Authorization`。
+
 ### 14. Git 写/网络操作
 
 `Git` 读操作沿用读类工具规则（不受工作目录限制）。写与网络操作**需显式开启**：两者默认均关闭，未开启时每次调用都返回含三种开启方式的指引（`--git-allow-write` / `MCP_GIT_ALLOW_WRITE` / `config.json "git_allow_write"`，网络侧为 `--git-allow-network` / `MCP_GIT_ALLOW_NETWORK` / `"git_allow_network"`）。写与网络传输一律走内置 libgit2 引擎。
@@ -311,18 +328,26 @@ WebUI CORS 层限制为 `localhost`、`127.0.0.1` 和 `::1` 来源（`http` 和 
 
 **行为差异：** libgit2 不执行客户端 hooks、外部 diff/merge driver 与 LFS smudge/clean filter，因此引擎不会执行任何由仓库配置指定的命令（clone 一个 LFS 仓库得到指针文件）。内置引擎设置 `GIT_CONFIG_NOSYSTEM=1`，不读系统级 git 配置；该变量为进程级，此后经 `Bash` 启动的子进程会继承它，同样看不到系统级 git 配置。`merge`/`pull` 冲突保留 `MERGE_HEAD`，直到 `commit` 或 `merge sub_action=continue`（或 `sub_action=abort`）收尾；`stash pop` 冲突保留该 stash 条目。
 
+### 15. PDF 处理
+
+- **加密输入：** `read`（PDF）与全部 `pdf_*` 操作以及 PDF 的 `set_properties` 均可传 `password`。缺口令/错口令/不支持的加密方式给出明确状态（需口令／口令错误／不支持的 security handler／不支持的版本／加密字典畸形），而不是静默空输出。口令绝不在结果、preview 或日志中回显，也不落盘到 `config.json`。
+- **输出永不加密：** 编辑带密码的 PDF 会在内存中解密后重建产物，因此产出的 PDF 不含 `/Encrypt` 字典；操作 preview 会显式说明这一点。
+- **写前置：** 所有 PDF 编辑先断言结果非空、在内存中回读序列化字节，最后才原子写盘——校验失败时原文件逐字节不变（页面操作另保持页树 `/Count`、`/Parent` 一致）。
+- **字体与图片：** `pdf_insert_text` 嵌入子集字体（仅 TrueType/glyf 轮廓；CFF/OpenType 轮廓字体被明确拒绝并给出指引），缺字时响亮报错而不是写 `.notdef`。显式 `font_file` 必须位于工作目录内且上限 64 MiB；PDF 创建引用的 markdown 图片上限 8 MiB。
+- **进程级副作用：** 启动时服务器会一次性设置 `PDFRS_UNICODE_FONT_PATH`（操作者已设置则不覆盖），供 PDF 创建管线定位 CJK 字体。该变量会被随后启动的子进程（Bash/Python/Git）继承；它承载的是字体路径，不是秘密。
+- **披露面：** 加密 PDF 按操作逐个报错（Grep 的办公文档文本路径对它不披露信息、返回空文本，属已文档化边界）；PDF 页码/参数误用在任何写入前被拒绝。
+
 ## 工具分类
 
 ### 安全工具
-以下工具大多属于只读或非破坏性操作，使用相对安全。`minimal` 预设默认启用其中 8 个。只读文件工具不受工作目录限制：
+以下工具大多属于只读或非破坏性操作，使用相对安全。`minimal` 预设默认启用其中 7 个。只读文件工具不受工作目录限制：
 - `Glob` - 目录列表（不受工作目录限制）
 - `Read` - 文件读取（不受工作目录限制；媒体模式含 8MB 单图门与格式归一）
 - `Grep` - 文件内容搜索（不受工作目录限制）
 - `WebFetch` - URL 内容抓取（具备 SSRF 防护；重定向手动逐跳跟随，每跳全量重校验并重新 pinning）
-- `FileStat` - 文件/目录元数据及路径存在性检查（不受工作目录限制）
 - `Git` - Git 仓库操作：读操作不受限（与其他只读工具一致）；写与网络操作需显式开启（`git_allow_write`/`git_allow_network`，默认均 false）、限制在工作目录内，详见第 14 节
 - `SystemInfo` - 全面系统信息（操作系统、CPU、内存、磁盘、网络接口、温度）；在低于 Windows 10 的旧版本系统上会自动跳过磁盘、网络和温度数据
-- `ExecutePython` - Python 代码执行。所有 Python 标准库模块均可使用。文件系统访问可通过 WebUI 切换。
+- `ExecutePython` - 在嵌入式 RustPython 解释器中执行 Python 代码（无 CPython 依赖）；标准库外加 48 个冻结的第三方纯 Python 发行包。文件系统访问可经 WebUI/API 切换；sandbox 模式拦截文件系统原语并让元数据谓词返回 `False`（见第 9 节）。两种模式下网络访问均不受限。
 - `Diff` - 比较文本、文件或目录差异（只读操作，文件/目录模式限制在工作目录内）
 - `NoteStorage` - AI 短期内存便签本（30 分钟无操作自动清空）
 - `Task` - 创建、列出、更新和删除任务，包含标题、描述、优先级和标签
@@ -361,7 +386,7 @@ WebUI CORS 层限制为 `localhost`、`127.0.0.1` 和 `::1` 来源（`http` 和 
    # 使用更严格的预设或不应用预设
    ./rust-mcp-server --preset none
    ```
-    - `minimal` 预设仅启用安全的只读工具（8 个）
+    - `minimal` 预设仅启用安全的只读工具（7 个）
     - 仅在需要时切换到更高预设（`coding`、`data_analysis`、`system_admin`、`research`、`full_power`）
    - 仅在受信任环境中启用 `Bash`
 

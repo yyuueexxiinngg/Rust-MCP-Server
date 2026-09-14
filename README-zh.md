@@ -34,7 +34,7 @@ Rust MCP Server 是一个使用 Rust 构建的高性能 [模型上下文协议 (
 ## 功能特性
 
 ### 核心功能
-- **21 个内置工具**: 文件操作、由独立 `Office` 工具提供的办公文档支持（.docx、.pptx、.xlsx、.pdf、.ipynb）、通过 pdfium-render 实现 PDF 页面转图片渲染（预置 PDFium 库，构建时自动下载）、HTTP 请求、由内置 libgit2 引擎驱动的完整 Git 操作（读/写/网络，无需系统 git）、Python 代码执行、归档、差异比较、便签存储、任务管理、网页搜索、笔记本编辑、命令监控等
+- **20 个内置工具**: 文件操作、由独立 `Office` 工具提供的办公文档支持（27 个 operation，覆盖 .docx/.pptx/.xlsx/.pdf/.ipynb，含 PDF 页面操作、加密 PDF 读写与 markdown→PDF 创建）、内嵌 PDFium 载荷（chromium/7881）的 PDF 页面转图片渲染（pdfium → pdftoppm → 内嵌图片三级回落）、HTTP 请求、由内置 libgit2 引擎驱动的完整 Git 操作（读/写/网络，无需系统 git）、Python 代码执行（嵌入式 RustPython；48 个冻结的第三方纯 Python 发行包）、归档、差异比较、便签存储、任务管理、网页搜索、笔记本编辑、命令监控等
 - **工具预设**: 6 种内置预设（minimal、coding、data_analysis、system_admin、research、full_power），一键切换工具配置
 - **系统提示**: 通过 `--system-prompt` 或 WebUI 自定义追加到 MCP `initialize` 响应的 instructions
 - **WebUI 控制面板**: Cyberpunk AI Command Center 主题，玻璃态 HUD、动态背景、终端日志流、3D 卡片悬浮效果
@@ -59,27 +59,26 @@ Rust MCP Server 是一个使用 Rust 构建的高性能 [模型上下文协议 (
 
 | 工具 | 描述 | 危险 |
 |------|------|------|
-| `Glob` | 列出目录内容，支持增强过滤（最大深度10）。多模式 glob/regex 匹配、排除模式、文件大小/时间过滤。 | 否 |
-| `Read` | 读取文本文件或图片，模式：`auto`/`text`/`media`。媒体模式返回 Base64 编码的图片内容，供视觉模型直接使用（如 llama.cpp）：BMP/TIFF/ICO 可解码时自动转为 PNG（SVG/AVIF/HEIC 返回转换指引），单图超过 8MB 前置拒绝并给出指引，meta 含 `delivered_format`/`converted_from`/`hint`。办公文档（DOCX/PPTX/XLSX/PDF/IPYNB）由 `Office` 工具处理。 | 否 |
-| `Grep` | 在文件中搜索模式，支持增强过滤。正则、整词、多行、办公文档搜索。 | 否 |
-| `FileStat` | 获取文件/目录元数据。mode="exist" 用于轻量级存在性检查。完整模式对办公文件（DOCX/PPTX/PDF/XLSX）返回 `document_stats`（页面/幻灯片/工作表数量、嵌入图片数量、文本字符数）。 | 否 |
+| `Glob` | 列出目录内容，支持增强过滤（最大深度 10）。多模式 glob/regex 匹配、排除模式、文件类型/大小/时间过滤，以及 `offset` 分页（页脚 `[Next page: offset=N]` + 漂移提示）。 | 否 |
+| `Read` | 读取文本文件或图片。模式：`auto`/`text`/`media`。文本模式支持 UTF-8/UTF-16（BOM 嗅探 + 无 BOM 启发式）并输出编码行，支持 `column_offset` 长行续读、状态行恒输出，`max_chars` 上限 500000。媒体模式返回 Base64 图片供视觉模型（如 llama.cpp）使用：BMP/TIFF/ICO 可解码时自动转 PNG（SVG/AVIF/HEIC 返回转换指引），单图超过 8 MB 拒绝并给出指引，meta 含 `delivered_format`/`converted_from`/`hint`。办公文档（DOCX/PPTX/XLSX/PDF/IPYNB）由 `Office` 工具处理。 | 否 |
+| `Grep` | 在文件中搜索模式，支持增强过滤。正则、整词、多行、办公文档搜索；`glob`（`file_pattern` 为弃用别名）/`include`/`exclude` 过滤，`offset` 分页与 `output_mode="count"` 逐文件计数。 | 否 |
 
 #### 文件操作（危险 / 默认禁用）
 以下写操作工具**受工作目录限制**：
 
 | 工具 | 描述 | 安全检查 |
 |------|------|----------|
-| `Edit` | 多模式文本编辑：string_replace、line_replace、insert、delete、patch（行号 1-based）。Office 文档编辑（DOCX/PPTX/XLSX/PDF）由 `Office` 工具处理。 | 工作目录检查 |
-| `Write` | 写入文本文件（mode：new/overwrite/append）。创建 Office 文档（DOCX/PPTX/XLSX/PDF/IPYNB）由 `Office` 工具处理；向 office 扩展名写入文本会被拒绝并给出迁移指引。 | 工作目录检查 |
+| `Edit` | 单批次多模式文本编辑：string_replace、line_replace、insert、delete、patch（行号 1-based）。办公文档（DOCX/PPTX/XLSX/PDF）的编辑由 `Office` 工具处理，Edit 遇到办公扩展名会返回迁移指引。 | 工作目录检查 |
+| `Write` | 经 `files` 写入文本文件（mode: new/overwrite/append）。仅纯文本：向办公扩展名写文本会被拒绝并返回指向 `Office` 工具的迁移指引。 | 工作目录检查 |
 | `FileOps` | 复制、移动、删除或重命名文件和目录。dry_run 预览、conflict_resolution。 | 工作目录检查 |
 
 #### 系统与网络工具
 | 工具 | 描述 | 默认状态 |
 |------|------|----------|
-| `Bash` | 执行 shell 命令，支持 working_dir、stdin、async_mode。使用 Monitor 监控异步命令。 | 禁用 |
+| `Bash` | 执行 shell 命令，支持 working_dir、stdin、env、`async_mode`、`description` 与 `disable_timeout`。同步超时会转换为由 Monitor 跟踪的后台命令，而不是杀掉进程。 | 禁用 |
 | `SystemInfo` | 获取系统信息，支持 sections 参数（含进程列表）。 | 禁用 |
 | `Git` | 运行 git 命令（status、diff、log、show、branch、tag、blame、init、add、commit、config、checkout、merge、reset、stash、remote、clone、fetch、pull、push），由内置 libgit2 引擎驱动——无需安装系统 git（`engine=auto|libgit2|system`）。读操作默认启用；写与网络操作需显式开启（`--git-allow-write` / `--git-allow-network`；远端仅 https 或本地路径，过 SSRF 校验，可选 `git_allowed_hosts` 白名单）。 | 启用（读） |
-| `ExecutePython` | 执行 Python 代码。所有 Python 标准库模块均可使用。文件系统访问可通过 WebUI 切换。 | 启用 |
+| `ExecutePython` | 在嵌入式 RustPython 解释器中执行 Python 代码或 `.py` 脚本（无 CPython 依赖）：`code`/`script_path` 二选一、`args`/`stdin`/`timeout`（秒）/`working_dir`/`env`/`max_output_chars`，真实 `sys.argv`/`__main__`/`exit_code` 语义，48 个冻结的第三方纯 Python 发行包，文件系统访问开关控制 sandbox 模式。 | 启用 |
 
 #### 实用工具
 | 工具 | 描述 |
@@ -99,7 +98,7 @@ Rust MCP Server 是一个使用 Rust 构建的高性能 [模型上下文协议 (
 #### 办公文档与监控工具
 | 工具 | 描述 | 默认状态 |
 |------|------|----------|
-| `Office` | 创建、读取和编辑 Office 文档（DOCX/PPTX/XLSX/PDF/IPYNB），共 22 个 operation；DOCX 结构化内容与深度格式化、PPTX 元素与包级页面编辑（增页/重排/备注/删除）、`read_mode=outline` 结构索引、DOCX 合并；读取路径不受限，创建/编辑路径受限，创建拒绝覆盖既有文件 | 禁用 |
+| `Office` | 创建、读取和编辑 Office 文档（DOCX/PPTX/XLSX/PDF/IPYNB），共 **27 个 operation**；按族作用域的 `read_mode`（outline、comments、info、layouts、paragraph、search）、DOCX 结构化内容与深度格式化（段落索引锚定、表格选项、合并单元格寻址）、PPTX 元素与包级页面编辑（增页/重排/备注/删除、占位符填充、插入时图片变换、`set_chart_data`），以及 PDF 支持（加密输入、页面操作、Info 元数据、带 CJK 字体子集的文本插入、markdown→PDF 创建）；读取路径不受限，创建/编辑路径受限，创建拒绝覆盖既有文件，参数按 operation 作用域 | 禁用 |
 | `NotebookEdit` | 读取、写入和编辑 Jupyter .ipynb 笔记本文件 | 启用 |
 | `Monitor` | 监控长时间运行的 Bash 命令（stream、wait、signal） | 启用 |
 
@@ -128,7 +127,7 @@ cd Rust-MCP-Server
 cargo build --release
 ```
 
-> **注意**：ARM64 构建（Apple Silicon / ARM64 Linux）已完全支持。`build.rs` 会自动下载适合当前架构的 PDFium 二进制文件，并执行 SHA256 校验，同时内置原生 Rust `.tgz` 解压回退机制。
+> **注意**：PDF 页面渲染为 **Windows x64/x86** 构建内嵌 PDFium 载荷（`assets/pdfium/{x64,x86}/pdfium.dll.zst`，chromium/7881）。其它目标（含 ARM64、Apple Silicon 与 ARM64 Linux）以空载荷构建，运行期回落到 pdftoppm／内嵌图片提取。
 
 ### 资源依赖
 
@@ -140,19 +139,26 @@ cargo build --release
 |------|------|------|
 | `assets/vc-ltl/x64/*.lib` | VC-LTL5 CRT 替换（Win7 x64） | [VC-LTL5 v5.3.1](https://github.com/Chuyu-Team/VC-LTL5/releases) |
 | `assets/vc-ltl/x86/*.lib` | VC-LTL5 CRT 替换（Win7 x86） | 同上 |
-| `assets/yy-thunks/YY_Thunks_for_Win7.obj` | Win8+ API 桩代码（Win7 x64） | [YY-Thunks v1.2.1](https://github.com/Chuyu-Team/YY-Thunks/releases) |
+| `assets/yy-thunks/YY_Thunks_for_Win7.obj` | Win8+ API 桩代码（Win7 x64） | [YY-Thunks v1.2.2](https://github.com/Chuyu-Team/YY-Thunks/releases) |
 | `assets/yy-thunks/YY_Thunks_for_Win7_x86.obj` | Win8+ API 桩代码（Win7 x86） | 同上 |
 | `assets/icon.ico`, `assets/icon.png` | 应用图标 | — |
+| `assets/pdfium/x64/pdfium.dll.zst`、`assets/pdfium/x86/pdfium.dll.zst` | 内嵌进二进制的 PDFium 载荷（PE 子系统已改写为 6.1，SHA256 定值；供 PDF 页面渲染） | [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) `chromium/7881` |
 
-#### 自动下载资源（由 build.rs 下载和生成）
+#### 构建期 PDFium 管线（build.rs）
 
-| 文件 | 用途 | 是否自动？ |
-|------|------|------------|
-| `assets/pdfium/pdfium.dll` / `.so` / `.dylib` | PDFium 原生库，用于 PDF 页面渲染 | 从 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) 自动下载 |
-| `assets/pdfium/pdfium-*.tgz` | PDFium 下载压缩包 | 自动下载 |
-| `assets/pdfium/pdfium.*.zst` | Zstd 压缩后的 PDFium（编译时嵌入二进制） | 自动从库文件生成 |
+| 步骤 | 行为 |
+|------|------|
+| 1. 还原 | 工作 DLL 缺失时，从已入库的 `.zst` 解出 `assets/pdfium/{arch}/pdfium.dll`（可离线构建） |
+| 2. 下载（兜底） | 仅当 DLL 与 `.zst` 都不存在时：拉取固定归档（3 次重试 + SHA256 校验） |
+| 3. 改写 | 把 PE 子系统版本改写为 6.1（幂等），并写盘复读确认改写生效 |
+| 4. 校验 | 改写后的 DLL 与硬编码 SHA256 哨兵比对，不符即中止构建 |
+| 5. 嵌入 | `.zst` 内容与哨兵不符时强制重压，解压回读断言通过后生成运行期装载器消费的 `OUT_DIR` 常量 |
 
-> **注意**：如果自动下载失败（如无网络、GitHub 限速），`build.rs` 会打印详细说明。你也可以手动将 PDFium 库文件或其 `.tgz` 压缩包放置到 `assets/pdfium/`。
+- 下载归档只是构建缓存而非源文件：入 git 的只有 `.dll.zst` 载荷，工作用 `.dll` 被忽略。
+- 缺资产会以可执行信息（精确路径、上游 URL、期望哈希）使构建失败；设置 `RUST_MCP_PDFIUM_OPTIONAL=1` 可有意不嵌载荷构建（运行期随即降级到回落链）。
+- 运行期载荷会解到每个用户的临时缓存目录，**每次**装入（含缓存命中）都重新校验全路径哈希，不符即拒绝。
+
+> **注意**：兜底下载失败（如无网络、GitHub 限速）时，`build.rs` 会打印同样的可执行说明；你也可以手动把 DLL 或其 `.tgz` 压缩包放到 `assets/pdfium/{arch}/`。
 
 #### Windows 7 兼容性资源（仅 Win7 Target 需要）
 
@@ -160,8 +166,8 @@ cargo build --release
 
 | 路径 | 下载 |
 |------|------|
-| `assets/vc-ltl/{x64,x86}/*.lib` | [VC-LTL5 Binary v5.3.1](https://github.com/Chuyu-Team/VC-LTL5/releases/download/v5.3.1/VC-LTL5-Binary-v5.3.1.7z) — 解压 `TargetPlatform/6.0.6000.0/lib/{x64,Win32}/` |
-| `assets/yy-thunks/YY_Thunks_for_Win7.obj` | [YY-Thunks-Objs.zip v1.2.1](https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.1/YY-Thunks-Objs.zip) — 解压 `objs/x64/YY_Thunks_for_Win7.obj` |
+| `assets/vc-ltl/{x64,x86}/*.lib` | [VC-LTL5 Binary v5.3.1](https://github.com/Chuyu-Team/VC-LTL5/releases/download/v5.3.1/VC-LTL-Binary.7z) — 解压 `TargetPlatform/6.0.6000.0/lib/{x64,Win32}/` |
+| `assets/yy-thunks/YY_Thunks_for_Win7.obj` | [YY-Thunks-Objs.zip v1.2.2](https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.2/YY-Thunks-Objs.zip) — 解压 `objs/x64/YY_Thunks_for_Win7.obj` |
 | `assets/yy-thunks/YY_Thunks_for_Win7_x86.obj` | 同上 — 解压 `objs/x86/YY_Thunks_for_Win7.obj` |
 
 #### Windows 7 兼容性编译
@@ -169,7 +175,7 @@ cargo build --release
 本服务器通过两层嵌入式兼容层在 Windows 7 上**原生运行**：
 
 - **VC-LTL5 v5.3.1**（`assets/vc-ltl/`）— 将 UCRT/VCRUNTIME CRT 替换为 `msvcrt.dll`，消除 Win7 上不存在的 `api-ms-win-crt-*` 和 `VCRUNTIME140.dll` 导入
-- **YY-Thunks v1.2.1**（`assets/yy-thunks/`）— 为 Windows 8+ API 提供运行时桩代码，回退到旧版等效实现
+- **YY-Thunks v1.2.2**（`assets/yy-thunks/`）— 为 Windows 8+ API 提供运行时桩代码，回退到旧版等效实现
 
 ```bash
 rustup update nightly
@@ -241,12 +247,12 @@ http://127.0.0.1:2233
 
 **工具预设：**
 服务器默认以 `minimal` 预设启动。使用 `--preset <name>` 选择其他预设，或 `--preset none` 跳过自动应用。
-- **minimal**（8 个工具）：安全只读工具 + 沙箱 Python
-- **coding**（19 个工具）：开发相关，包含文件编辑、任务管理和命令执行
-- **data_analysis**（15 个工具）：数据分析，包含 Python、差异比较、归档和网络工具
-- **system_admin**（18 个工具）：系统管理，包含系统信息、进程、命令和文件操作
-- **research**（10 个工具）：研究与文档处理，包含网页搜索、网页抓取和文件读取
-- **full_power**（21 个工具）：启用全部工具
+- **minimal**（7 个工具）：安全只读工具 + 沙箱 Python
+- **coding**（18 个工具）：开发相关，包含文件编辑、任务管理和命令执行
+- **data_analysis**（14 个工具）：数据分析，包含 Python、差异比较、归档和网络工具
+- **system_admin**（17 个工具）：系统管理，包含系统信息、进程、命令和文件操作
+- **research**（9 个工具）：研究与文档处理，包含网页搜索、网页抓取和文件读取
+- **full_power**（20 个工具）：启用全部工具
 
 ### 危险命令 ID
 
@@ -304,7 +310,7 @@ http://127.0.0.1:2233
 
 ### 文件操作安全
 
-读取工具（`Glob`、`Read`、`Grep`、`FileStat`、`Office read`）以及 `Git` 的读操作可以访问工作目录之外的文件路径，这是有意设计，便于系统级代码分析。`Git` 的写/网络操作限制在工作目录内且默认关闭；写入/编辑/删除类工具仍严格限制在工作目录内。
+读取工具（`Glob`、`Read`、`Grep`、`Office read`）以及 `Git` 的读操作可以访问工作目录之外的文件路径，这是有意设计，便于系统级代码分析。`Git` 的写/网络操作限制在工作目录内且默认关闭；写入/编辑/删除类工具仍严格限制在工作目录内。
 
 写操作类工具（`Write`、`Edit`、`FileOps`、`Git` 写/网络）以及 `Bash`、`ExecutePython` 被限制在配置的工作目录内：
 - 路径遍历攻击（`../etc/passwd`）被阻止
@@ -330,6 +336,7 @@ http://127.0.0.1:2233
 - [架构说明](docs/architecture-zh.md) - 系统架构和设计
 - [用户指南](docs/user-guide-zh.md) - 详细用户指南
 - [安全指南](docs/security-zh.md) - 安全特性和最佳实践
+- [Windows 7 兼容性指南](docs/Rust-Win7-Compatibility-Guide-zh.md) - 原生 Windows 7 二进制构建（VC-LTL5 + YY-Thunks），原理优先
 - [贡献指南](CONTRIBUTING-zh.md) - 贡献指南
 
 ## 开发

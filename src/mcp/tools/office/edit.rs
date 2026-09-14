@@ -7,8 +7,8 @@
 
 use super::read::{check_office_uncompressed_size, MAX_OFFICE_UNCOMPRESSED_SIZE};
 use super::{
-    blocks_provided, docx_content, edit_docx, edit_pdf, edit_pptx, properties_provided,
-    FormatTarget, OfficeParams,
+    blocks_provided, docx_content, edit_docx, edit_pdf, edit_pptx, pptx_content,
+    properties_provided, FormatTarget, OfficeParams,
 };
 use crate::mcp::tools::edit::FileEditResult;
 use crate::tool_err;
@@ -35,8 +35,13 @@ pub(crate) const EDIT_OPERATIONS: &[&str] = &[
     "pdf_insert_text",
     "pdf_replace_text",
     "pdf_merge",
+    "pdf_rotate_page",
+    "pdf_insert_page",
+    "pdf_move_page",
+    "pdf_extract_pages",
     "merge_documents",
     "set_properties",
+    "set_chart_data",
 ];
 
 /// Entry point for the edit family.
@@ -165,17 +170,121 @@ fn edit_blocking(params: &OfficeParams, working_dir: &Path) -> FileEditResult {
             ),
         );
     }
-    // fix2-office 批 6 (F-P8): `shape_index` addresses one shape of a slide —
-    // it is only meaningful for the three locator-driven operations and only
-    // for PPTX (the file-type half is checked at dispatch).
-    if params.shape_index.is_some()
-        && !matches!(operation.as_str(), "format" | "delete" | "replace")
+    // r6-office-23 (F-O2): `paragraph_index` is the DOCX index anchor of
+    // insert/replace/delete and the `format` alias of
+    // target_ref.paragraph_index; everywhere else it would be silently
+    // ignored.
+    if params.paragraph_index.is_some()
+        && !matches!(
+            operation.as_str(),
+            "insert" | "replace" | "delete" | "format"
+        )
     {
         return edit_error(
             &params.path,
             mode,
             format!(
-                "'shape_index' is only supported by operation=\"format\"/\"delete\"/\"replace\" (got \"{}\").",
+                "'paragraph_index' is only supported by operation=\"insert\"/\"replace\"/\"delete\"/\"format\" (got \"{}\").",
+                operation
+            ),
+        );
+    }
+    // The index anchor and the text anchor never mix: giving both would make
+    // the anchor silent (the index wins only by convention).
+    if params.paragraph_index.is_some()
+        && matches!(operation.as_str(), "insert" | "replace" | "delete")
+        && docx_content::non_empty(params.find_text.as_deref()).is_some()
+    {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'paragraph_index' and 'find_text' are mutually exclusive for operation=\"{}\": the index addresses the N-th top-level paragraph directly.",
+                operation
+            ),
+        );
+    }
+    if operation == "delete" && params.paragraph_index.is_some() && params.element_type.is_some() {
+        return edit_error(
+            &params.path,
+            mode,
+            "'element_type' is only used by the find_text path of operation=\"delete\"."
+                .to_string(),
+        );
+    }
+    // The block locations describe a text-anchored span; the index anchor
+    // already names one paragraph.
+    if params.paragraph_index.is_some()
+        && matches!(operation.as_str(), "replace" | "delete")
+        && matches!(
+            params.location.as_deref(),
+            Some("block_below" | "block_between")
+        )
+    {
+        return edit_error(
+            &params.path,
+            mode,
+            "location=\"block_below\"/\"block_between\" is not supported with paragraph_index: the index names the paragraph directly."
+                .to_string(),
+        );
+    }
+    // D04: the slide title/content belong to `add_slide`; every other
+    // operation receiving them fails loudly instead of dropping them.
+    if (params.title.is_some() || params.content.is_some())
+        && operation != "add_slide"
+    {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'title'/'content' are only supported by operation=\"add_slide\" (got \"{}\"); use the per-slide 'slides[].title'/'.content' of operation=\"create\".",
+                operation
+            ),
+        );
+    }
+    // r6-office-23 (F-O3): `placement` is the PPTX insertion geometry — any
+    // other operation receiving it fails loudly (fix2 guard convention).
+    if params.placement.is_some() && !matches!(operation.as_str(), "insert_image" | "insert_table")
+    {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'placement' is only supported by operation=\"insert_image\"/\"insert_table\" (got \"{}\").",
+                operation
+            ),
+        );
+    }
+    // r6-office-23 (P2-1): the top-level cell selectors are consumed by
+    // `set_cell` (docx/xlsx) and by `format` cell addressing (the
+    // target_ref.row_index/col_index fallback); any other operation receiving
+    // them fails loudly instead of ignoring them silently.
+    if (params.row_index.is_some() || params.col_index.is_some())
+        && !matches!(operation.as_str(), "set_cell" | "format")
+    {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'row_index'/'col_index' are only supported by operation=\"set_cell\" and operation=\"format\" (got \"{}\").",
+                operation
+            ),
+        );
+    }
+    // fix2-office 批 6 (F-P8): `shape_index` addresses one shape of a slide —
+    // it is only meaningful for the three locator-driven operations and only
+    // for PPTX (the file-type half is checked at dispatch).
+    if params.shape_index.is_some()
+        && !matches!(
+            operation.as_str(),
+            "format" | "delete" | "replace" | "set_chart_data"
+        )
+    {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'shape_index' is only supported by operation=\"format\"/\"delete\"/\"replace\"/\"set_chart_data\" (got \"{}\").",
                 operation
             ),
         );
@@ -184,6 +293,72 @@ fn edit_blocking(params: &OfficeParams, working_dir: &Path) -> FileEditResult {
         if let Err(e) = validate_format_options(params) {
             return edit_error(&params.path, mode, e);
         }
+    }
+    // r6-office-56 (F-O7): `chart_data` addresses one existing PPTX chart —
+    // any other operation receiving it would silently ignore the new data.
+    if params.chart_data.is_some() && operation != "set_chart_data" {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'chart_data' is only supported by operation=\"set_chart_data\" (got \"{}\").",
+                operation
+            ),
+        );
+    }
+    // r6-office-56 (F-O11): the search matcher parameters belong to the read
+    // face (`read_mode=\"search\"`).
+    for (name, provided) in [
+        ("match_case", params.match_case.is_some()),
+        ("whole_word", params.whole_word.is_some()),
+    ] {
+        if provided {
+            return edit_error(
+                &params.path,
+                mode,
+                format!(
+                    "'{}' is only supported by operation=\"read\" with read_mode=\"search\" (got operation \"{}\").",
+                    name, operation
+                ),
+            );
+        }
+    }
+    // r6-office-56 (F-O14): `location="placeholder"` addresses a `p:ph` shape
+    // of a PPTX page (insert only; the DOCX face has no placeholders), and the
+    // placeholder selector is the only `element_type` use of operation="insert".
+    if params.location.as_deref() == Some("placeholder") {
+        if operation != "insert" {
+            return edit_error(
+                &params.path,
+                mode,
+                format!(
+                    "location=\"placeholder\" is only supported by operation=\"insert\" (got \"{}\").",
+                    operation
+                ),
+            );
+        }
+        if detect_edit_format(params).as_deref() != Some("pptx") {
+            return edit_error(
+                &params.path,
+                mode,
+                "location=\"placeholder\" is only supported for file_type=\"pptx\".".to_string(),
+            );
+        }
+        if docx_content::non_empty(params.element_type.as_deref()).is_none() {
+            return edit_error(
+                &params.path,
+                mode,
+                "element_type is required for location=\"placeholder\": pass a placeholder type (title | body | ctrTitle | subTitle | obj | …) or idx=<n>."
+                    .to_string(),
+            );
+        }
+    } else if params.element_type.is_some() && operation == "insert" {
+        return edit_error(
+            &params.path,
+            mode,
+            "'element_type' is only used by operation=\"delete\" (find_text path) or by operation=\"insert\" with location=\"placeholder\"."
+                .to_string(),
+        );
     }
     // fix2-office 批 5: the slide-structure parameters are operation-scoped too
     // (an ignored `to_index`/`source_slide_index` would silently mis-edit a
@@ -223,15 +398,131 @@ fn edit_blocking(params: &OfficeParams, working_dir: &Path) -> FileEditResult {
             ),
         );
     }
-    if params.to_index.is_some() && operation != "move_slide" {
+    if params.to_index.is_some() && !matches!(operation.as_str(), "move_slide" | "pdf_move_page") {
         return edit_error(
             &params.path,
             mode,
             format!(
-                "'to_index' is only supported by operation=\"move_slide\" (got \"{}\").",
+                "'to_index' is only supported by operation=\"move_slide\"/\"pdf_move_page\" (got \"{}\").",
                 operation
             ),
         );
+    }
+    // r6-pdf-a: the PDF encryption / page-structure parameters are
+    // operation-scoped too (plan §2.1); `password` additionally covers
+    // `set_properties` on a PDF and `read` with file_type=pdf (the read face
+    // checks its own half).
+    if params.password.is_some() {
+        let fmt = detect_edit_format(params);
+        let pdf_scope = operation.starts_with("pdf_")
+            || (operation == "set_properties" && fmt.as_deref() == Some("pdf"));
+        if !pdf_scope {
+            return edit_error(
+                &params.path,
+                mode,
+                format!(
+                    "'password' is only supported by PDF operations (read with file_type=\"pdf\", pdf_* operations, and set_properties on a PDF; got \"{}\").",
+                    operation
+                ),
+            );
+        }
+    }
+    if params.rotation.is_some() && operation != "pdf_rotate_page" {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'rotation' is only supported by operation=\"pdf_rotate_page\" (got \"{}\").",
+                operation
+            ),
+        );
+    }
+    if operation == "pdf_rotate_page" && params.rotation.is_none() {
+        return edit_error(
+            &params.path,
+            mode,
+            "'rotation' is required for operation=\"pdf_rotate_page\".".to_string(),
+        );
+    }
+    // `page_index` serves the existing single-page operations; the new page
+    // operations use it for the target/insertion position, and
+    // `pdf_extract_pages` takes only `page_indices`.
+    if params.page_index.is_some()
+        && !matches!(
+            operation.as_str(),
+            "pdf_rotate_page"
+                | "pdf_insert_page"
+                | "pdf_delete_page"
+                | "pdf_insert_image"
+                | "pdf_insert_text"
+                | "pdf_replace_text"
+                | "pdf_move_page"
+        )
+    {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'page_index' is only supported by the single-page PDF operations (got \"{}\"); operation=\"pdf_extract_pages\" uses 'page_indices'.",
+                operation
+            ),
+        );
+    }
+    if params.page_indices.is_some()
+        && !matches!(
+            operation.as_str(),
+            "pdf_extract_pages" | "pdf_delete_page" | "pdf_move_page"
+        )
+    {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'page_indices' is only supported by operation=\"pdf_extract_pages\"/\"pdf_delete_page\"/\"pdf_move_page\" (got \"{}\").",
+                operation
+            ),
+        );
+    }
+    if params.output_path.is_some() && operation != "pdf_extract_pages" {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'output_path' is only supported by operation=\"pdf_extract_pages\" (got \"{}\").",
+                operation
+            ),
+        );
+    }
+    if params.output_dir.is_some() && operation != "pdf_extract_pages" {
+        return edit_error(
+            &params.path,
+            mode,
+            format!(
+                "'output_dir' is only supported by operation=\"pdf_extract_pages\" (got \"{}\").",
+                operation
+            ),
+        );
+    }
+    // r6-pdf-cd: the `pdf_insert_text` placement/font parameters are scoped to
+    // that operation (plan §2.1); the field-level value checks (colour syntax,
+    // positive font size, font file) run inside the operation itself.
+    for (name, provided) in [
+        ("position_x", params.position_x.is_some()),
+        ("position_y", params.position_y.is_some()),
+        ("font_size", params.font_size.is_some()),
+        ("color", params.color.is_some()),
+        ("font_file", params.font_file.is_some()),
+    ] {
+        if provided && operation != "pdf_insert_text" {
+            return edit_error(
+                &params.path,
+                mode,
+                format!(
+                    "'{}' is only supported by operation=\"pdf_insert_text\" (got \"{}\").",
+                    name, operation
+                ),
+            );
+        }
     }
     if params.notes.is_some() && !matches!(operation.as_str(), "add_slide" | "set_notes") {
         return edit_error(
@@ -389,6 +680,21 @@ fn edit_blocking(params: &OfficeParams, working_dir: &Path) -> FileEditResult {
                 format!("{} is only supported for PPTX, not {}", operation, other),
             ),
         },
+        // r6-office-56 (F-O7): data replacement of one existing chart.
+        "set_chart_data" => match fmt.as_str() {
+            "pptx" => edit_pptx::edit_pptx_complex(
+                &canonical_path,
+                params,
+                operation.as_str(),
+                working_dir,
+            ),
+            "ppt" => convert_error(&display_path, mode, "ppt", "pptx"),
+            other => edit_error(
+                &display_path,
+                mode,
+                format!("set_chart_data is only supported for PPTX, not {}", other),
+            ),
+        },
         "set_cell" => edit_set_cell(&canonical_path, &display_path, params, &fmt, working_dir),
         "set_properties" => edit_set_properties(&canonical_path, &display_path, params, &fmt),
         "merge_documents" => match fmt.as_str() {
@@ -433,31 +739,53 @@ fn validate_format_options(params: &OfficeParams) -> Result<(), String> {
     let fmt = detect_edit_format(params);
     let pptx = fmt.as_deref() == Some("pptx");
 
-    // fix2-office 批 6 (F-P7/F-P11): the PPTX face knows text/paragraph/
-    // background only, is located by find_text or shape_index, and writes the
-    // R-15 whitelist (`sz`/`b`/`i`/`u`/`strike`/`solidFill`/`latin`/`algn`/
-    // `lvl`). The DOCX addressing model (target_ref/occurrence) does not apply.
+    // fix2-office 批 6 (F-P7/F-P11) + r6-office-23 (F-O4b): the PPTX face
+    // knows text/paragraph/table/background; text/paragraph are located by
+    // find_text or shape_index and write the R-15 whitelist (`sz`/`b`/`i`/
+    // `u`/`strike`/`solidFill`/`latin`/`algn`/`lvl`); a table is addressed by
+    // table_index plus the optional row_index/col_index cell selectors. The
+    // DOCX paragraph addressing model (target_ref.paragraph_index/char_range,
+    // occurrence) does not apply.
     if pptx {
         if !matches!(
             target,
-            FormatTarget::Text | FormatTarget::Paragraph | FormatTarget::Background
+            FormatTarget::Text
+                | FormatTarget::Paragraph
+                | FormatTarget::Table
+                | FormatTarget::Background
         ) {
             return Err(format!(
                 "target=\"{}\" is only supported for file_type=\"docx\".",
                 name
             ));
         }
-        if refs.is_some() {
-            return Err(
-                "format_options.target_ref is not supported for file_type=\"pptx\": use find_text or shape_index."
-                    .to_string(),
-            );
+        if params.paragraph_index.is_some() {
+            return Err("'paragraph_index' is only supported for file_type=\"docx\".".to_string());
+        }
+        match (target, refs) {
+            (FormatTarget::Table, Some(refs)) => {
+                if refs.paragraph_index.is_some() || refs.char_range.is_some() {
+                    return Err(
+                        "format_options.target_ref.paragraph_index/char_range are only supported for file_type=\"docx\": PPTX tables address cells with table_index/row_index/col_index."
+                            .to_string(),
+                    );
+                }
+            }
+            (FormatTarget::Table, None) => {}
+            (_, Some(_)) => {
+                return Err(
+                    "format_options.target_ref is not supported for file_type=\"pptx\" outside target=\"table\": use find_text or shape_index."
+                        .to_string(),
+                );
+            }
+            (_, None) => {}
         }
         if params.occurrence.is_some() {
             return Err("'occurrence' is not supported for file_type=\"pptx\".".to_string());
         }
         let has_find_text = docx_content::non_empty(params.find_text.as_deref()).is_some();
         let has_shape_index = params.shape_index.is_some();
+        let has_row_col = params.row_index.is_some() || params.col_index.is_some();
         match target {
             FormatTarget::Text | FormatTarget::Paragraph => {
                 if has_find_text && has_shape_index {
@@ -472,10 +800,30 @@ fn validate_format_options(params: &OfficeParams) -> Result<(), String> {
                         name
                     ));
                 }
+                if has_row_col {
+                    return Err(
+                        "'row_index'/'col_index' are only used by target=\"table\" (cell addressing): text/paragraph formatting addresses shapes."
+                            .to_string(),
+                    );
+                }
+            }
+            FormatTarget::Table => {
+                if has_find_text || has_shape_index {
+                    return Err(
+                        "find_text/shape_index are not used by target=\"table\": address the table with table_index/row_index/col_index."
+                            .to_string(),
+                    );
+                }
             }
             FormatTarget::Background if has_find_text || has_shape_index => {
                 return Err(
                     "find_text/shape_index are not used by target=\"background\": the background belongs to the whole slide (slide_index)."
+                        .to_string(),
+                );
+            }
+            FormatTarget::Background if has_row_col => {
+                return Err(
+                    "'row_index'/'col_index' are only used by target=\"table\" (cell addressing)."
                         .to_string(),
                 );
             }
@@ -505,11 +853,25 @@ fn validate_format_options(params: &OfficeParams) -> Result<(), String> {
             return Err("'shape_index' is only supported for file_type=\"pptx\".".to_string());
         }
     }
+    // r6-office-23 (F-O2/D-3): the paragraph anchor has two spellings — the
+    // top-level alias and `target_ref.paragraph_index` — which must agree.
+    let paragraph_index = super::resolve_paragraph_index(params)?;
+    let refs_row_col =
+        refs.is_some_and(|refs| refs.row_index.is_some() || refs.col_index.is_some());
+    let has_row_col = params.row_index.is_some() || params.col_index.is_some() || refs_row_col;
     match target {
         FormatTarget::Text | FormatTarget::Paragraph => {
-            if refs.is_some_and(|refs| refs.table_index.is_some()) {
+            // `table_index` names a table, also when row_index/col_index scope
+            // the call to one of its cells.
+            if refs.is_some_and(|refs| refs.table_index.is_some()) && !has_row_col {
                 return Err(
-                    "format_options.target_ref.table_index applies to target=\"table\"."
+                    "format_options.target_ref.table_index applies to target=\"table\" (or to cell addressing with row_index/col_index)."
+                        .to_string(),
+                );
+            }
+            if target == FormatTarget::Paragraph && has_row_col {
+                return Err(
+                    "target=\"paragraph\" does not use row_index/col_index: paragraph formatting addresses the document's top-level paragraphs."
                         .to_string(),
                 );
             }
@@ -536,8 +898,16 @@ fn validate_format_options(params: &OfficeParams) -> Result<(), String> {
                             .to_string(),
                     );
                 }
+                // r6-office-23: the cell scope addresses a whole cell (its
+                // paragraphs), which a character range cannot express.
+                if has_row_col {
+                    return Err(
+                        "format_options.target_ref.char_range is not supported together with row_index/col_index: the range applies to exactly one paragraph."
+                            .to_string(),
+                    );
+                }
             }
-            let has_paragraph_index = refs.and_then(|refs| refs.paragraph_index).is_some();
+            let has_paragraph_index = paragraph_index.is_some();
             let has_find_text = docx_content::non_empty(params.find_text.as_deref()).is_some();
             if has_paragraph_index && has_find_text {
                 return Err(format!(
@@ -545,9 +915,15 @@ fn validate_format_options(params: &OfficeParams) -> Result<(), String> {
                     name
                 ));
             }
-            if !has_paragraph_index && !has_find_text {
+            if has_paragraph_index && has_row_col {
                 return Err(format!(
-                    "target=\"{}\" requires find_text or format_options.target_ref.paragraph_index.",
+                    "target=\"{}\" accepts either a paragraph anchor (paragraph_index) or row_index/col_index (cell scope), not both.",
+                    name
+                ));
+            }
+            if !has_paragraph_index && !has_find_text && !has_row_col {
+                return Err(format!(
+                    "target=\"{}\" requires find_text or format_options.target_ref.paragraph_index (or row_index/col_index to scope the call to one cell).",
                     name
                 ));
             }
@@ -556,7 +932,13 @@ fn validate_format_options(params: &OfficeParams) -> Result<(), String> {
             if refs.is_some_and(|refs| refs.paragraph_index.is_some() || refs.char_range.is_some())
             {
                 return Err(
-                    "target=\"table\" accepts only format_options.target_ref.table_index."
+                    "target=\"table\" accepts only format_options.target_ref.table_index/row_index/col_index."
+                        .to_string(),
+                );
+            }
+            if paragraph_index.is_some() {
+                return Err(
+                    "target=\"table\" does not use paragraph_index: row_index/col_index address a cell of the table."
                         .to_string(),
                 );
             }
@@ -577,6 +959,12 @@ fn validate_format_options(params: &OfficeParams) -> Result<(), String> {
                 || params.table_index.is_some()
             {
                 return Err("target=\"document\" does not use find_text/table_index.".to_string());
+            }
+            if paragraph_index.is_some() || has_row_col {
+                return Err(
+                    "target=\"document\" does not use paragraph_index/row_index/col_index."
+                        .to_string(),
+                );
             }
         }
         FormatTarget::Background => {
@@ -608,6 +996,15 @@ fn edit_complex(
                     "'shape_index' is only supported for file_type=\"pptx\".".to_string(),
                 );
             }
+            // r6-office-23: the insertion geometry is the PPTX face's model;
+            // a DOCX call carrying it fails loudly instead of ignoring it.
+            if params.placement.is_some() {
+                return edit_error(
+                    display_path,
+                    mode,
+                    "'placement' is only supported for file_type=\"pptx\".".to_string(),
+                );
+            }
             edit_docx::edit_docx_complex(canonical_path, params, mode, working_dir)
         }
         "ppt" => convert_error(display_path, mode, "ppt", "pptx"),
@@ -619,21 +1016,41 @@ fn edit_complex(
                     "'blocks' is only supported for file_type=\"docx\".".to_string(),
                 );
             }
-            // fix2-office 批 6 (F-P7): `format_options` now serves the PPTX
-            // format face as well (target text/paragraph/background);
-            // `table_options` stays DOCX-only.
-            if params.table_options.is_some() {
-                return edit_error(
-                    display_path,
-                    mode,
-                    "'table_options' is only supported for file_type=\"docx\".".to_string(),
-                );
+            // r6-office-23 (F-O3): the PPTX table face accepts the whitelist
+            // subset of `table_options` (header | header_fill |
+            // column_widths | align | vertical_align); the DOCX-only fields
+            // keep failing loudly instead of being dropped.
+            if let Some(options) = params.table_options.as_ref() {
+                if let Err(e) = pptx_content::reject_docx_only_table_options(options) {
+                    return edit_error(display_path, mode, e);
+                }
             }
+            // fix2-office 批 6 (F-P7): `format_options` serves the PPTX
+            // format face too (text/paragraph/table/background).
             if params.image_options.is_some() {
                 return edit_error(
                     display_path,
                     mode,
-                    "'image_options' is only supported for file_type=\"docx\".".to_string(),
+                    "'image_options' is only supported for file_type=\"docx\"; use 'placement' for PPTX."
+                        .to_string(),
+                );
+            }
+            // r6-office-23 (D-14②): PPTX geometry comes from `placement` —
+            // a silently ignored `image_width` is a behaviour change (it is
+            // now rejected loudly).
+            if params.image_width.is_some() {
+                return edit_error(
+                    display_path,
+                    mode,
+                    "'image_width' is only supported for file_type=\"docx\"; use 'placement' for PPTX."
+                        .to_string(),
+                );
+            }
+            if params.paragraph_index.is_some() {
+                return edit_error(
+                    display_path,
+                    mode,
+                    "'paragraph_index' is only supported for file_type=\"docx\".".to_string(),
                 );
             }
             if matches!(
@@ -649,6 +1066,19 @@ fn edit_complex(
             }
             edit_pptx::edit_pptx_complex(canonical_path, params, mode, working_dir)
         }
+        // P2-1 (RUN-2B): the xlsx face has no insert/format/table/image side —
+        // it is a value-level rebuild (`set_cell`, `replace_text`). The message
+        // now names the operation, what xlsx *can* do and the alternative
+        // instead of the generic "only DOCX and PPTX" line, which the tool
+        // description used to contradict.
+        "xlsx" => edit_error(
+            display_path,
+            mode,
+            format!(
+                "'{}' is not supported for XLSX. The xlsx face supports read, create (sheets|csv), set_cell (cell values) and replace_text; formatting, tables and images are DOCX/PPTX only — use operation=\"set_cell\" to change a cell value.",
+                params.operation
+            ),
+        ),
         other => edit_error(
             display_path,
             mode,
@@ -684,6 +1114,9 @@ fn edit_replace_text(
         }
     };
     let new_str = params.new_string.as_deref().unwrap_or("");
+    // D10: `occurrence` is 1 = first match (the default) and 0 = every match;
+    // both faces used to replace every occurrence regardless of the value.
+    let occurrence = params.occurrence.unwrap_or(1);
 
     if fmt == "pptx" {
         return match edit_pptx::edit_pptx_replace_text(
@@ -691,6 +1124,7 @@ fn edit_replace_text(
             old_str,
             new_str,
             params.slide_index,
+            occurrence,
         ) {
             Ok((message, count, per_slide)) => {
                 let mut preview = Vec::with_capacity(per_slide.len() + 1);
@@ -721,7 +1155,7 @@ fn edit_replace_text(
             "Editing .doc files is not supported. Please convert to .docx format first."
                 .to_string(),
         ),
-        "docx" => edit_docx::edit_docx_string(canonical_path, old_str, new_str),
+        "docx" => edit_docx::edit_docx_string(canonical_path, old_str, new_str, occurrence),
         "ppt" => Err(
             "Editing .ppt files is not supported. Please convert to .pptx format first."
                 .to_string(),
@@ -821,7 +1255,8 @@ fn edit_set_cell(
 
 /// `operation=set_properties` (F-D8): writes the core/`app.xml` properties
 /// through the zip-level engine (§5.10) — one or two package parts are
-/// replaced, everything else stays byte for byte.
+/// replaced, everything else stays byte for byte. PDF files write the Info
+/// dictionary instead (r6-pdf-a, plan §2.3).
 fn edit_set_properties(
     canonical_path: &Path,
     display_path: &str,
@@ -840,15 +1275,37 @@ fn edit_set_properties(
             )
         }
     };
+    if fmt == "pdf" {
+        return edit_pdf::edit_pdf_properties(canonical_path, display_path, params);
+    }
     if !matches!(fmt, "docx" | "pptx") {
         return edit_error(
             display_path,
             MODE,
             format!(
-                "set_properties is only supported for DOCX and PPTX, not {}",
+                "set_properties is only supported for DOCX, PPTX and PDF, not {}",
                 fmt
             ),
         );
+    }
+    // The four PDF-only fields have no OOXML counterpart; passing them to a
+    // docx/pptx fails loudly instead of dropping them (plan §2.3).
+    for (name, value) in [
+        ("creator", properties.creator.as_deref()),
+        ("producer", properties.producer.as_deref()),
+        ("creation_date", properties.creation_date.as_deref()),
+        ("modification_date", properties.modification_date.as_deref()),
+    ] {
+        if value.is_some_and(|value| !value.trim().is_empty()) {
+            return edit_error(
+                display_path,
+                MODE,
+                format!(
+                    "properties.{} is not supported for {} (PDF-only field).",
+                    name, fmt
+                ),
+            );
+        }
     }
     let updates = edit_docx::PropertyUpdates {
         properties,
@@ -1166,51 +1623,7 @@ mod tests {
     }
 
     fn edit_params(operation: &str, path: &Path) -> OfficeParams {
-        OfficeParams {
-            operation: operation.to_string(),
-            file_type: None,
-            path: path.to_string_lossy().to_string(),
-            read_mode: None,
-            sheet_name: None,
-            image_dpi: None,
-            image_format: None,
-            markdown: None,
-            blocks: None,
-            paragraphs: None,
-            sheets: None,
-            csv: None,
-            slides: None,
-            cells: None,
-            template_path: None,
-            old_string: None,
-            new_string: None,
-            occurrence: None,
-            find_text: None,
-            location: None,
-            element_type: None,
-            format_type: None,
-            format_options: None,
-            table_options: None,
-            image_path: None,
-            image_width: None,
-            slide_index: None,
-            shape_index: None,
-            page_index: None,
-            table_index: None,
-            row_index: None,
-            col_index: None,
-            cell_text: None,
-            merge_paths: None,
-            page_breaks: None,
-            end_text: None,
-            properties: None,
-            image_options: None,
-            elements: None,
-            layout: None,
-            source_slide_index: None,
-            to_index: None,
-            notes: None,
-        }
+        crate::mcp::tools::office::test_fixtures::office_params(operation, path)
     }
 
     async fn run_edit(params: OfficeParams, dir: &Path) -> serde_json::Value {
@@ -1526,6 +1939,9 @@ mod tests {
 
     // ---- T8: pdf_merge ----
 
+    /// P1-3 (RUN-2B): `path` is the base document whose pages are kept, and
+    /// `merge_paths` are appended after them. The pre-fix implementation
+    /// replaced the target with the sources only (2 pages + 1 page -> 1 page).
     #[tokio::test]
     async fn test_office_edit_pdf_merge() {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -1534,6 +1950,7 @@ mod tests {
         let merged = temp_dir.path().join("merged.pdf");
         write_single_page_pdf(&first);
         write_single_page_pdf(&second);
+        write_multi_page_pdf(&merged, &["base one", "base two"]);
 
         let mut p = edit_params("pdf_merge", &merged);
         p.merge_paths = Some(vec![
@@ -1544,7 +1961,206 @@ mod tests {
         assert_eq!(v["success"], true, "{v}");
 
         let doc = lopdf::Document::load(&merged).unwrap();
-        assert_eq!(doc.get_pages().len(), 2);
+        assert_eq!(doc.get_pages().len(), 4, "2 base + 1 + 1 appended pages");
+        let texts = page_texts(&merged);
+        assert_eq!(texts[0], "base one", "{texts:?}");
+        assert_eq!(texts[1], "base two", "{texts:?}");
+        assert!(texts[2].is_empty() && texts[3].is_empty(), "{texts:?}");
+
+        // A missing base is refused instead of silently creating a file.
+        let absent = temp_dir.path().join("absent.pdf");
+        let mut p = edit_params("pdf_merge", &absent);
+        p.merge_paths = Some(vec![first.to_string_lossy().to_string()]);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(!absent.exists());
+    }
+
+    // ---- r6-pdf-a: set_properties on a PDF + parameter scopes ----
+
+    #[tokio::test]
+    async fn test_office_edit_pdf_set_properties_dispatch() {
+        use crate::mcp::tools::office::test_fixtures::write_test_pdf;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let pdf_path = temp_dir.path().join("props.pdf");
+        write_test_pdf(&pdf_path, &["body"]);
+
+        let mut p = edit_params("set_properties", &pdf_path);
+        p.properties = Some(
+            serde_json::from_str(r#"{"title":"中文标题","creator":"c"}"#).expect("properties"),
+        );
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert!(
+            v["preview"][0]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Updated PDF properties: title, creator."),
+            "{v}"
+        );
+
+        // Read back through read_mode=info (round-trip).
+        let mut read = edit_params("read", &pdf_path);
+        read.file_type = Some("pdf".to_string());
+        read.read_mode = Some("info".to_string());
+        let text = read_back(&read, temp_dir.path()).await;
+        let info: serde_json::Value = serde_json::from_str(&text).expect("info JSON");
+        assert_eq!(info["format"], "pdf_info", "{text}");
+        assert_eq!(info["properties"]["title"], "中文标题", "{text}");
+        assert_eq!(info["properties"]["creator"], "c", "{text}");
+
+        // The PDF-only fields are rejected for DOCX before any edit.
+        let docx_path = temp_dir.path().join("props.docx");
+        create_fixture(
+            temp_dir.path(),
+            create_params(&docx_path, "docx", Some("# T"), None),
+        )
+        .await;
+        let before = std::fs::read(&docx_path).unwrap();
+        let mut p = edit_params("set_properties", &docx_path);
+        p.properties = Some(serde_json::from_str(r#"{"producer":"p"}"#).expect("properties"));
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("properties.producer is not supported for docx (PDF-only field)."),
+            "{v}"
+        );
+        assert_eq!(std::fs::read(&docx_path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_r6_pdf_parameter_guards() {
+        use crate::mcp::tools::office::test_fixtures::write_test_pdf;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let pdf_path = temp_dir.path().join("guard.pdf");
+        let docx_path = temp_dir.path().join("guard.docx");
+        write_test_pdf(&pdf_path, &["A"]);
+        create_fixture(
+            temp_dir.path(),
+            create_params(&docx_path, "docx", Some("# T"), None),
+        )
+        .await;
+
+        // `password` outside the PDF scope.
+        let mut p = edit_params("replace_text", &docx_path);
+        p.old_string = Some("T".to_string());
+        p.new_string = Some("X".to_string());
+        p.password = Some("secret".to_string());
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'password' is only supported by PDF operations"),
+            "{v}"
+        );
+        assert!(!v.to_string().contains("secret"), "{v}");
+
+        // `rotation` outside pdf_rotate_page; missing rotation inside it.
+        let mut p = edit_params("pdf_insert_text", &pdf_path);
+        p.new_string = Some("x".to_string());
+        p.rotation = Some(90);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'rotation' is only supported by operation=\"pdf_rotate_page\""),
+            "{v}"
+        );
+        let mut p = edit_params("pdf_rotate_page", &pdf_path);
+        p.page_index = Some(0);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'rotation' is required for operation=\"pdf_rotate_page\""),
+            "{v}"
+        );
+
+        // `page_indices` and `page_index` scopes.
+        let mut p = edit_params("pdf_rotate_page", &pdf_path);
+        p.page_index = Some(0);
+        p.rotation = Some(90);
+        p.page_indices = Some(vec![0]);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'page_indices' is only supported by operation=\"pdf_extract_pages\"/\"pdf_delete_page\""),
+            "{v}"
+        );
+
+        let mut p = edit_params("pdf_extract_pages", &pdf_path);
+        p.page_index = Some(0);
+        p.output_path = Some(temp_dir.path().join("o.pdf").to_string_lossy().to_string());
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'page_index' is only supported by the single-page PDF operations"),
+            "{v}"
+        );
+
+        // `output_path`/`output_dir` belong to pdf_extract_pages only.
+        let mut p = edit_params("set_properties", &pdf_path);
+        p.properties = Some(serde_json::from_str(r#"{"title":"t"}"#).expect("properties"));
+        p.output_path = Some(temp_dir.path().join("o.pdf").to_string_lossy().to_string());
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'output_path' is only supported by operation=\"pdf_extract_pages\""),
+            "{v}"
+        );
+
+        // r6-pdf-cd: the pdf_insert_text placement/font parameters are scoped
+        // to that operation (plan §2.1).
+        for (name, apply) in [
+            (
+                "position_x",
+                (|p: &mut OfficeParams| p.position_x = Some(10.0)) as fn(&mut OfficeParams),
+            ),
+            ("position_y", |p: &mut OfficeParams| {
+                p.position_y = Some(10.0)
+            }),
+            ("font_size", |p: &mut OfficeParams| p.font_size = Some(10.0)),
+            ("color", |p: &mut OfficeParams| {
+                p.color = Some("#000000".to_string())
+            }),
+            ("font_file", |p: &mut OfficeParams| {
+                p.font_file = Some("f.ttf".to_string())
+            }),
+        ] {
+            let mut p = edit_params("pdf_replace_text", &pdf_path);
+            p.old_string = Some("A".to_string());
+            p.new_string = Some("B".to_string());
+            apply(&mut p);
+            let v = run_edit(p, temp_dir.path()).await;
+            assert_eq!(v["success"], false, "{name}: {v}");
+            assert!(
+                v["error"].as_str().unwrap_or_default().contains(&format!(
+                    "'{}' is only supported by operation=\"pdf_insert_text\"",
+                    name
+                )),
+                "{name}: {v}"
+            );
+        }
     }
 
     // ---- T9': xlsx replace_text (rebuild) + formula refusal ----
@@ -1735,17 +2351,16 @@ mod tests {
         )
         .await;
 
+        // P2-1 (RUN-2B): the message names the operation, what the xlsx face
+        // supports and the alternative, instead of a generic DOCX/PPTX line.
         let mut p = edit_params("insert", &xlsx_path);
         p.markdown = Some("text".to_string());
         let v = run_edit(p, temp_dir.path()).await;
         assert_eq!(v["success"], false, "{v}");
-        assert!(
-            v["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("only supported for DOCX and PPTX"),
-            "{v}"
-        );
+        let error = v["error"].as_str().unwrap_or_default().to_string();
+        assert!(error.contains("'insert' is not supported for XLSX"), "{v}");
+        assert!(error.contains("set_cell"), "{v}");
+        assert!(error.contains("DOCX/PPTX only"), "{v}");
     }
 
     #[tokio::test]
@@ -2377,6 +2992,156 @@ mod tests {
         ]
     }
 
+    // ---- N02: layouts that cannot host title/content ----
+
+    /// N02: a layout that does not render the requested `title`/`content` used
+    /// to answer `success:true` for a page carrying neither; it now refuses and
+    /// leaves the deck untouched.
+    #[tokio::test]
+    async fn n02_layouts_that_cannot_host_title_content_fail_loudly() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("n02.pptx");
+        create_pptx_deck(dir, &pptx_path, vec![pptx_slide("One", &["a"])]).await;
+
+        // `blank` renders neither a title nor bullets (the ppt-rs generator
+        // writes no shape for them), so both values would vanish silently.
+        let before = std::fs::read(&pptx_path).expect("read deck");
+        let mut add = edit_params("add_slide", &pptx_path);
+        add.layout = Some("blank".to_string());
+        add.title = Some("BlankTitle".to_string());
+        add.content = Some(vec!["BlankBullet".to_string()]);
+        let v = run_edit(add, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        let error = v["error"].as_str().unwrap_or_default().to_string();
+        assert!(error.contains("layout \"blank\" cannot host"), "{v}");
+        assert!(error.contains("'title'") && error.contains("'content'"), "{v}");
+        assert!(error.contains("titleAndContent"), "{v}");
+        assert_eq!(
+            std::fs::read(&pptx_path).expect("read deck"),
+            before,
+            "the refusal must not write"
+        );
+
+        // `titleOnly`/`centeredTitle`/`sectionHeader` render a title but no
+        // bullets: the title still works, the bullets are refused.
+        for layout in ["titleOnly", "centeredTitle", "sectionHeader"] {
+            let mut add = edit_params("add_slide", &pptx_path);
+            add.layout = Some(layout.to_string());
+            add.title = Some("Kept Title".to_string());
+            add.content = Some(vec!["VanishingBullet".to_string()]);
+            let v = run_edit(add, dir).await;
+            assert_eq!(v["success"], false, "{layout}: {v}");
+            assert!(
+                v["error"].as_str().unwrap_or_default().contains("'content'"),
+                "{layout}: {v}"
+            );
+
+            let mut add = edit_params("add_slide", &pptx_path);
+            add.layout = Some(layout.to_string());
+            add.title = Some("Kept Title".to_string());
+            let v = run_edit(add, dir).await;
+            assert_eq!(v["success"], true, "{layout} with a title only: {v}");
+        }
+
+        // The layouts with a body keep taking title + bullets.
+        for layout in ["titleAndContent", "twoColumn", "titleAndBigContent"] {
+            let mut add = edit_params("add_slide", &pptx_path);
+            add.layout = Some(layout.to_string());
+            add.title = Some("Hosted Title".to_string());
+            add.content = Some(vec!["HostedBullet".to_string()]);
+            let v = run_edit(add, dir).await;
+            assert_eq!(v["success"], true, "{layout}: {v}");
+        }
+    }
+
+    /// N04: an edit whose final rename cannot go through (the target is held
+    /// open by another process — the `set_notes` case of the review) reports the
+    /// path and the cause instead of a bare `Access denied. (os error 5)`, and
+    /// the file stays byte-identical.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn n04_locked_target_reports_the_path_and_reason() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("locked.pptx");
+        create_pptx_deck(dir, &pptx_path, vec![pptx_slide("One", &["a"])]).await;
+        let before = std::fs::read(&pptx_path).expect("read deck");
+
+        // A handle without FILE_SHARE_DELETE makes the replace fail on Windows
+        // (the file is "open in another program" — Rust's own `File::open`
+        // shares delete, so the share mode is set explicitly).
+        use std::os::windows::fs::OpenOptionsExt;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&pptx_path)
+            .expect("hold the file");
+
+        let mut set_notes = edit_params("set_notes", &pptx_path);
+        set_notes.slide_index = Some(0);
+        set_notes.notes = Some("LockedWrite".to_string());
+        let v = run_edit(set_notes, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        let error = v["error"].as_str().unwrap_or_default().to_string();
+        assert!(
+            error.contains(&pptx_path.to_string_lossy().to_string())
+                || error.contains("locked.pptx"),
+            "{v}"
+        );
+        assert!(error.contains("Failed to write"), "{v}");
+        assert!(error.contains("open in another program"), "{v}");
+        assert_eq!(
+            std::fs::read(&pptx_path).expect("read deck"),
+            before,
+            "a failed save must not touch the file"
+        );
+        drop(handle);
+    }
+
+    /// N02 (create face): the same guard rejects the deck before it is written,
+    /// so a rejected creation leaves the path free.
+    #[tokio::test]
+    async fn n02_create_with_an_unhostable_layout_writes_nothing() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let path = dir.join("n02_create.pptx");
+        let mut create = create_params(&path, "pptx", None, None);
+        let mut slide = pptx_slide("Blank Title", &["Blank bullet"]);
+        slide.layout = Some("blank".to_string());
+        create.slides = Some(vec![slide]);
+        let result = crate::mcp::tools::office::create::handle_create(create, dir)
+            .await
+            .expect("create result");
+        let text = result
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        assert!(text.contains("\"success\": false"), "{text}");
+        assert!(text.contains("cannot host"), "{text}");
+        assert!(!path.exists(), "a rejected creation leaves no file");
+
+        // The layouts that render both values still create the deck.
+        let path = dir.join("n02_ok.pptx");
+        let mut create = create_params(&path, "pptx", None, None);
+        let mut slide = pptx_slide("Hosted Title", &["Hosted bullet"]);
+        slide.layout = Some("twoColumn".to_string());
+        create.slides = Some(vec![slide]);
+        let result = crate::mcp::tools::office::create::handle_create(create, dir)
+            .await
+            .expect("create result");
+        let text = result
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        assert!(text.contains("\"success\": true"), "{text}");
+        assert!(path.exists());
+    }
+
     #[tokio::test]
     async fn test_office_edit_pptx_replace_text_slide_index_scopes_one_slide() {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -2388,6 +3153,7 @@ mod tests {
         p.old_string = Some("ALPHA".to_string());
         p.new_string = Some("OMEGA".to_string());
         p.slide_index = Some(1);
+        p.occurrence = Some(0);
         let v = run_edit(p, temp_dir.path()).await;
         assert_eq!(v["success"], true, "{v}");
         assert_eq!(v["replacements"], 2, "title + bullet of slide 1 only: {v}");
@@ -2413,7 +3179,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_office_edit_pptx_replace_text_defaults_to_all_slides() {
+    async fn d10_pptx_replace_text_occurrence_first_only() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let pptx_path = temp_dir.path().join("occurrence.pptx");
+        create_pptx_deck(temp_dir.path(), &pptx_path, three_alpha_slides()).await;
+
+        // D10: `occurrence=1` (the default) stops after the first match; the
+        // PPTX face used to replace every occurrence regardless.
+        let mut p = edit_params("replace_text", &pptx_path);
+        p.old_string = Some("ALPHA".to_string());
+        p.new_string = Some("OMEGA".to_string());
+        p.occurrence = Some(1);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(v["replacements"], 1, "{v}");
+
+        let slide1 = read_zip_entry(&pptx_path, "ppt/slides/slide1.xml");
+        assert_eq!(slide1.matches("OMEGA").count(), 1, "{slide1}");
+        assert_eq!(slide1.matches("ALPHA").count(), 1, "{slide1}");
+        // The untouched pages keep every occurrence.
+        for slide in 2..=3 {
+            let xml = read_zip_entry(&pptx_path, &format!("ppt/slides/slide{slide}.xml"));
+            assert_eq!(xml.matches("ALPHA").count(), 2, "{xml}");
+            assert!(!xml.contains("OMEGA"), "{xml}");
+        }
+
+        // The same call with `occurrence=0` replaces every match.
+        let mut all = edit_params("replace_text", &pptx_path);
+        all.old_string = Some("ALPHA".to_string());
+        all.new_string = Some("OMEGA".to_string());
+        all.occurrence = Some(0);
+        let v = run_edit(all, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(v["replacements"], 5, "1 + 2 + 2 remaining matches: {v}");
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_pptx_replace_text_all_occurrences_covers_all_slides() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let pptx_path = temp_dir.path().join("all-slides.pptx");
         create_pptx_deck(temp_dir.path(), &pptx_path, three_alpha_slides()).await;
@@ -2421,6 +3223,9 @@ mod tests {
         let mut p = edit_params("replace_text", &pptx_path);
         p.old_string = Some("ALPHA".to_string());
         p.new_string = Some("OMEGA".to_string());
+        // D10: `occurrence=0` is "every match"; the default (1) stops at the
+        // first one.
+        p.occurrence = Some(0);
         let v = run_edit(p, temp_dir.path()).await;
         assert_eq!(v["success"], true, "{v}");
         assert_eq!(v["replacements"], 6, "3 slides x (title + bullet): {v}");
@@ -2553,6 +3358,7 @@ mod tests {
         let mut p = edit_params("replace_text", &pptx_path);
         p.old_string = Some("ALPHA".to_string());
         p.new_string = Some("OMEGA".to_string());
+        p.occurrence = Some(0);
         let v = run_edit(p, dir).await;
         assert_eq!(v["success"], true, "{v}");
         assert!(v["replacements"].as_u64().unwrap_or(0) >= 2, "{v}");
@@ -2738,6 +3544,7 @@ mod tests {
         let mut p = edit_params("replace_text", &pptx_path);
         p.old_string = Some("ALPHA".to_string());
         p.new_string = Some("OMEGA".to_string());
+        p.occurrence = Some(0);
         let v = run_edit(p, temp_dir.path()).await;
         assert_eq!(v["success"], false, "{v}");
         assert!(
@@ -3564,7 +4371,9 @@ mod tests {
             "{v}"
         );
 
-        // PPTX format_options accepts text/paragraph/background only.
+        // PPTX format_options accepts text/paragraph/table/background; the
+        // table target is addressed by table_index (r6-office-23, F-O4b) and
+        // does not take the shape locators.
         let mut op = edit_params("format", &pptx_path);
         op.file_type = Some("pptx".to_string());
         op.find_text = Some("Guard".to_string());
@@ -3576,7 +4385,7 @@ mod tests {
             v["error"]
                 .as_str()
                 .unwrap_or("")
-                .contains("target=\"table\" is only supported for file_type=\"docx\""),
+                .contains("find_text/shape_index are not used by target=\"table\""),
             "{v}"
         );
 
@@ -3694,5 +4503,2186 @@ mod tests {
             before,
             "fixture untouched"
         );
+    }
+
+    // ---- r6-office-23 (批 2): placement / table options / image_width guards ----
+
+    /// Parses a slide part and returns the `index`-th table graphic frame —
+    /// the production enumeration `table_index` addresses (M-4).
+    fn test_table_frame(
+        path: &Path,
+        part: &str,
+        index: usize,
+    ) -> ppt_rs::oxml::xmlchemy::XmlElement {
+        let xml = read_zip_entry(path, part);
+        let root = ppt_rs::oxml::xmlchemy::XmlParser::parse_str(&xml).expect("parse slide");
+        let frames = crate::mcp::tools::office::pptx_content::table_graphic_frames(&root)
+            .expect("table frames");
+        frames[index].clone()
+    }
+
+    /// The `a:tc` cell of one table (table/row/col indices, 0-based).
+    fn test_table_cell(
+        path: &Path,
+        part: &str,
+        table: usize,
+        row: usize,
+        col: usize,
+    ) -> ppt_rs::oxml::xmlchemy::XmlElement {
+        let frame = test_table_frame(path, part, table);
+        let tbl = frame.find_descendant("tbl").expect("a:tbl");
+        let cell = *tbl
+            .find_all("tr")
+            .get(row)
+            .expect("table row")
+            .find_all("tc")
+            .get(col)
+            .expect("table cell");
+        cell.clone()
+    }
+
+    /// Last `p:pic` of a slide part (the picture an `insert_image` appended).
+    fn test_last_picture(path: &Path, part: &str) -> ppt_rs::oxml::xmlchemy::XmlElement {
+        let xml = read_zip_entry(path, part);
+        let root = ppt_rs::oxml::xmlchemy::XmlParser::parse_str(&xml).expect("parse slide");
+        let nodes =
+            crate::mcp::tools::office::pptx_content::shape_nodes(&root).expect("shape nodes");
+        let pic = nodes
+            .into_iter()
+            .rev()
+            .find(|node| node.local_name == "pic")
+            .expect("a picture");
+        pic.clone()
+    }
+
+    /// Geometry of an `xfrm`-carrying node: `(off x, off y, ext cx, ext cy)`.
+    fn test_geometry(
+        node: &ppt_rs::oxml::xmlchemy::XmlElement,
+    ) -> (String, String, String, String) {
+        let xfrm = node.find_descendant("xfrm").expect("xfrm");
+        let off = xfrm.find("off").expect("a:off");
+        let ext = xfrm.find("ext").expect("a:ext");
+        (
+            off.attr("x").unwrap_or_default().to_string(),
+            off.attr("y").unwrap_or_default().to_string(),
+            ext.attr("cx").unwrap_or_default().to_string(),
+            ext.attr("cy").unwrap_or_default().to_string(),
+        )
+    }
+
+    fn test_cell_fill(cell: &ppt_rs::oxml::xmlchemy::XmlElement) -> Option<String> {
+        let tc_pr = cell.find("tcPr")?;
+        tc_pr
+            .find("solidFill")?
+            .find("srgbClr")?
+            .attr("val")
+            .map(str::to_string)
+    }
+
+    fn test_cell_paragraph(
+        cell: &ppt_rs::oxml::xmlchemy::XmlElement,
+    ) -> ppt_rs::oxml::xmlchemy::XmlElement {
+        cell.find("txBody")
+            .expect("txBody")
+            .find("p")
+            .expect("p")
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_r6_office23_parameter_guards() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let docx_path = dir.join("guards23.docx");
+        create_fixture(
+            dir,
+            create_params(&docx_path, "docx", Some("# Title\n\nbody text"), None),
+        )
+        .await;
+
+        // `placement` is the PPTX insertion geometry: any other operation fails.
+        let mut p = edit_params("insert", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.markdown = Some("x".to_string());
+        p.placement = Some(serde_json::from_str(r#"{"left":1.0}"#).expect("placement"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains(
+                "'placement' is only supported by operation=\"insert_image\"/\"insert_table\""
+            ),
+            "{v}"
+        );
+
+        // ... and it is a PPTX face: a DOCX insert_image carrying it fails too.
+        let img_path = dir.join("dot23.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+            .save(&img_path)
+            .unwrap();
+        let mut p = edit_params("insert_image", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.image_path = Some(img_path.to_string_lossy().to_string());
+        p.placement = Some(serde_json::from_str(r#"{"left":1.0}"#).expect("placement"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'placement' is only supported for file_type=\"pptx\""),
+            "{v}"
+        );
+
+        // `paragraph_index` is the DOCX index anchor of insert/replace/delete/format.
+        let mut p = edit_params("replace_text", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.old_string = Some("Title".to_string());
+        p.new_string = Some("T".to_string());
+        p.paragraph_index = Some(0);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains(
+                "'paragraph_index' is only supported by operation=\"insert\"/\"replace\"/\"delete\"/\"format\""
+            ),
+            "{v}"
+        );
+
+        // ... never mixes with the text anchor.
+        let mut p = edit_params("insert", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.markdown = Some("x".to_string());
+        p.paragraph_index = Some(0);
+        p.find_text = Some("Title".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'paragraph_index' and 'find_text' are mutually exclusive"),
+            "{v}"
+        );
+
+        // ... keeps `element_type` on the find_text path.
+        let mut p = edit_params("delete", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.paragraph_index = Some(0);
+        p.element_type = Some("paragraph".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'element_type' is only used by the find_text path"),
+            "{v}"
+        );
+
+        // ... and the block locations do not combine with the index anchor.
+        let mut p = edit_params("replace", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.paragraph_index = Some(0);
+        p.location = Some("block_below".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("is not supported with paragraph_index"),
+            "{v}"
+        );
+
+        // Top-level row/col: set_cell and the format fallback only.
+        let mut p = edit_params("insert", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.markdown = Some("x".to_string());
+        p.row_index = Some(0);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains(
+                "'row_index'/'col_index' are only supported by operation=\"set_cell\" and operation=\"format\""
+            ),
+            "{v}"
+        );
+
+        // With format they address a table cell: a paragraph target rejects them.
+        let mut p = edit_params("format", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.row_index = Some(0);
+        p.format_options =
+            Some(serde_json::from_str(r#"{"paragraph":{"align":"center"}}"#).expect("options"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("target=\"paragraph\" does not use row_index/col_index"),
+            "{v}"
+        );
+
+        // target=table: the paragraph alias is not part of the cell branch.
+        let mut p = edit_params("format", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.paragraph_index = Some(0);
+        p.format_options =
+            Some(serde_json::from_str(r#"{"table":{"header_fill":"AABBCC"}}"#).expect("options"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("target=\"table\" does not use paragraph_index"),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_pptx_image_width_rejected_points_to_placement() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("imgwidth.pptx");
+        create_pptx_deck(dir, &pptx_path, vec![pptx_slide("Slide", &["bullet"])]).await;
+        let img_path = dir.join("dot23.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 0]))
+            .save(&img_path)
+            .unwrap();
+        let before = std::fs::read(&pptx_path).unwrap();
+
+        // D-14②: PPTX + image_width was ignored silently; it now fails loudly
+        // and points at `placement` (behaviour change).
+        let mut p = edit_params("insert_image", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.image_path = Some(img_path.to_string_lossy().to_string());
+        p.image_width = Some(2.0);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains(
+                "'image_width' is only supported for file_type=\"docx\"; use 'placement' for PPTX."
+            ),
+            "{v}"
+        );
+
+        // `image_options` keeps failing explicitly and now points at `placement`.
+        let mut p = edit_params("insert_image", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.image_path = Some(img_path.to_string_lossy().to_string());
+        p.image_options = Some(serde_json::from_str(r#"{"height":1.0}"#).expect("image options"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains(
+                "'image_options' is only supported for file_type=\"docx\"; use 'placement' for PPTX."
+            ),
+            "{v}"
+        );
+
+        assert_eq!(
+            std::fs::read(&pptx_path).unwrap(),
+            before,
+            "both rejected calls write nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_pptx_insert_image_geometry() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("imggeom.pptx");
+        create_pptx_deck(dir, &pptx_path, vec![pptx_slide("Slide", &["bullet"])]).await;
+        let img_path = dir.join("dot23.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([9, 9, 9]))
+            .save(&img_path)
+            .unwrap();
+
+        // No placement: the historical fixed geometry, byte for byte.
+        let mut p = edit_params("insert_image", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.image_path = Some(img_path.to_string_lossy().to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let (x, y, cx, cy) = test_geometry(&test_last_picture(&pptx_path, "ppt/slides/slide1.xml"));
+        assert_eq!(
+            (x.as_str(), y.as_str(), cx.as_str(), cy.as_str()),
+            ("1000000", "1000000", "5000000", "3000000")
+        );
+
+        // `placement` drives off/ext (inches → EMU; 1 in = 914400 EMU).
+        let mut p = edit_params("insert_image", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.image_path = Some(img_path.to_string_lossy().to_string());
+        p.placement = Some(
+            serde_json::from_str(r#"{"left":1.5,"top":0.25,"width":2.0,"height":1.0}"#)
+                .expect("placement"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let (x, y, cx, cy) = test_geometry(&test_last_picture(&pptx_path, "ppt/slides/slide1.xml"));
+        assert_eq!(
+            (x.as_str(), y.as_str(), cx.as_str(), cy.as_str()),
+            ("1371600", "228600", "1828800", "914400")
+        );
+
+        // Invalid sides fail before the package is written.
+        let mut p = edit_params("insert_image", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.image_path = Some(img_path.to_string_lossy().to_string());
+        p.placement = Some(serde_json::from_str(r#"{"width":0.0}"#).expect("placement"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid placement.width"),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_pptx_insert_table_options_and_placement() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("tableopts.pptx");
+        create_pptx_deck(dir, &pptx_path, vec![pptx_slide("Slide", &["bullet"])]).await;
+
+        // Default: the historical geometry and a plain (unstressed) table.
+        let mut p = edit_params("insert_table", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.markdown = Some("| A | B |\n| --- | --- |\n| 1 | 2 |".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let (x, y, cx, cy) =
+            test_geometry(&test_table_frame(&pptx_path, "ppt/slides/slide1.xml", 0));
+        assert_eq!(
+            (x.as_str(), y.as_str(), cx.as_str(), cy.as_str()),
+            ("1000000", "1000000", "5000000", "800000")
+        );
+        let cell = test_table_cell(&pptx_path, "ppt/slides/slide1.xml", 0, 0, 0);
+        assert_eq!(
+            cell.find("txBody")
+                .unwrap()
+                .find("p")
+                .unwrap()
+                .text_content(),
+            "A"
+        );
+        assert_eq!(test_cell_fill(&cell), None, "no header emphasis by default");
+
+        // F-O3: the table_options subset + placement land in the graphic frame.
+        let mut p = edit_params("insert_table", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.markdown = Some("| H1 | H2 |\n| --- | --- |\n| a | b |".to_string());
+        p.table_options = Some(
+            serde_json::from_str(
+                r#"{"header":true,"header_fill":"AABBCC","column_widths":[1.5,2.5],"align":"center","vertical_align":"top"}"#,
+            )
+            .expect("table options"),
+        );
+        p.placement = Some(
+            serde_json::from_str(r#"{"left":0.5,"top":2.0,"width":6.0,"height":1.0}"#)
+                .expect("placement"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        // P2-1: explicit `column_widths` also drive the frame width
+        // (1.5 in + 2.5 in = 3,657,600 EMU), superseding `placement.width`.
+        let (x, y, cx, cy) =
+            test_geometry(&test_table_frame(&pptx_path, "ppt/slides/slide1.xml", 1));
+        assert_eq!(
+            (x.as_str(), y.as_str(), cx.as_str(), cy.as_str()),
+            ("457200", "1828800", "3657600", "914400")
+        );
+        let frame = test_table_frame(&pptx_path, "ppt/slides/slide1.xml", 1);
+        let grid: Vec<String> = frame
+            .find_descendant("tblGrid")
+            .expect("grid")
+            .find_all("gridCol")
+            .iter()
+            .map(|col| col.attr("w").unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(grid, vec!["1371600".to_string(), "2286000".to_string()]);
+        // ... and the frame width equals the grid total.
+        let grid_total: u32 = grid.iter().map(|w| w.parse::<u32>().unwrap()).sum();
+        assert_eq!(cx.parse::<u32>().unwrap(), grid_total, "{grid:?}");
+        let header = test_table_cell(&pptx_path, "ppt/slides/slide1.xml", 1, 0, 0);
+        assert_eq!(test_cell_fill(&header).as_deref(), Some("AABBCC"));
+        let paragraph = test_cell_paragraph(&header);
+        assert_eq!(
+            paragraph.find("pPr").and_then(|p| p.attr("algn")),
+            Some("ctr")
+        );
+        assert_eq!(
+            paragraph.find("r").unwrap().find("rPr").unwrap().attr("b"),
+            Some("1")
+        );
+        assert_eq!(
+            header.find("tcPr").and_then(|tc| tc.attr("anchor")),
+            Some("t")
+        );
+        let body = test_table_cell(&pptx_path, "ppt/slides/slide1.xml", 1, 1, 0);
+        assert_eq!(test_cell_fill(&body), None, "only the header row is filled");
+
+        // DOCX-only fields keep failing loudly with the supported list.
+        let mut p = edit_params("insert_table", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.markdown = Some("| A | B |\n| --- | --- |".to_string());
+        p.table_options =
+            Some(serde_json::from_str(r#"{"style":"TableGrid"}"#).expect("table options"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains(
+                "table options.style is not supported for PPTX tables; supported: header | header_fill | column_widths | align | vertical_align."
+            ),
+            "{v}"
+        );
+
+        // The column count still has to match.
+        let mut p = edit_params("insert_table", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.markdown = Some("| A | B |\n| --- | --- |".to_string());
+        p.table_options = Some(
+            serde_json::from_str(r#"{"column_widths":[1.0,2.0,3.0]}"#).expect("table options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("column_widths has 3 value(s) but the table has 2 column(s)"),
+            "{v}"
+        );
+
+        // P2-1 state 2: without explicit widths the frame keeps the historical
+        // channels — `placement.width` when given, the fixed default otherwise.
+        let mut p = edit_params("insert_table", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.markdown = Some("| P | Q |\n| --- | --- |".to_string());
+        p.placement = Some(
+            serde_json::from_str(r#"{"left":1.0,"top":1.0,"width":3.0,"height":0.8}"#)
+                .expect("placement"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let (x, y, cx, cy) =
+            test_geometry(&test_table_frame(&pptx_path, "ppt/slides/slide1.xml", 2));
+        assert_eq!(
+            (x.as_str(), y.as_str(), cx.as_str(), cy.as_str()),
+            ("914400", "914400", "2743200", "731520")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_pptx_format_table_cells_and_table_order() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("format-table.pptx");
+        create_pptx_deck(dir, &pptx_path, vec![pptx_slide("Slide", &["bullet"])]).await;
+
+        // Two tables on one page: the order is the insertion order.
+        let mut p = edit_params("insert_table", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.markdown = Some("| First | Row |\n| --- | --- |\n| a1 | b1 |".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let mut p = edit_params("insert_table", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.markdown = Some("| Second | Row |\n| --- | --- |\n| a2 | b2 |".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        // M-4: `table_index` and the outline's `table[N]` share one enumeration.
+        let mut read = edit_params("read", &pptx_path);
+        read.file_type = Some("pptx".to_string());
+        read.read_mode = Some("outline".to_string());
+        let outline = read_back(&read, dir).await;
+        let first = outline
+            .find("table[0]")
+            .unwrap_or_else(|| panic!("{outline}"));
+        let second = outline
+            .find("table[1]")
+            .unwrap_or_else(|| panic!("{outline}"));
+        assert!(first < second, "{outline}");
+        assert!(outline[first..second].contains("First | Row"), "{outline}");
+        assert!(outline[second..].contains("Second | Row"), "{outline}");
+
+        // Whole-table formatting (no row/col): the addressed table only.
+        let mut p = edit_params("format", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.table_index = Some(1);
+        p.format_options = Some(
+            serde_json::from_str(
+                r#"{"target":"table","table":{"header_fill":"ABCDEF","align":"right","vertical_align":"bottom"},"text":{"bold":true,"size":14}}"#,
+            )
+            .expect("format options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(v["mode"], "office_format", "{v}");
+        assert_eq!(v["replacements"], 4, "both rows of the second table: {v}");
+        let header = test_table_cell(&pptx_path, "ppt/slides/slide1.xml", 1, 0, 0);
+        assert_eq!(test_cell_fill(&header).as_deref(), Some("ABCDEF"));
+        assert_eq!(
+            header.find("tcPr").and_then(|tc| tc.attr("anchor")),
+            Some("b")
+        );
+        let paragraph = test_cell_paragraph(&header);
+        assert_eq!(
+            paragraph.find("pPr").and_then(|p| p.attr("algn")),
+            Some("r")
+        );
+        let run_pr = paragraph.find("r").unwrap().find("rPr").unwrap();
+        assert_eq!(run_pr.attr("b"), Some("1"));
+        assert_eq!(run_pr.attr("sz"), Some("1400"));
+        // The first table is untouched (the fill stays with table 1).
+        let first_table_cell = test_table_cell(&pptx_path, "ppt/slides/slide1.xml", 0, 0, 0);
+        assert_eq!(test_cell_fill(&first_table_cell), None);
+
+        // Cell addressing: row_index/col_index select one cell.
+        let mut p = edit_params("format", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.table_index = Some(1);
+        p.row_index = Some(1);
+        p.col_index = Some(1);
+        p.format_options = Some(
+            serde_json::from_str(r#"{"target":"table","table":{"cell_fill":"112233"}}"#)
+                .expect("format options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(v["replacements"], 1, "{v}");
+        let cell = test_table_cell(&pptx_path, "ppt/slides/slide1.xml", 1, 1, 1);
+        assert_eq!(test_cell_fill(&cell).as_deref(), Some("112233"));
+        let other = test_table_cell(&pptx_path, "ppt/slides/slide1.xml", 1, 1, 0);
+        assert_eq!(test_cell_fill(&other), None, "only the selected cell");
+
+        // The nested target_ref spelling addresses the same cells (P2-1
+        // dual-track fallback, PPTX side).
+        let mut p = edit_params("format", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.format_options = Some(
+            serde_json::from_str(
+                r#"{"target":"table","table":{"vertical_align":"top"},"target_ref":{"table_index":1,"row_index":0,"col_index":1}}"#,
+            )
+            .expect("format options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(v["replacements"], 1, "{v}");
+        let cell = test_table_cell(&pptx_path, "ppt/slides/slide1.xml", 1, 0, 1);
+        assert_eq!(
+            cell.find("tcPr").and_then(|tc| tc.attr("anchor")),
+            Some("t")
+        );
+
+        // cell_fill needs the cell selectors.
+        let mut p = edit_params("format", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.table_index = Some(1);
+        p.format_options = Some(
+            serde_json::from_str(r#"{"target":"table","table":{"cell_fill":"112233"}}"#)
+                .expect("format options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("add row_index/col_index"),
+            "{v}"
+        );
+
+        // Non-whitelisted fields and out-of-range addressing fail loudly.
+        let mut p = edit_params("format", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.format_options = Some(
+            serde_json::from_str(r#"{"target":"table","table":{"header":true}}"#)
+                .expect("format options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains(
+                "table options.header is not supported for PPTX table formatting; supported: header_fill | cell_fill | align | vertical_align."
+            ),
+            "{v}"
+        );
+
+        let mut p = edit_params("format", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.table_index = Some(9);
+        p.format_options = Some(
+            serde_json::from_str(r#"{"target":"table","table":{"align":"left"}}"#)
+                .expect("format options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("there is no table at table_index 9"),
+            "{v}"
+        );
+
+        let mut p = edit_params("format", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.table_index = Some(1);
+        p.row_index = Some(5);
+        p.format_options = Some(
+            serde_json::from_str(r#"{"target":"table","table":{"vertical_align":"top"}}"#)
+                .expect("format options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("row_index 5 out of range (the table has 2 row(s))"),
+            "{v}"
+        );
+
+        // find_text is not the table locator either.
+        let mut p = edit_params("format", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.find_text = Some("Second".to_string());
+        p.format_options = Some(
+            serde_json::from_str(r#"{"target":"table","table":{"align":"left"}}"#)
+                .expect("format options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("find_text/shape_index are not used by target=\"table\""),
+            "{v}"
+        );
+    }
+
+    // ---- r6-office-23 (批 3): DOCX index anchor + format alias ----
+
+    #[tokio::test]
+    async fn test_office_edit_docx_paragraph_index_round_trip() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let docx_path = dir.join("index.docx");
+        create_fixture(
+            dir,
+            create_params(&docx_path, "docx", Some("# Alpha\n\nBeta\n\nGamma"), None),
+        )
+        .await;
+
+        // The outline exposes [pN] — the anchor's numbering.
+        let mut read = edit_params("read", &docx_path);
+        read.file_type = Some("docx".to_string());
+        read.read_mode = Some("outline".to_string());
+        let outline = read_back(&read, dir).await;
+        assert!(outline.contains("[p1]"), "{outline}");
+        assert!(outline.contains("Beta"), "{outline}");
+
+        // insert with paragraph_index (default location = after).
+        let mut p = edit_params("insert", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.markdown = Some("Inserted".to_string());
+        p.paragraph_index = Some(1);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert!(
+            v["preview"][0]
+                .as_str()
+                .unwrap_or_default()
+                .contains("after paragraph 1"),
+            "{v}"
+        );
+        let outline = read_back(&read, dir).await;
+        let beta = outline.find("Beta").unwrap_or_else(|| panic!("{outline}"));
+        let inserted = outline
+            .find("Inserted")
+            .unwrap_or_else(|| panic!("{outline}"));
+        let gamma = outline.find("Gamma").unwrap_or_else(|| panic!("{outline}"));
+        assert!(beta < inserted && inserted < gamma, "{outline}");
+
+        // replace by index: paragraph 2 ("Inserted") is rewritten.
+        let mut p = edit_params("replace", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.new_string = Some("Zeta".to_string());
+        p.paragraph_index = Some(2);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let outline = read_back(&read, dir).await;
+        assert!(outline.contains("Zeta"), "{outline}");
+        assert!(!outline.contains("Inserted"), "{outline}");
+
+        // delete by index: paragraph 0 ("Alpha") disappears.
+        let mut p = edit_params("delete", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.paragraph_index = Some(0);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(v["deleted_lines"], 1, "{v}");
+        let outline = read_back(&read, dir).await;
+        assert!(!outline.contains("Alpha"), "{outline}");
+
+        // Out of range: the message names the actual paragraph count.
+        let mut p = edit_params("insert", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.markdown = Some("x".to_string());
+        p.paragraph_index = Some(9);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("paragraph_index 9 is out of range (the document has"),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_docx_format_paragraph_index_alias() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let docx_path = dir.join("alias.docx");
+        create_fixture(
+            dir,
+            create_params(&docx_path, "docx", Some("# Alpha\n\nBeta"), None),
+        )
+        .await;
+
+        // One spelling (top-level alias) is enough.
+        let mut p = edit_params("format", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.paragraph_index = Some(1);
+        p.format_options =
+            Some(serde_json::from_str(r#"{"paragraph":{"align":"center"}}"#).expect("options"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert!(read_zip_entry(&docx_path, "word/document.xml").contains(r#"w:val="center""#));
+
+        // Agreeing spellings are accepted.
+        let mut p = edit_params("format", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.paragraph_index = Some(1);
+        p.format_options = Some(
+            serde_json::from_str(
+                r#"{"paragraph":{"align":"right"},"target_ref":{"paragraph_index":1}}"#,
+            )
+            .expect("options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert!(read_zip_entry(&docx_path, "word/document.xml").contains(r#"w:val="right""#));
+
+        // Differing values fail loudly.
+        let mut p = edit_params("format", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.paragraph_index = Some(0);
+        p.format_options = Some(
+            serde_json::from_str(
+                r#"{"paragraph":{"align":"center"},"target_ref":{"paragraph_index":1}}"#,
+            )
+            .expect("options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains("disagree"),
+            "{v}"
+        );
+
+        // The alias also drives target=text.
+        let mut p = edit_params("format", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.paragraph_index = Some(1);
+        p.format_options =
+            Some(serde_json::from_str(r#"{"text":{"bold":true}}"#).expect("options"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert!(read_zip_entry(&docx_path, "word/document.xml").contains("<w:b />"));
+    }
+
+    // ---- round 6 (r6-office-56): set_chart_data (F-O7, L3) ----
+
+    /// A slide whose content is the given `elements` JSON (chart fixtures).
+    fn chart_slide(title: &str, elements_json: &str) -> crate::mcp::tools::write::SlideInput {
+        crate::mcp::tools::write::SlideInput {
+            title: Some(title.to_string()),
+            content: None,
+            layout: None,
+            elements: Some(serde_json::from_str(elements_json).expect("element JSON")),
+            notes: None,
+        }
+    }
+
+    fn chart_root(xml: &str) -> ppt_rs::oxml::xmlchemy::XmlElement {
+        ppt_rs::oxml::xmlchemy::XmlParser::parse_str(xml).expect("parse chart XML")
+    }
+
+    fn read_zip_bytes(path: &Path, entry: &str) -> Vec<u8> {
+        let data = std::fs::read(path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).unwrap();
+        let mut file = archive.by_name(entry).unwrap();
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut out).unwrap();
+        out
+    }
+
+    /// `c:v` texts of `c:<reference>/c:numRef/c:numCache` of every `c:ser`, in
+    /// document order.
+    fn series_cache_values(xml: &str, reference: &str) -> Vec<Vec<String>> {
+        let root = chart_root(xml);
+        root.find_all_descendants("ser")
+            .into_iter()
+            .map(|series| {
+                let cache = series
+                    .find(reference)
+                    .and_then(|element| element.find("numRef"))
+                    .and_then(|num_ref| num_ref.find("numCache"))
+                    .unwrap_or_else(|| panic!("series c:{reference} numCache"));
+                cache
+                    .find_all("pt")
+                    .into_iter()
+                    .map(|point| {
+                        point
+                            .find("v")
+                            .map(|value| value.text.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// `c:v` texts of the chart's category cache: the first series' `c:cat`
+    /// when present (PowerPoint spelling), else the category axis cache (the
+    /// ppt-rs generator writes the category labels on the axis).
+    fn category_cache_values(xml: &str) -> Vec<String> {
+        fn cache_of(reference: &ppt_rs::oxml::xmlchemy::XmlElement) -> Option<Vec<String>> {
+            ["strCache", "numCache"].into_iter().find_map(|name| {
+                reference.find(name).map(|cache| {
+                    cache
+                        .find_all("pt")
+                        .into_iter()
+                        .map(|point| {
+                            point
+                                .find("v")
+                                .map(|value| value.text.clone())
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<String>>()
+                })
+            })
+        }
+
+        let root = chart_root(xml);
+        let mut values = None;
+        for series in root.find_all_descendants("ser") {
+            if let Some(category) = series.find("cat") {
+                values = ["strRef", "numRef"]
+                    .into_iter()
+                    .find_map(|name| category.find(name))
+                    .and_then(cache_of);
+                break;
+            }
+        }
+        let values = values.unwrap_or_else(|| {
+            root.find_all_descendants("catAx")
+                .into_iter()
+                .find_map(|axis| {
+                    ["strRef", "numRef"]
+                        .into_iter()
+                        .find_map(|name| axis.find(name))
+                        .and_then(cache_of)
+                })
+                .expect("a category cache")
+        });
+        values
+    }
+
+    /// `c:ptCount@val` of every `c:numCache` (document order).
+    fn num_cache_pt_counts(xml: &str) -> Vec<usize> {
+        chart_root(xml)
+            .find_all_descendants("numCache")
+            .into_iter()
+            .map(|cache| {
+                cache
+                    .find("ptCount")
+                    .and_then(|pt_count| pt_count.attr("val"))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .expect("every c:numCache needs a c:ptCount")
+            })
+            .collect()
+    }
+
+    /// `c:pt@idx` values of every `c:numCache` (document order).
+    fn num_cache_point_indices(xml: &str) -> Vec<String> {
+        chart_root(xml)
+            .find_all_descendants("numCache")
+            .into_iter()
+            .flat_map(|cache| cache.find_all("pt"))
+            .map(|point| point.attr("idx").unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// Sheet `Sheet1` of a chart workbook as cell strings per row.
+    fn chart_workbook_rows(bytes: &[u8]) -> Vec<Vec<String>> {
+        use calamine::{open_workbook_auto_from_rs, Data, Reader};
+        let mut workbook = open_workbook_auto_from_rs(std::io::Cursor::new(bytes.to_vec()))
+            .expect("open workbook");
+        assert_eq!(workbook.sheet_names(), ["Sheet1"]);
+        let range = workbook.worksheet_range("Sheet1").expect("Sheet1 range");
+        range
+            .rows()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| match cell {
+                        Data::Empty => String::new(),
+                        Data::String(value) => value.clone(),
+                        Data::Float(value) => {
+                            if value.fract() == 0.0 {
+                                format!("{}", *value as i64)
+                            } else {
+                                value.to_string()
+                            }
+                        }
+                        Data::Int(value) => value.to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The `shape_index` of the first chart graphic frame of one slide (the
+    /// same enumeration `read_mode=outline` reports).
+    fn chart_shape_index(path: &Path, slide_index: usize) -> usize {
+        let xml = read_zip_entry(path, &format!("ppt/slides/slide{}.xml", slide_index + 1));
+        let root = chart_root(&xml);
+        crate::mcp::tools::office::pptx_content::shape_nodes(&root)
+            .expect("shape nodes")
+            .iter()
+            .position(|node| node.find_descendant("chart").is_some())
+            .expect("a chart shape")
+    }
+
+    fn set_chart_data_params(path: &Path, chart_data: &str) -> OfficeParams {
+        let mut params = edit_params("set_chart_data", path);
+        params.file_type = Some("pptx".to_string());
+        params.chart_data = Some(serde_json::from_str(chart_data).expect("chart_data JSON"));
+        params
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_set_chart_data_rewrites_caches_and_workbook() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("chart-data.pptx");
+        create_fixture(
+            dir,
+            {
+                let mut create = create_params(&pptx_path, "pptx", None, None);
+                create.slides = Some(vec![
+                    chart_slide(
+                        "Chart",
+                        r#"[{"type":"chart","chart_type":"bar","categories":["Q1","Q2","Q3"],
+                             "series":[{"name":"s1","values":[1.0,2.0,3.0]},{"name":"s2","values":[4.0,5.0,6.0]}]}]"#,
+                    ),
+                    pptx_slide("Second slide", &["untouched"]),
+                ]);
+                create
+            },
+        )
+        .await;
+
+        let shape_index = chart_shape_index(&pptx_path, 0);
+        let before = zip_part_digests(&pptx_path);
+
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2","R3"],"series":[
+                 {"name":"n1","values":[10.0,20.0,30.0]},{"name":"n2","values":[40.0,50.0,60.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert!(
+            v["preview"]
+                .to_string()
+                .contains("Updated 2 series x 3 point(s)"),
+            "{v}"
+        );
+
+        let chart = read_zip_entry(&pptx_path, "ppt/charts/chart1.xml");
+        // The family caches carry the new data ...
+        assert_eq!(
+            series_cache_values(&chart, "val"),
+            vec![
+                vec!["10".to_string(), "20".to_string(), "30".to_string()],
+                vec!["40".to_string(), "50".to_string(), "60".to_string()],
+            ],
+            "{chart}"
+        );
+        assert_eq!(
+            category_cache_values(&chart),
+            vec!["R1".to_string(), "R2".to_string(), "R3".to_string()],
+            "{chart}"
+        );
+        // ... with renumbered points and a ptCount per cache.
+        assert_eq!(num_cache_pt_counts(&chart), vec![3, 3], "{chart}");
+        assert_eq!(
+            num_cache_point_indices(&chart),
+            vec!["0", "1", "2", "0", "1", "2"],
+            "{chart}"
+        );
+        // The family reference rule still points every series at its own column.
+        assert!(chart.contains("Sheet1!$B$2:$B$4"), "{chart}");
+        assert!(chart.contains("Sheet1!$C$2:$C$4"), "{chart}");
+        assert!(chart.contains("Sheet1!$A$2:$A$4"), "{chart}");
+        // The series titles carry the new names (legend and workbook agree).
+        assert!(chart.contains("<a:t>n1</a:t>"), "{chart}");
+        assert!(chart.contains("<a:t>n2</a:t>"), "{chart}");
+        assert!(!chart.contains("<a:t>s1</a:t>"), "{chart}");
+
+        // The embedded workbook holds the same data (both directions).
+        let workbook = read_zip_bytes(&pptx_path, "ppt/embeddings/Microsoft_Excel_Sheet1.xlsx");
+        assert_eq!(
+            chart_workbook_rows(&workbook),
+            vec![
+                vec![String::new(), "n1".into(), "n2".into()],
+                vec!["R1".into(), "10".into(), "40".into()],
+                vec!["R2".into(), "20".into(), "50".into()],
+                vec!["R3".into(), "30".into(), "60".into()],
+            ],
+            "workbook must carry the new data"
+        );
+
+        // Only the addressed chart part and its workbook change.
+        let after = zip_part_digests(&pptx_path);
+        assert_eq!(
+            changed_parts(&before, &after),
+            vec![
+                "ppt/charts/chart1.xml".to_string(),
+                "ppt/embeddings/Microsoft_Excel_Sheet1.xlsx".to_string(),
+            ],
+            "every other part must stay byte-identical"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_set_chart_data_rejects_structure_mismatch_without_writing() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("chart-mismatch.pptx");
+        create_fixture(
+            dir,
+            {
+                let mut create = create_params(&pptx_path, "pptx", None, None);
+                create.slides = Some(vec![chart_slide(
+                    "Chart",
+                    r#"[{"type":"chart","chart_type":"bar","categories":["Q1","Q2"],
+                         "series":[{"name":"s1","values":[1.0,2.0]},{"name":"s2","values":[3.0,4.0]}]}]"#,
+                )]);
+                create
+            },
+        )
+        .await;
+        let shape_index = chart_shape_index(&pptx_path, 0);
+        let before = std::fs::read(&pptx_path).unwrap();
+
+        // Same series count, different category count.
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2","R3"],"series":[
+                 {"name":"n1","values":[1.0,2.0,3.0]},{"name":"n2","values":[4.0,5.0,6.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("2 data point(s) but chart_data provides 3"),
+            "{v}"
+        );
+        assert_eq!(
+            std::fs::read(&pptx_path).unwrap(),
+            before,
+            "a rejected update must not write anything"
+        );
+
+        // Different series count.
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2"],"series":[{"name":"n1","values":[1.0,2.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("holds 2 series but chart_data provides 1"),
+            "{v}"
+        );
+        assert_eq!(
+            std::fs::read(&pptx_path).unwrap(),
+            before,
+            "a rejected update must not write anything"
+        );
+
+        // A value list that does not line up with the categories.
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2"],"series":[
+                 {"name":"n1","values":[1.0]},{"name":"n2","values":[3.0,4.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("1 value(s) but the chart has 2"),
+            "{v}"
+        );
+        assert_eq!(std::fs::read(&pptx_path).unwrap(), before, "{v}");
+
+        // A stale category cache (its point count disagrees with the values) is
+        // a structural mismatch too: the chart part is patched to model it.
+        let chart = read_zip_entry(&pptx_path, "ppt/charts/chart1.xml");
+        let stale = chart.replacen(r#"<c:pt idx="1"><c:v>Q2</c:v></c:pt>"#, "", 1);
+        assert_ne!(
+            stale, chart,
+            "the category point must be patchable: {chart}"
+        );
+        rewrite_zip(
+            &pptx_path,
+            &[],
+            &[("ppt/charts/chart1.xml", stale.as_str())],
+        );
+        let before_stale = std::fs::read(&pptx_path).unwrap();
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2"],"series":[
+                 {"name":"n1","values":[1.0,2.0]},{"name":"n2","values":[3.0,4.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("category cache holds 1 point(s) but its values hold 2"),
+            "{v}"
+        );
+        assert_eq!(std::fs::read(&pptx_path).unwrap(), before_stale, "{v}");
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_set_chart_data_applies_family_rules() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("chart-families.pptx");
+        create_fixture(dir, {
+            let mut create = create_params(&pptx_path, "pptx", None, None);
+            create.slides = Some(vec![
+                chart_slide(
+                    "Pie",
+                    r#"[{"type":"chart","chart_type":"pie","categories":["Q1","Q2"],
+                             "series":[{"name":"pie-s","values":[1.0,2.0]}]}]"#,
+                ),
+                chart_slide(
+                    "Scatter",
+                    r#"[{"type":"chart","chart_type":"scatter","categories":["Q1","Q2"],
+                             "series":[{"name":"sc-s","values":[5.0,6.0]}]}]"#,
+                ),
+                chart_slide(
+                    "Bubble",
+                    r#"[{"type":"chart","chart_type":"bubble","categories":["Q1","Q2"],
+                             "series":[{"name":"bub-s","values":[2.0,-3.0]}]}]"#,
+                ),
+            ]);
+            create
+        })
+        .await;
+
+        // Pie: the generated references are already self-consistent and stay
+        // verbatim; only the caches (and the workbook) change.
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["P1","P2"],"series":[{"name":"pie-n","values":[7.0,8.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(chart_shape_index(&pptx_path, 0));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let pie = read_zip_entry(&pptx_path, "ppt/charts/chart1.xml");
+        assert_eq!(
+            series_cache_values(&pie, "val"),
+            vec![vec!["7".to_string(), "8".to_string()]],
+            "{pie}"
+        );
+        assert_eq!(
+            category_cache_values(&pie),
+            vec!["P1".to_string(), "P2".to_string()],
+            "{pie}"
+        );
+        assert!(pie.contains("Sheet1!$B$2:$B$3"), "{pie}");
+        assert!(pie.contains("Sheet1!$A$2:$A$3"), "{pie}");
+        assert_eq!(num_cache_pt_counts(&pie), vec![2], "{pie}");
+
+        // Scatter: x stays the numeric index series (R-O13), y carries the new
+        // values and the name cache the new series name.
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["S1","S2"],"series":[{"name":"sc-n","values":[9.0,10.0]}]}"#,
+        );
+        p.slide_index = Some(1);
+        p.shape_index = Some(chart_shape_index(&pptx_path, 1));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let scatter = read_zip_entry(&pptx_path, "ppt/charts/chart2.xml");
+        assert_eq!(
+            series_cache_values(&scatter, "xVal"),
+            vec![vec!["1".to_string(), "2".to_string()]],
+            "{scatter}"
+        );
+        assert_eq!(
+            series_cache_values(&scatter, "yVal"),
+            vec![vec!["9".to_string(), "10".to_string()]],
+            "{scatter}"
+        );
+        assert!(
+            scatter.contains("<c:v>sc-n</c:v>"),
+            "the scatter name cache carries the new name: {scatter}"
+        );
+        assert_eq!(num_cache_pt_counts(&scatter), vec![2, 2], "{scatter}");
+
+        // Bubble: sizes are the absolute values of the new series.
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["B1","B2"],"series":[{"name":"bub-n","values":[4.0,-5.0]}]}"#,
+        );
+        p.slide_index = Some(2);
+        p.shape_index = Some(chart_shape_index(&pptx_path, 2));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let bubble = read_zip_entry(&pptx_path, "ppt/charts/chart3.xml");
+        assert_eq!(
+            series_cache_values(&bubble, "bubbleSize"),
+            vec![vec!["4".to_string(), "5".to_string()]],
+            "{bubble}"
+        );
+        assert_eq!(
+            series_cache_values(&bubble, "yVal"),
+            vec![vec!["4".to_string(), "-5".to_string()]],
+            "{bubble}"
+        );
+        assert_eq!(
+            series_cache_values(&bubble, "xVal"),
+            vec![vec!["1".to_string(), "2".to_string()]],
+            "{bubble}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_set_chart_data_addressing_guards() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("chart-guards.pptx");
+        create_fixture(
+            dir,
+            {
+                let mut create = create_params(&pptx_path, "pptx", None, None);
+                create.slides = Some(vec![chart_slide(
+                    "Chart",
+                    r#"[{"type":"chart","chart_type":"bar","categories":["Q1"],"series":[{"name":"s","values":[1.0]}]}]"#,
+                )]);
+                create
+            },
+        )
+        .await;
+        let shape_index = chart_shape_index(&pptx_path, 0);
+        let data = r#"{"categories":["R1"],"series":[{"name":"n","values":[2.0]}]}"#;
+
+        // Without chart_data.
+        let mut p = edit_params("set_chart_data", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("chart_data{categories, series} is required"),
+            "{v}"
+        );
+
+        // Without slide_index / shape_index.
+        let mut p = set_chart_data_params(&pptx_path, data);
+        p.file_type = Some("pptx".to_string());
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("slide_index is required"),
+            "{v}"
+        );
+        let mut p = set_chart_data_params(&pptx_path, data);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("shape_index is required"),
+            "{v}"
+        );
+
+        // An out-of-range shape index and a shape that is not a chart.
+        let mut p = set_chart_data_params(&pptx_path, data);
+        p.slide_index = Some(0);
+        p.shape_index = Some(99);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("there is no shape at shape_index 99"),
+            "{v}"
+        );
+        let non_chart = (0..4).find(|index| *index != shape_index).expect("a shape");
+        let mut p = set_chart_data_params(&pptx_path, data);
+        p.slide_index = Some(0);
+        p.shape_index = Some(non_chart);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not a chart"),
+            "{v}"
+        );
+
+        // chart_data on any other operation fails loudly.
+        let mut p = edit_params("insert", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.markdown = Some("x".to_string());
+        p.chart_data = Some(serde_json::from_str(data).expect("chart_data"));
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'chart_data' is only supported by operation=\"set_chart_data\""),
+            "{v}"
+        );
+    }
+
+    // ---- round 6 (r6-office-56) 修正轮: P1-1 / P2-1 / P2-3 / P2-4 ----
+
+    /// A deck whose single slide holds a pie chart with two categories.
+    async fn pie_deck(dir: &Path, path: &Path) {
+        create_fixture(dir, {
+            let mut create = create_params(path, "pptx", None, None);
+            create.slides = Some(vec![chart_slide(
+                "Pie",
+                r#"[{"type":"chart","chart_type":"pie","categories":["Q1","Q2"],
+                         "series":[{"name":"s1","values":[1.0,2.0]}]}]"#,
+            )]);
+            create
+        })
+        .await;
+    }
+
+    /// P1-1: a second series on a single-series family (pie/doughnut/bubble) is
+    /// rejected before anything is written (the generator and the workbook only
+    /// handle `series.first()`, so caches and workbook would disagree).
+    #[tokio::test]
+    async fn test_office_edit_set_chart_data_rejects_multi_series_single_series_family() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("pie-multi.pptx");
+        pie_deck(dir, &pptx_path).await;
+        let shape_index = chart_shape_index(&pptx_path, 0);
+
+        // The chart part is patched into a two-series pie (an external deck may
+        // hold one; our generator refuses to produce it).
+        let chart = read_zip_entry(&pptx_path, "ppt/charts/chart1.xml");
+        let series = chart
+            .split("<c:ser>")
+            .nth(1)
+            .map(|rest| format!("<c:ser>{rest}"))
+            .and_then(|rest| {
+                rest.find("</c:ser>")
+                    .map(|end| rest[..end + "</c:ser>".len()].to_string())
+            })
+            .expect("a series element");
+        let second = series.replace("<c:idx val=\"0\"/>", "<c:idx val=\"1\"/>");
+        let patched = chart.replacen(&series, &format!("{series}{second}"), 1);
+        assert_ne!(patched, chart, "{chart}");
+        rewrite_zip(
+            &pptx_path,
+            &[],
+            &[("ppt/charts/chart1.xml", patched.as_str())],
+        );
+        let before = std::fs::read(&pptx_path).unwrap();
+
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2"],"series":[
+                 {"name":"n1","values":[1.0,2.0]},{"name":"n2","values":[3.0,4.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("a pie chart supports a single data series"),
+            "{v}"
+        );
+        assert_eq!(
+            std::fs::read(&pptx_path).unwrap(),
+            before,
+            "a rejected update must not write anything"
+        );
+    }
+
+    /// P2-3: an OOXML cache omits `c:pt` for empty cells (`ptCount` still
+    /// declares the data points) — the point count must come from `c:ptCount`,
+    /// not from the written elements.
+    #[tokio::test]
+    async fn test_office_edit_set_chart_data_accepts_sparse_point_cache() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("sparse.pptx");
+        create_fixture(dir, {
+            let mut create = create_params(&pptx_path, "pptx", None, None);
+            create.slides = Some(vec![chart_slide(
+                "Chart",
+                r#"[{"type":"chart","chart_type":"bar","categories":["Q1","Q2","Q3"],
+                         "series":[{"name":"s1","values":[1.0,2.0,3.0]}]}]"#,
+            )]);
+            create
+        })
+        .await;
+        let shape_index = chart_shape_index(&pptx_path, 0);
+
+        // Drop the middle point of the value cache but keep `ptCount val="3"`.
+        let chart = read_zip_entry(&pptx_path, "ppt/charts/chart1.xml");
+        let sparse = chart.replacen(r#"<c:pt idx="1"><c:v>2</c:v></c:pt>"#, "", 1);
+        assert_ne!(sparse, chart, "{chart}");
+        rewrite_zip(
+            &pptx_path,
+            &[],
+            &[("ppt/charts/chart1.xml", sparse.as_str())],
+        );
+
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2","R3"],"series":[{"name":"n1","values":[7.0,8.0,9.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        let updated = read_zip_entry(&pptx_path, "ppt/charts/chart1.xml");
+        assert_eq!(num_cache_pt_counts(&updated), vec![3], "{updated}");
+        assert_eq!(
+            series_cache_values(&updated, "val"),
+            vec![vec!["7".to_string(), "8".to_string(), "9".to_string()]],
+            "the sparse cache is refilled: {updated}"
+        );
+    }
+
+    /// P2-4: a kept reference (`c:val` of a pie) that points outside the
+    /// workbook layout `set_chart_data` rebuilds is rejected (zero writes)
+    /// instead of leaving the chart aligned with empty cells.
+    #[tokio::test]
+    async fn test_office_edit_set_chart_data_rejects_foreign_reference_layout() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("foreign-ref.pptx");
+        pie_deck(dir, &pptx_path).await;
+        let shape_index = chart_shape_index(&pptx_path, 0);
+
+        let chart = read_zip_entry(&pptx_path, "ppt/charts/chart1.xml");
+        let moved = chart.replacen("Sheet1!$B$2:$B$3", "Sheet1!$C$2:$C$3", 1);
+        assert_ne!(moved, chart, "{chart}");
+        rewrite_zip(
+            &pptx_path,
+            &[],
+            &[("ppt/charts/chart1.xml", moved.as_str())],
+        );
+        let before = std::fs::read(&pptx_path).unwrap();
+
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2"],"series":[{"name":"n1","values":[1.0,2.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        let error = v["error"].as_str().unwrap_or_default().to_string();
+        assert!(error.contains("c:val reference 'Sheet1!$C$2:$C$3'"), "{v}");
+        assert!(error.contains("Sheet1!$B$2:$B$3"), "{v}");
+        assert_eq!(
+            std::fs::read(&pptx_path).unwrap(),
+            before,
+            "a rejected update must not write anything"
+        );
+
+        // The same chart with the canonical reference is accepted (the check
+        // rejects only real misalignments).
+        let canonical = moved.replacen("Sheet1!$C$2:$C$3", "Sheet1!$B$2:$B$3", 1);
+        rewrite_zip(
+            &pptx_path,
+            &[],
+            &[("ppt/charts/chart1.xml", canonical.as_str())],
+        );
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2"],"series":[{"name":"n1","values":[1.0,2.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+    }
+
+    /// P3-1 (修正轮): a series name spelled literally (`<c:tx><c:v>…</c:v></c:tx>`,
+    /// a simple form external decks use) is replaced as well.
+    #[tokio::test]
+    async fn test_office_edit_set_chart_data_updates_literal_series_name() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("literal-name.pptx");
+        pie_deck(dir, &pptx_path).await;
+        let shape_index = chart_shape_index(&pptx_path, 0);
+
+        // The series title is rewritten into the literal `c:v` spelling.
+        let chart = read_zip_entry(&pptx_path, "ppt/charts/chart1.xml");
+        let mut root = chart_root(&chart);
+        let title_tx = {
+            let chart_node = root
+                .children
+                .iter_mut()
+                .find(|child| child.local_name == "chart")
+                .expect("c:chart");
+            let plot_area = chart_node
+                .children
+                .iter_mut()
+                .find(|child| child.local_name == "plotArea")
+                .expect("c:plotArea");
+            let chart_type = plot_area
+                .children
+                .iter_mut()
+                .find(|child| child.local_name.ends_with("Chart"))
+                .expect("chart type node");
+            let series = chart_type
+                .children
+                .iter_mut()
+                .find(|child| child.local_name == "ser")
+                .expect("c:ser");
+            let title = series
+                .children
+                .iter_mut()
+                .find(|child| child.local_name == "title")
+                .expect("c:title");
+            title
+                .children
+                .iter_mut()
+                .find(|child| child.local_name == "tx")
+                .expect("c:tx")
+        };
+        title_tx.children.clear();
+        let mut literal = ppt_rs::oxml::xmlchemy::XmlElement::new("c:v");
+        literal.text = "Literal".to_string();
+        title_tx.add_child(literal);
+        let patched = crate::mcp::tools::office::edit_pptx::serialize_slide_xml(&root, &chart);
+        assert!(patched.contains("<c:v>Literal</c:v>"), "{patched}");
+        rewrite_zip(
+            &pptx_path,
+            &[],
+            &[("ppt/charts/chart1.xml", patched.as_str())],
+        );
+
+        let mut p = set_chart_data_params(
+            &pptx_path,
+            r#"{"categories":["R1","R2"],"series":[{"name":"renamed","values":[1.0,2.0]}]}"#,
+        );
+        p.slide_index = Some(0);
+        p.shape_index = Some(shape_index);
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let updated = read_zip_entry(&pptx_path, "ppt/charts/chart1.xml");
+        assert!(updated.contains("<c:v>renamed</c:v>"), "{updated}");
+        assert!(!updated.contains("Literal"), "{updated}");
+    }
+
+    // ---- round 6 (r6-office-56): insert_image transforms (F-O12) ----
+    /// 4x2 PNG whose columns carry distinct red levels (crop/rotate fixtures).
+    fn write_pixel_png(dir: &Path) -> std::path::PathBuf {
+        let mut image = image::RgbImage::from_pixel(4, 2, image::Rgb([0, 0, 0]));
+        for x in 0..4u32 {
+            for y in 0..2u32 {
+                image.put_pixel(x, y, image::Rgb([(x as u8) * 60 + 10, 20, 200]));
+            }
+        }
+        let path = dir.join("pixels.png");
+        image.save(&path).unwrap();
+        path
+    }
+
+    /// The single media part of a DOCX (the inserted image bytes).
+    fn docx_media_bytes(path: &Path) -> Vec<u8> {
+        let name = {
+            let data = std::fs::read(path).unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).unwrap();
+            (0..archive.len())
+                .map(|index| archive.by_index(index).unwrap().name().to_string())
+                .find(|name| name.starts_with("word/media/") && !name.ends_with('/'))
+                .expect("a media part")
+        };
+        read_zip_bytes(path, &name)
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_insert_image_applies_transforms_at_insert_time() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let docx_path = dir.join("transform.docx");
+        create_fixture(
+            dir,
+            create_params(&docx_path, "docx", Some("# Doc\n\nbody"), None),
+        )
+        .await;
+        let png = write_pixel_png(dir);
+        let original = std::fs::read(&png).unwrap();
+
+        let mut p = edit_params("insert_image", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.image_path = Some(png.to_string_lossy().to_string());
+        p.image_options = Some(
+            serde_json::from_str(
+                r#"{"width":1.0,"crop":{"x":0,"y":0,"width":2,"height":1},"rotation":90,"grayscale":true}"#,
+            )
+            .expect("image options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        // The transform happens in memory: the source file is untouched.
+        assert_eq!(
+            std::fs::read(&png).unwrap(),
+            original,
+            "source must survive"
+        );
+
+        // The inserted image is the 2x1 crop rotated by 90 degrees (1x2) and
+        // converted to grayscale.
+        let media = docx_media_bytes(&docx_path);
+        let inserted = image::load_from_memory(&media).expect("decode the inserted image");
+        assert_eq!((inserted.width(), inserted.height()), (1, 2));
+        let pixel = inserted.to_rgb8();
+        let pixel = pixel.get_pixel(0, 0);
+        assert_eq!(
+            (pixel[0], pixel[1]),
+            (pixel[1], pixel[2]),
+            "grayscale must set r=g=b: {pixel:?}"
+        );
+
+        // The extent keeps the transformed aspect ratio (1 in wide, 2 in tall).
+        let document = read_zip_entry(&docx_path, "word/document.xml");
+        assert!(document.contains(r#"cx="914400""#), "{document}");
+        assert!(document.contains(r#"cy="1828800""#), "{document}");
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_insert_image_transform_rejections_are_loud() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let docx_path = dir.join("transform-reject.docx");
+        create_fixture(dir, create_params(&docx_path, "docx", Some("# Doc"), None)).await;
+        let png = write_pixel_png(dir);
+        let before = std::fs::read(&docx_path).unwrap();
+
+        for (options, expected) in [
+            (
+                r#"{"crop":{"x":3,"y":1,"width":2,"height":2}}"#,
+                "out of bounds",
+            ),
+            (r#"{"crop":{"x":0,"y":0,"width":0,"height":1}}"#, "positive"),
+            (r#"{"rotation":45}"#, "multiple of 90"),
+        ] {
+            let mut p = edit_params("insert_image", &docx_path);
+            p.file_type = Some("docx".to_string());
+            p.image_path = Some(png.to_string_lossy().to_string());
+            p.image_options = Some(serde_json::from_str(options).expect("image options"));
+            let v = run_edit(p, dir).await;
+            assert_eq!(v["success"], false, "{options}: {v}");
+            let error = v["error"].as_str().unwrap_or_default().to_string();
+            assert!(error.contains(expected), "{options}: {v}");
+            assert_eq!(
+                std::fs::read(&docx_path).unwrap(),
+                before,
+                "a rejected transform must not write anything ({options})"
+            );
+        }
+
+        // The out-of-bounds message names the actual image size.
+        let mut p = edit_params("insert_image", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.image_path = Some(png.to_string_lossy().to_string());
+        p.image_options = Some(
+            serde_json::from_str(r#"{"crop":{"x":3,"y":1,"width":2,"height":2}}"#)
+                .expect("image options"),
+        );
+        let v = run_edit(p, dir).await;
+        assert!(
+            v["error"].as_str().unwrap_or_default().contains("4x2"),
+            "{v}"
+        );
+    }
+
+    // ---- round 6 (r6-office-56): insert location="placeholder" (F-O14) ----
+
+    /// Injects an external-style `p:ph` placeholder into `slide1.xml` of a
+    /// generated deck (our own pages carry plain text boxes instead).
+    fn inject_title_placeholder(path: &Path) {
+        let xml = read_zip_entry(path, "ppt/slides/slide1.xml");
+        let placeholder = r#"<p:sp><p:nvSpPr><p:cNvPr id="900" name="Title Placeholder 1"/><p:cNvSpPr><p:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="274638"/><a:ext cx="8229600" cy="1143000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="2800"/><a:t>Old placeholder text</a:t></a:r></a:p></p:txBody></p:sp>"#;
+        let updated = xml.replace("</p:spTree>", &format!("{placeholder}</p:spTree>"));
+        assert!(updated.contains(r#"<p:ph type="title"/>"#), "{updated}");
+        rewrite_zip(path, &[], &[("ppt/slides/slide1.xml", updated.as_str())]);
+    }
+
+    /// Injects a `p:ph` placeholder whose body paragraph is the empty
+    /// `a:pPr` + `a:endParaRPr` spelling external decks use (P2-2 fixture).
+    fn inject_empty_title_placeholder(path: &Path) {
+        let xml = read_zip_entry(path, "ppt/slides/slide1.xml");
+        let placeholder = r#"<p:sp><p:nvSpPr><p:cNvPr id="901" name="Title Placeholder 1"/><p:cNvSpPr><p:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="274638"/><a:ext cx="8229600" cy="1143000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr lvl="0"/><a:endParaRPr lang="en-US" sz="1200"/></a:p></p:txBody></p:sp>"#;
+        let updated = xml.replace("</p:spTree>", &format!("{placeholder}</p:spTree>"));
+        assert!(updated.contains(r#"<a:pPr lvl="0"/>"#), "{updated}");
+        rewrite_zip(path, &[], &[("ppt/slides/slide1.xml", updated.as_str())]);
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_insert_fills_placeholder_body() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("placeholder.pptx");
+        create_pptx_deck(dir, &pptx_path, vec![pptx_slide("", &["bullet"])]).await;
+        inject_title_placeholder(&pptx_path);
+        let before = read_zip_entry(&pptx_path, "ppt/slides/slide1.xml");
+        let shapes_before = before.matches("<p:sp>").count();
+
+        let mut p = edit_params("insert", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.location = Some("placeholder".to_string());
+        p.element_type = Some("title".to_string());
+        p.new_string = Some("Filled title\ntwo lines".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert!(
+            v["preview"]
+                .to_string()
+                .contains("Filled the type=title idx=(none) placeholder"),
+            "{v}"
+        );
+
+        let after = read_zip_entry(&pptx_path, "ppt/slides/slide1.xml");
+        // The placeholder body carries the new text; the template run's
+        // properties survive and no shape was added.
+        assert!(after.contains("<a:t>Filled title</a:t>"), "{after}");
+        assert!(after.contains("<a:t>two lines</a:t>"), "{after}");
+        assert!(!after.contains("Old placeholder text"), "{after}");
+        assert!(after.contains(r#"sz="2800""#), "{after}");
+        assert!(after.contains(r#"<p:ph type="title"/>"#), "{after}");
+        assert_eq!(after.matches("<p:sp>").count(), shapes_before, "{after}");
+
+        // A selector that matches nothing fails with the available list.
+        let mut p = edit_params("insert", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.location = Some("placeholder".to_string());
+        p.element_type = Some("subTitle".to_string());
+        p.new_string = Some("x".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        let error = v["error"].as_str().unwrap_or_default().to_string();
+        assert!(
+            error.contains("no placeholder matches 'type=subtitle'"),
+            "{v}"
+        );
+        // D12: the generator's own shapes now carry their placeholder too, so
+        // the available list is a set — only its content is asserted here.
+        assert!(error.contains("available:"), "{v}");
+        assert!(error.contains("type=title"), "{v}");
+    }
+
+    /// 修正轮 P2-2: filling a placeholder whose paragraph has no run must keep
+    /// the CT_TextParagraph order (`a:pPr` → `a:r` → `a:endParaRPr`).
+    #[tokio::test]
+    async fn test_office_edit_insert_placeholder_keeps_paragraph_child_order() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("placeholder-order.pptx");
+        create_pptx_deck(dir, &pptx_path, vec![pptx_slide("", &["bullet"])]).await;
+        inject_empty_title_placeholder(&pptx_path);
+
+        let mut p = edit_params("insert", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.location = Some("placeholder".to_string());
+        p.element_type = Some("title".to_string());
+        p.new_string = Some("Ordered".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let slide = read_zip_entry(&pptx_path, "ppt/slides/slide1.xml");
+        let paragraph = slide
+            .split("<a:p>")
+            .find(|chunk| chunk.contains("<a:t>Ordered</a:t>"))
+            .expect("the filled paragraph");
+        let p_pr = paragraph.find("<a:pPr").expect("a:pPr");
+        let run = paragraph.find("<a:r>").expect("a:r");
+        let end = paragraph.find("<a:endParaRPr").expect("a:endParaRPr");
+        assert!(
+            p_pr < run && run < end,
+            "a:pPr must come first and a:endParaRPr last: {paragraph}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_office_edit_insert_placeholder_guards() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dir = temp_dir.path();
+        let pptx_path = dir.join("placeholder-guards.pptx");
+        create_pptx_deck(dir, &pptx_path, vec![pptx_slide("One", &["a"])]).await;
+
+        // element_type is required.
+        let mut p = edit_params("insert", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.location = Some("placeholder".to_string());
+        p.new_string = Some("x".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("element_type is required for location=\"placeholder\""),
+            "{v}"
+        );
+
+        // find_text does not address a placeholder.
+        let mut p = edit_params("insert", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.slide_index = Some(0);
+        p.location = Some("placeholder".to_string());
+        p.element_type = Some("title".to_string());
+        p.find_text = Some("One".to_string());
+        p.new_string = Some("x".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not used with location=\"placeholder\""),
+            "{v}"
+        );
+
+        // The location is PPTX-only and insert-only.
+        let docx_path = dir.join("placeholder.docx");
+        create_fixture(dir, create_params(&docx_path, "docx", Some("# D"), None)).await;
+        let mut p = edit_params("insert", &docx_path);
+        p.file_type = Some("docx".to_string());
+        p.location = Some("placeholder".to_string());
+        p.element_type = Some("title".to_string());
+        p.new_string = Some("x".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("only supported for file_type=\"pptx\""),
+            "{v}"
+        );
+
+        let mut p = edit_params("replace", &pptx_path);
+        p.file_type = Some("pptx".to_string());
+        p.location = Some("placeholder".to_string());
+        p.new_string = Some("x".to_string());
+        let v = run_edit(p, dir).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("only supported by operation=\"insert\""),
+            "{v}"
+        );
+    }
+
+    // ========================================================================
+    // fullfix RUN-2B regression tests (P1-2 / P2-1 / P3-3)
+    // ========================================================================
+
+    fn write_multi_page_pdf(path: &Path, texts: &[&str]) {
+        crate::mcp::tools::office::test_fixtures::write_test_pdf(path, texts);
+    }
+
+    fn page_texts(path: &Path) -> Vec<String> {
+        let doc = lopdf::Document::load(path).expect("load PDF");
+        let mut pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+        pages.sort();
+        pages
+            .iter()
+            .map(|page| {
+                doc.extract_text(&[*page])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// P1-2: every parameter combination of `pdf_move_page` used to be rejected
+    /// by the operation-scope guards, which made the operation unreachable. The
+    /// single form (`page_index` + `to_index`) and the block form
+    /// (`page_indices` + `to_index`) both work now, and the illegal
+    /// combinations fail with a readable message.
+    #[tokio::test]
+    async fn p1_2_move_page_single_and_block_forms() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("move.pdf");
+        write_multi_page_pdf(&path, &["A", "B", "C", "D"]);
+
+        // Single page: front to back.
+        let mut p = edit_params("pdf_move_page", &path);
+        p.page_index = Some(0);
+        p.to_index = Some(3);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(page_texts(&path), vec!["B", "C", "D", "A"]);
+
+        // Block of two pages, moved to the front in the given order.
+        let mut p = edit_params("pdf_move_page", &path);
+        p.page_indices = Some(vec![3, 1]);
+        p.to_index = Some(0);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(page_texts(&path), vec!["A", "C", "B", "D"]);
+
+        // Block to the end.
+        let mut p = edit_params("pdf_move_page", &path);
+        p.page_indices = Some(vec![0, 1]);
+        p.to_index = Some(2);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(page_texts(&path), vec!["B", "D", "A", "C"]);
+
+        // Same position: a no-op success that explains itself.
+        let mut p = edit_params("pdf_move_page", &path);
+        p.page_index = Some(1);
+        p.to_index = Some(1);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+        assert!(
+            v["preview"][0]
+                .as_str()
+                .unwrap_or_default()
+                .contains("nothing to move"),
+            "{v}"
+        );
+        assert_eq!(page_texts(&path), vec!["B", "D", "A", "C"]);
+
+        // Illegal combinations: no selection, both selections, out-of-range.
+        let before = std::fs::read(&path).unwrap();
+        let mut p = edit_params("pdf_move_page", &path);
+        p.to_index = Some(0);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("requires 'to_index' plus exactly one of"),
+            "{v}"
+        );
+
+        let mut p = edit_params("pdf_move_page", &path);
+        p.page_index = Some(0);
+        p.page_indices = Some(vec![1]);
+        p.to_index = Some(0);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("mutually exclusive"),
+            "{v}"
+        );
+
+        let mut p = edit_params("pdf_move_page", &path);
+        p.page_indices = Some(vec![0, 1, 2]);
+        p.to_index = Some(2);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("to_index 2 out of range (0-1) for a block of 3 page(s)"),
+            "{v}"
+        );
+
+        let mut p = edit_params("pdf_move_page", &path);
+        p.page_index = Some(0);
+        p.to_index = Some(9);
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], false, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("to_index 9 out of range"),
+            "{v}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a rejected move must not write"
+        );
+    }
+
+    /// P2-1: the xlsx `format` face is out of scope (the Office plan keeps the
+    /// rebuild-lossy xlsx surface as-is), so the error must be accurate instead
+    /// of promising a DOCX/PPTX feature on xlsx.
+    #[tokio::test]
+    async fn p2_1_xlsx_format_reports_an_actionable_error() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let xlsx_path = temp_dir.path().join("format.xlsx");
+        create_fixture(
+            temp_dir.path(),
+            create_params(
+                &xlsx_path,
+                "xlsx",
+                None,
+                Some(vec![SheetInput {
+                    name: "Data".to_string(),
+                    rows: vec![vec!["a".to_string(), "b".to_string()]],
+                }]),
+            ),
+        )
+        .await;
+
+        let table_options =
+            r#"{"target":"table","table":{"header_fill":"FFD700","align":"center"}}"#;
+        for (options, format_type) in [(Some(table_options), None), (None, Some("bold"))] {
+            let before = std::fs::read(&xlsx_path).unwrap();
+            let mut p = edit_params("format", &xlsx_path);
+            p.format_options = options.map(|json| serde_json::from_str(json).expect("options"));
+            p.format_type = format_type.map(str::to_string);
+            let v = run_edit(p, temp_dir.path()).await;
+            assert_eq!(v["success"], false, "{v}");
+            let error = v["error"].as_str().unwrap_or_default().to_string();
+            assert!(error.contains("is not supported for XLSX"), "{v}");
+            assert!(error.contains("operation=\"set_cell\""), "{v}");
+            assert!(
+                !error.contains("only supported for DOCX and PPTX"),
+                "the message must not promise xlsx support: {v}"
+            );
+            assert_eq!(std::fs::read(&xlsx_path).unwrap(), before);
+        }
+
+        // The DOCX face is unaffected.
+        let docx_path = temp_dir.path().join("format.docx");
+        create_fixture(
+            temp_dir.path(),
+            create_params(&docx_path, "docx", Some("Hello world"), None),
+        )
+        .await;
+        let mut p = edit_params("format", &docx_path);
+        p.find_text = Some("Hello".to_string());
+        p.format_type = Some("bold".to_string());
+        let v = run_edit(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+    }
+
+    /// P3-3: `new_string` is documented as the text of `pdf_insert_text` too,
+    /// so the schema no longer leaves the required parameter undiscoverable.
+    #[test]
+    fn p3_3_new_string_description_covers_insert_text() {
+        let schema =
+            serde_json::to_value(rmcp::schemars::schema_for!(OfficeParams)).expect("schema");
+        let description = schema["properties"]["new_string"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(description.contains("pdf_insert_text"), "{description}");
+        assert!(description.contains("replace_text"), "{description}");
     }
 }

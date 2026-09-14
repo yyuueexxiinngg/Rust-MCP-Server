@@ -11,7 +11,7 @@ pub fn get_office_document_stats(data: &[u8], ext: &str) -> OfficeDocStats {
     match ext.to_lowercase().as_str() {
         "docx" => OfficeDocStats {
             pages: None,
-            words: None,
+            words: Some(count_docx_words(data)),
             characters: Some(count_docx_chars(data)),
             images: Some(count_docx_images(data)),
             sheets: None,
@@ -74,6 +74,25 @@ pub fn count_docx_chars(data: &[u8]) -> usize {
     }
 }
 
+/// D14: the word count of a DOCX.
+///
+/// `docProps/app.xml` is optional in OOXML and the generator writes it empty
+/// (`<Properties/>`), so `Words`/`Pages` there are never populated for
+/// tool-produced documents. The count is therefore taken from the extracted
+/// text — the same source [`count_docx_chars`] uses — and a token only counts
+/// when it carries an alphanumeric character, so markdown markers (`##`, `-`,
+/// `---`, table pipes) do not inflate it. A CJK run without spaces counts as
+/// one token, exactly like the whitespace tokenisation it is.
+pub fn count_docx_words(data: &[u8]) -> usize {
+    match crate::utils::office_extract::extract_docx_text(data) {
+        Ok(text) => text
+            .split_whitespace()
+            .filter(|token| token.chars().any(char::is_alphanumeric))
+            .count(),
+        Err(_) => 0,
+    }
+}
+
 pub fn count_docx_images(data: &[u8]) -> usize {
     use docx_rs::*;
 
@@ -111,7 +130,13 @@ fn count_pptx_images(data: &[u8]) -> usize {
     for i in 0..archive.len() {
         if let Ok(file) = archive.by_index(i) {
             let name = file.name();
-            if name.starts_with("ppt/media/") || name.starts_with("ppt/slides/_rels/") {
+            // D15: media files only. Counting `ppt/slides/_rels/` too made the
+            // number meaningless (11 for a single-picture deck) and disagreed
+            // with `read_mode=images`; directory entries are not images either.
+            if file.is_dir() {
+                continue;
+            }
+            if name.starts_with("ppt/media/") {
                 count += 1;
             }
         }

@@ -29,6 +29,7 @@ fn create_test_config() -> AppConfig {
         allowed_hosts: None,
         disable_allowed_hosts: false,
         git_allowed_hosts: None,
+        allowed_origins: None,
         git_allow_write: false,
         git_allow_network: false,
         preset: "minimal".to_string(),
@@ -39,6 +40,7 @@ fn create_test_config() -> AppConfig {
         web_search_provider: "duckduckgo".to_string(),
         moonshot_search_url: None,
         moonshot_api_key: None,
+        pdf_render_engine: None,
     }
 }
 
@@ -109,6 +111,16 @@ async fn test_mcp_list_tools() {
     let tool_names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
     assert!(tool_names.contains(&"Glob".to_string()));
     assert!(tool_names.contains(&"Read".to_string()));
+    // Tool surface is 20 tools after FileStat was removed (no replacement).
+    assert_eq!(
+        tool_names.len(),
+        20,
+        "tool surface must be 20: {tool_names:?}"
+    );
+    assert!(
+        !tool_names.contains(&"FileStat".to_string()),
+        "FileStat must be gone: {tool_names:?}"
+    );
 }
 
 #[tokio::test]
@@ -472,9 +484,13 @@ async fn test_mcp_grep_searches_office_docx() {
     );
 }
 
-/// T13b (§9.2): FileStat keeps returning document_stats for Office files.
+/// Package E (base-tools §2.1.1) replacement for the removed T13b:
+/// `document_stats` is now carried by Office `read_mode="info"`. The payload
+/// follows the F-O6 contract (`format:"info"` + `properties` +
+/// `stats{document_type,pages,words,characters,images,sheets}`, fields that do
+/// not apply are null).
 #[tokio::test]
-async fn test_mcp_file_stat_returns_office_document_stats() {
+async fn test_mcp_office_read_mode_info_stats() {
     let temp_dir = tempfile::tempdir().unwrap();
     let dir = temp_dir.path();
     let mut config = create_test_config();
@@ -483,7 +499,7 @@ async fn test_mcp_file_stat_returns_office_document_stats() {
     state.init_tools(get_all_tools()).await;
     let handler = McpHandler::new(state, &config);
 
-    let docx_path = dir.join("stat_fixture.docx").to_string_lossy().to_string();
+    let docx_path = dir.join("info_fixture.docx").to_string_lossy().to_string();
     let ctx = make_context().await;
     let request: CallToolRequestParams = serde_json::from_value(serde_json::json!({
         "name": "Office",
@@ -491,7 +507,7 @@ async fn test_mcp_file_stat_returns_office_document_stats() {
             "operation": "create",
             "file_type": "docx",
             "path": docx_path.clone(),
-            "markdown": "# Stat fixture\n\nbody text for document_stats"
+            "markdown": "# Info fixture\n\nbody text for read_mode=info stats"
         }
     }))
     .unwrap();
@@ -506,16 +522,21 @@ async fn test_mcp_file_stat_returns_office_document_stats() {
 
     let ctx = make_context().await;
     let request: CallToolRequestParams = serde_json::from_value(serde_json::json!({
-        "name": "FileStat",
-        "arguments": { "paths": [docx_path] }
+        "name": "Office",
+        "arguments": {
+            "operation": "read",
+            "file_type": "docx",
+            "path": docx_path,
+            "read_mode": "info"
+        }
     }))
     .unwrap();
     let result = handler.call_tool(request, ctx).await;
-    assert!(result.is_ok(), "FileStat failed: {:?}", result);
+    assert!(result.is_ok(), "Office read failed: {:?}", result);
     let call_result = complete(result.unwrap());
     assert!(
         !call_result.is_error.unwrap_or(false),
-        "FileStat returned error: {:?}",
+        "Office read returned error: {:?}",
         call_result
     );
     let content_text = call_result
@@ -525,14 +546,23 @@ async fn test_mcp_file_stat_returns_office_document_stats() {
         .map(|t| t.text.clone())
         .unwrap_or_default();
     let parsed: serde_json::Value =
-        serde_json::from_str(&content_text).expect("FileStat should return JSON");
-    let stats = &parsed[0]["document_stats"];
-    assert!(
-        !stats.is_null(),
-        "document_stats missing for DOCX: {content_text}"
-    );
+        serde_json::from_str(&content_text).expect("read_mode=info should return JSON");
+    assert_eq!(parsed["success"], true, "{content_text}");
+    assert_eq!(parsed["format"], "info", "{content_text}");
+    assert!(parsed["properties"].is_object(), "{content_text}");
+    let stats = &parsed["stats"];
+    assert_eq!(stats["document_type"], "docx", "{content_text}");
     assert!(
         stats["characters"].as_u64().unwrap_or(0) > 0,
-        "document_stats.characters should be > 0: {content_text}"
+        "stats.characters should be > 0: {content_text}"
     );
+    assert_eq!(stats["pages"], serde_json::Value::Null, "{content_text}");
+    // D14: `docProps/app.xml` statistics are optional (the generator writes an
+    // empty `<Properties/>`), so the DOCX word count comes from the text.
+    assert!(
+        stats["words"].as_u64().unwrap_or(0) > 0,
+        "stats.words should be > 0: {content_text}"
+    );
+    assert_eq!(stats["sheets"], serde_json::Value::Null, "{content_text}");
+    assert!(stats["images"].is_number(), "{content_text}");
 }

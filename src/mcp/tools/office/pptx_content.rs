@@ -19,12 +19,15 @@
 //! every element-generated shape carries an explicit id, and a mismatch fails
 //! the whole call instead of formatting the wrong shape.
 //!
-//! Scope limits (plan §5.11, kept deliberately narrow): no chart/notes/rel
+//! Scope limits (plan §5.11, kept deliberately narrow): no notes/rel
 //! post-processing, and `elements` never touches existing slides of a file —
 //! `create` builds a new deck, so only the pages of this call are affected.
+//! Chart parts **are** rewritten (round 6 batch 1, F-O1): each `Chart` element
+//! records a [`ChartPlan`] and the pass rebuilds `ppt/charts/chart{k}.xml`
+//! (family-specific references + `c:ptCount`) and its embedded workbook.
 
 use super::docx_content::{FontSpec, ListItem, TableOptions};
-use super::{ParagraphFormatSpec, TextFormatSpec};
+use super::{pptx_package, ChartDataSpec, ParagraphFormatSpec, TextFormatSpec};
 use crate::tool_err;
 use crate::utils::file_utils::ensure_path_within_working_dir;
 use ppt_rs::generator::{CellAlign, CellVAlign};
@@ -88,10 +91,12 @@ pub enum SlideElement {
         width: Option<f64>,
         #[schemars(description = "Table height in inches (default 3.0), split across the rows")]
         height: Option<f64>,
+        // Boxed so the enum stays small (clippy::large_enum_variant); the JSON
+        // shape and the schemars schema are unchanged.
         #[schemars(
             description = "Table options: header | header_fill | column_widths | align | vertical_align (style/border/cell_padding/merge are DOCX-only)"
         )]
-        options: Option<TableOptions>,
+        options: Option<Box<TableOptions>>,
     },
     /// Chart; created from data (existing charts are never modified, §11).
     Chart {
@@ -106,13 +111,17 @@ pub enum SlideElement {
         #[schemars(description = "Chart title (default empty)")]
         title: Option<String>,
         #[schemars(
-            description = "Legend position; the generator always writes a right legend, so only \"right\" is accepted"
+            description = "Legend position: right (default) | left | top | bottom | none (removes the legend)"
         )]
         legend: Option<String>,
         #[schemars(
-            description = "Data labels; the generator writes none, so only false is accepted"
+            description = "Data labels: true writes value labels; false/omitted keeps the generator's default (no labels)"
         )]
         data_labels: Option<bool>,
+        #[schemars(
+            description = "Axis titles; x sets the category (scatter/bubble: x value) axis, y the value axis; not available for pie/doughnut"
+        )]
+        axis_titles: Option<AxisTitles>,
         #[schemars(description = "Left position in inches (default 0.5)")]
         left: Option<f64>,
         #[schemars(description = "Top position in inches (default 1.2)")]
@@ -206,6 +215,22 @@ pub struct SeriesSpec {
     pub name: String,
     #[schemars(description = "Data values (same length as the category list)")]
     pub values: Vec<f64>,
+    #[schemars(description = "Series color \"RRGGBB\" (# optional)")]
+    pub color: Option<String>,
+}
+
+/// Axis titles of a chart (`axis_titles`).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AxisTitles {
+    #[schemars(
+        description = "Category axis (bar/line/area/radar/stock/combo) or x value axis (scatter/bubble) title"
+    )]
+    pub x: Option<String>,
+    #[schemars(
+        description = "Value axis title (bar/line/area/radar/stock/combo and scatter/bubble)"
+    )]
+    pub y: Option<String>,
 }
 
 // ============================================================================
@@ -231,7 +256,7 @@ const CHART_DEFAULT: (f64, f64, f64, f64) = (0.5, 1.2, 9.0, 4.5);
 /// Default image origin in inches.
 const IMAGE_DEFAULT_LEFT_TOP: (f64, f64) = (0.5, 0.5);
 /// Default header row fill (same value as the DOCX table face).
-const DEFAULT_HEADER_FILL: &str = "D9E2F3";
+pub(crate) const DEFAULT_HEADER_FILL: &str = "D9E2F3";
 /// Bullet glyphs cycled by list level.
 const BULLET_CHARS: [&str; 3] = ["\u{2022}", "\u{25E6}", "\u{25AA}"];
 /// Bullet indentation per level (EMU): marL grows, indent hangs.
@@ -346,7 +371,10 @@ fn normalize_color(
 
 /// Scope-free half of [`normalize_color`] (shared with the edit-side
 /// formatting path, F-P7/F-P11).
-fn normalize_color_plain(value: Option<&str>, field: &str) -> Result<Option<String>, String> {
+pub(crate) fn normalize_color_plain(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, String> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
@@ -359,6 +387,19 @@ fn normalize_color_plain(value: Option<&str>, field: &str) -> Result<Option<Stri
     Ok(Some(hex.to_ascii_uppercase()))
 }
 
+/// Converts an inch value to EMU with the shared range check (`allow_zero`
+/// admits 0 — positions do, sizes do not).
+fn emu_from_inches(value: f64, field: &str, allow_zero: bool) -> Result<u32, String> {
+    let lower = if allow_zero { 0.0 } else { f64::EPSILON };
+    if !value.is_finite() || value < lower || value > 100.0 {
+        return Err(format!(
+            "invalid {field} {value}: use a value between {} and 100 inches.",
+            if allow_zero { "0" } else { "0 (exclusive)" }
+        ));
+    }
+    Ok((value * EMU_PER_INCH).round() as u32)
+}
+
 /// Converts an optional inch value to EMU, applying the element default.
 fn inches(
     value: Option<f64>,
@@ -367,15 +408,7 @@ fn inches(
     field: &str,
     allow_zero: bool,
 ) -> Result<u32, String> {
-    let value = value.unwrap_or(default);
-    let lower = if allow_zero { 0.0 } else { f64::EPSILON };
-    if !value.is_finite() || value < lower || value > 100.0 {
-        return Err(scope.err(format!(
-            "invalid {field} {value}: use a value between {} and 100 inches.",
-            if allow_zero { "0" } else { "0 (exclusive)" }
-        )));
-    }
-    Ok((value * EMU_PER_INCH).round() as u32)
+    emu_from_inches(value.unwrap_or(default), field, allow_zero).map_err(|e| scope.err(e))
 }
 
 /// Converts an optional point value to EMU, applying the element default.
@@ -448,6 +481,146 @@ fn lookup_key(value: &str) -> String {
 }
 
 // ============================================================================
+// Chart rewrite plan (F-O1): family-specific references + embedded workbook
+// ============================================================================
+
+/// Chart family. The rewrite rules of the chart pass are applied **per
+/// family** and never with one shared rule (plan §3.2; R-O11): the category
+/// family has both a wrong reference and wrong point indices, pie/doughnut/
+/// scatter/bubble are self-consistent apart from the missing `c:ptCount`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChartFamily {
+    /// bar / line / area / radar / stock / combo (`generate_series_data`).
+    Categories,
+    Pie,
+    Doughnut,
+    Scatter,
+    Bubble,
+}
+
+impl ChartFamily {
+    fn of(chart_type: ChartType) -> Self {
+        match chart_type {
+            ChartType::Bar
+            | ChartType::BarHorizontal
+            | ChartType::BarStacked
+            | ChartType::BarStacked100
+            | ChartType::Line
+            | ChartType::LineMarkers
+            | ChartType::LineStacked
+            | ChartType::Area
+            | ChartType::AreaStacked
+            | ChartType::AreaStacked100
+            | ChartType::Radar
+            | ChartType::RadarFilled
+            | ChartType::StockHLC
+            | ChartType::StockOHLC
+            | ChartType::Combo => Self::Categories,
+            ChartType::Pie => Self::Pie,
+            ChartType::Doughnut => Self::Doughnut,
+            ChartType::Scatter | ChartType::ScatterLines | ChartType::ScatterSmooth => {
+                Self::Scatter
+            }
+            ChartType::Bubble => Self::Bubble,
+        }
+    }
+
+    /// Root node names a chart part of this family may use. `combo` emits two
+    /// chart nodes (`c:barChart` + `c:lineChart`) ⇒ the check is a set
+    /// membership, not an equality (plan §3.3).
+    fn allowed_roots(self) -> &'static [&'static str] {
+        match self {
+            Self::Categories => &[
+                "barChart",
+                "lineChart",
+                "areaChart",
+                "radarChart",
+                "stockChart",
+            ],
+            Self::Pie => &["pieChart"],
+            Self::Doughnut => &["doughnutChart"],
+            Self::Scatter => &["scatterChart"],
+            Self::Bubble => &["bubbleChart"],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Categories => "categories",
+            Self::Pie => "pie",
+            Self::Doughnut => "doughnut",
+            Self::Scatter => "scatter",
+            Self::Bubble => "bubble",
+        }
+    }
+
+    /// Pie/doughnut are the only families without axes (no `axis_titles`).
+    fn has_axes(self) -> bool {
+        !matches!(self, Self::Pie | Self::Doughnut)
+    }
+
+    /// Families whose generator reads `chart.series.first()` only: a second
+    /// series would be dropped silently (X-10/D-15①).
+    fn single_series_only(self) -> bool {
+        matches!(self, Self::Pie | Self::Doughnut | Self::Bubble)
+    }
+}
+
+/// Requested legend placement (`legend` chart parameter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChartLegend {
+    Right,
+    Left,
+    Top,
+    Bottom,
+    /// `none`: the whole `<c:legend>` is removed.
+    Hidden,
+}
+
+impl ChartLegend {
+    /// `c:legendPos@val`, or `None` when the legend must be removed.
+    fn position(self) -> Option<&'static str> {
+        match self {
+            Self::Right => Some("r"),
+            Self::Left => Some("l"),
+            Self::Top => Some("t"),
+            Self::Bottom => Some("b"),
+            Self::Hidden => None,
+        }
+    }
+}
+
+/// One series of a [`ChartPlan`].
+#[derive(Debug, Clone)]
+pub(crate) struct ChartSeriesPlan {
+    pub(crate) name: String,
+    pub(crate) values: Vec<f64>,
+}
+
+/// Everything the chart pass needs for one chart element: the family (rewrite
+/// rules), the real data (embedded workbook + caches) and the parameters that
+/// have no builder API (X-3).
+#[derive(Debug)]
+pub(crate) struct ChartPlan {
+    pub(crate) family: ChartFamily,
+    pub(crate) categories: Vec<String>,
+    pub(crate) series: Vec<ChartSeriesPlan>,
+    /// `None` = keep the generator's right-hand legend.
+    pub(crate) legend: Option<ChartLegend>,
+    /// `None`/`false` = keep the generator's default (no labels).
+    pub(crate) data_labels: Option<bool>,
+    pub(crate) axis_titles: Option<AxisTitles>,
+    /// Per series: normalized `RRGGBB` or `None` (no `c:spPr` written).
+    pub(crate) series_colors: Vec<Option<String>>,
+}
+
+impl ChartPlan {
+    fn value_count(&self) -> usize {
+        self.categories.len()
+    }
+}
+
+// ============================================================================
 // Post-processing plan
 // ============================================================================
 
@@ -468,12 +641,34 @@ pub(crate) struct SlidePostProcess {
     text_boxes: Vec<TextBoxPlan>,
     /// Background fill replacing the generator's `<p:bgRef>`.
     background: Option<BackgroundPlan>,
+    /// Charts of this slide, in element order (chart part order, M-1).
+    pub(crate) charts: Vec<ChartPlan>,
+    /// D12: the slide was built with a non-empty title / content, so the
+    /// generator's own Title/Content shapes get their layout placeholder.
+    pub(crate) placeholder_title: bool,
+    pub(crate) placeholder_content: bool,
 }
 
 impl SlidePostProcess {
     /// True when the pass would not change a single byte.
     fn is_noop(&self) -> bool {
-        self.text_boxes.is_empty() && self.background.is_none()
+        self.text_boxes.is_empty()
+            && self.background.is_none()
+            && self.charts.is_empty()
+            && !self.placeholder_title
+            && !self.placeholder_content
+    }
+
+    /// True when the **slide part** must be re-serialized. A pure chart page
+    /// only needs the part-level chart rewrite (`ppt/charts/*` +
+    /// `ppt/embeddings/*`), so its slide XML keeps the generator's bytes
+    /// (plan §3.3, R2 收口). D12 adds one more reason: the title/content
+    /// placeholder reference the generator omits.
+    pub(crate) fn needs_slide_rewrite(&self) -> bool {
+        !self.text_boxes.is_empty()
+            || self.background.is_some()
+            || self.placeholder_title
+            || self.placeholder_content
     }
 }
 
@@ -555,6 +750,7 @@ struct ChartInput<'a> {
     title: Option<&'a str>,
     legend: Option<&'a str>,
     data_labels: Option<bool>,
+    axis_titles: Option<&'a AxisTitles>,
 }
 
 /// Extracted shape fields.
@@ -584,15 +780,29 @@ pub(crate) fn apply_elements(
     slide_index: usize,
     working_dir: &Path,
 ) -> Result<(SlideContent, Option<SlidePostProcess>), String> {
+    // D12: a slide built with a title/content needs the generator's placeholder
+    // reference even when no element is mapped, so the plan must not be a
+    // plain `None` in that case.
+    let placeholder_title = !slide.title.trim().is_empty();
+    let placeholder_content = !slide.content.is_empty() || !slide.bullets.is_empty();
+    let placeholders = SlidePostProcess {
+        placeholder_title,
+        placeholder_content,
+        ..SlidePostProcess::default()
+    };
     let Some(elements) = elements.filter(|elements| !elements.is_empty()) else {
-        return Ok((slide, None));
+        return Ok((
+            slide,
+            (!placeholders.is_noop()).then_some(placeholders),
+        ));
     };
 
     let mut slide = slide;
-    let mut plan = SlidePostProcess::default();
+    let mut plan = placeholders;
     let mut shape_ids: Vec<u32> = Vec::new();
     let mut text_boxes: Vec<TextBoxPlan> = Vec::new();
     let mut background: Option<BackgroundPlan> = None;
+    let mut charts: Vec<ChartPlan> = Vec::new();
 
     for (element_index, element) in elements.iter().enumerate() {
         let scope = ElementScope {
@@ -682,7 +892,7 @@ pub(crate) fn apply_elements(
                     width: *width,
                     height: *height,
                 };
-                let table = build_table(rows, *header, options.as_ref(), geometry, &scope)?;
+                let table = build_table(rows, *header, options.as_deref(), geometry, &scope)?;
                 slide = slide.table(table);
             }
             SlideElement::Chart {
@@ -692,6 +902,7 @@ pub(crate) fn apply_elements(
                 title,
                 legend,
                 data_labels,
+                axis_titles,
                 left,
                 top,
                 width,
@@ -704,6 +915,7 @@ pub(crate) fn apply_elements(
                     title: title.as_deref(),
                     legend: legend.as_deref(),
                     data_labels: *data_labels,
+                    axis_titles: axis_titles.as_ref(),
                 };
                 let geometry = Geometry {
                     left: *left,
@@ -711,7 +923,9 @@ pub(crate) fn apply_elements(
                     width: *width,
                     height: *height,
                 };
-                slide = slide.add_chart(build_chart(input, geometry, &scope)?);
+                let (chart, chart_plan) = build_chart(input, geometry, &scope)?;
+                slide = slide.add_chart(chart);
+                charts.push(chart_plan);
             }
             SlideElement::Image {
                 path,
@@ -826,6 +1040,7 @@ pub(crate) fn apply_elements(
     plan.graphic_frame_count = usize::from(slide.table.is_some()) + slide.charts.len();
     plan.text_boxes = text_boxes;
     plan.background = background;
+    plan.charts = charts;
 
     if plan.is_noop() {
         return Ok((slide, None));
@@ -901,70 +1116,29 @@ fn build_table(
             )));
         }
     }
-    if let Some(options) = options {
-        for (field, present) in [
-            ("style", options.style.is_some()),
-            ("border", options.border.is_some()),
-            ("cell_padding", options.cell_padding.is_some()),
-            ("merge", options.merge.is_some()),
-        ] {
-            if present {
-                return Err(scope.err(format!(
-                    "table options.{field} is not supported for PPTX tables; supported: header | header_fill | column_widths | align | vertical_align."
-                )));
-            }
-        }
-        if let Some(widths) = options.column_widths.as_ref() {
-            if widths.len() != columns {
-                return Err(scope.err(format!(
-                    "table options.column_widths has {} value(s) but the table has {} column(s).",
-                    widths.len(),
-                    columns
-                )));
-            }
-        }
-    }
+    let table_options =
+        plan_pptx_table_options(options, header, columns).map_err(|e| scope.err(e))?;
 
     let (x, y, width, height) = geometry.resolve(TABLE_DEFAULT, scope)?;
-    let column_widths: Vec<u32> = match options.and_then(|options| options.column_widths.as_ref()) {
-        Some(widths) => widths
-            .iter()
-            .map(|width| inches(Some(*width), 1.0, scope, "column_widths[]", false))
-            .collect::<Result<Vec<_>, _>>()?,
+    let column_widths: Vec<u32> = match table_options.column_widths.as_ref() {
+        Some(widths) => widths.clone(),
         None => vec![width / columns as u32; columns],
     };
     let row_height = height / rows.len() as u32;
-
-    let emphasize_header = header
-        .or_else(|| options.and_then(|options| options.header))
-        .unwrap_or(false);
-    let header_fill = match options.and_then(|options| options.header_fill.as_deref()) {
-        Some(value) => normalize_color(Some(value), scope, "options.header_fill")?
-            .unwrap_or_else(|| DEFAULT_HEADER_FILL.to_string()),
-        None => DEFAULT_HEADER_FILL.to_string(),
-    };
-    let cell_align = match options.and_then(|options| options.align.as_deref()) {
-        Some(value) => Some(parse_cell_align(value, scope)?),
-        None => None,
-    };
-    let cell_valign = match options.and_then(|options| options.vertical_align.as_deref()) {
-        Some(value) => Some(parse_cell_valign(value, scope)?),
-        None => None,
-    };
 
     let mut table_rows = Vec::with_capacity(rows.len());
     for (row_index, row) in rows.iter().enumerate() {
         let mut cells = Vec::with_capacity(row.len());
         for text in row {
             let mut cell = TableCell::new(text);
-            if emphasize_header && row_index == 0 {
+            if table_options.emphasize_header && row_index == 0 {
                 cell.bold = true;
-                cell.background_color = Some(header_fill.clone());
+                cell.background_color = Some(table_options.header_fill.clone());
             }
-            if let Some(align) = cell_align.clone() {
+            if let Some(align) = table_options.cell_align.clone() {
                 cell.align = align;
             }
-            if let Some(valign) = cell_valign.clone() {
+            if let Some(valign) = table_options.cell_valign.clone() {
                 cell.valign = valign;
             }
             cells.push(cell);
@@ -979,38 +1153,132 @@ fn build_table(
     Ok(builder.position(x, y).build())
 }
 
+/// The PPTX-supported subset of `TableOptions`, normalized once for both the
+/// `elements` table path and the edit-side `insert_table` (r6-office-23/F-O3).
+pub(crate) struct PptxTableOptions {
+    pub(crate) emphasize_header: bool,
+    pub(crate) header_fill: String,
+    pub(crate) cell_align: Option<CellAlign>,
+    pub(crate) cell_valign: Option<CellVAlign>,
+    /// Column widths in EMU, when the caller asked for explicit widths.
+    pub(crate) column_widths: Option<Vec<u32>>,
+}
+
+/// The `TableOptions` fields the PPTX table face cannot express; they fail
+/// loudly instead of being silently dropped.
+pub(crate) fn reject_docx_only_table_options(options: &TableOptions) -> Result<(), String> {
+    for (field, present) in [
+        ("style", options.style.is_some()),
+        ("border", options.border.is_some()),
+        ("cell_padding", options.cell_padding.is_some()),
+        ("merge", options.merge.is_some()),
+        ("alternating_rows", options.alternating_rows.is_some()),
+        ("alternating_fill", options.alternating_fill.is_some()),
+        ("layout", options.layout.is_some()),
+        ("width", options.width.is_some()),
+        ("cell_margins", options.cell_margins.is_some()),
+        ("cell_fill", options.cell_fill.is_some()),
+    ] {
+        if present {
+            return Err(format!(
+                "table options.{field} is not supported for PPTX tables; supported: header | header_fill | column_widths | align | vertical_align."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates and normalizes the PPTX subset of `TableOptions` (whitelist,
+/// column-count check, value conversions) for a table with `columns` columns.
+pub(crate) fn plan_pptx_table_options(
+    options: Option<&TableOptions>,
+    header: Option<bool>,
+    columns: usize,
+) -> Result<PptxTableOptions, String> {
+    if let Some(options) = options {
+        reject_docx_only_table_options(options)?;
+        if let Some(widths) = options.column_widths.as_ref() {
+            if widths.len() != columns {
+                return Err(format!(
+                    "table options.column_widths has {} value(s) but the table has {} column(s).",
+                    widths.len(),
+                    columns
+                ));
+            }
+        }
+    }
+    let emphasize_header = header
+        .or_else(|| options.and_then(|options| options.header))
+        .unwrap_or(false);
+    let header_fill = match options.and_then(|options| options.header_fill.as_deref()) {
+        Some(value) => normalize_color_plain(Some(value), "options.header_fill")?
+            .unwrap_or_else(|| DEFAULT_HEADER_FILL.to_string()),
+        None => DEFAULT_HEADER_FILL.to_string(),
+    };
+    let cell_align = match options.and_then(|options| options.align.as_deref()) {
+        Some(value) => Some(parse_cell_align_plain(value)?),
+        None => None,
+    };
+    let cell_valign = match options.and_then(|options| options.vertical_align.as_deref()) {
+        Some(value) => Some(parse_cell_valign_plain(value)?),
+        None => None,
+    };
+    let column_widths = match options.and_then(|options| options.column_widths.as_ref()) {
+        Some(widths) => Some(
+            widths
+                .iter()
+                .map(|width| emu_from_inches(*width, "column_widths[]", false))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        None => None,
+    };
+    Ok(PptxTableOptions {
+        emphasize_header,
+        header_fill,
+        cell_align,
+        cell_valign,
+        column_widths,
+    })
+}
+
 /// Maps the shared `TableOptions.align` value onto a PPTX cell alignment.
-fn parse_cell_align(value: &str, scope: &ElementScope) -> Result<CellAlign, String> {
+/// The scope-free half is shared with the edit-side table formatting
+/// (r6-office-23/F-O4b).
+pub(crate) fn parse_cell_align_plain(value: &str) -> Result<CellAlign, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "left" => Ok(CellAlign::Left),
         "center" | "centre" => Ok(CellAlign::Center),
         "right" => Ok(CellAlign::Right),
         "justify" => Ok(CellAlign::Justify),
-        other => Err(scope.err(format!(
+        other => Err(format!(
             "invalid options.align '{other}': use left | center | right | justify."
-        ))),
+        )),
     }
 }
 
 /// Maps the shared `TableOptions.vertical_align` value onto a PPTX cell anchor.
-fn parse_cell_valign(value: &str, scope: &ElementScope) -> Result<CellVAlign, String> {
+/// The scope-free half is shared with the edit-side table formatting
+/// (r6-office-23/F-O4b).
+pub(crate) fn parse_cell_valign_plain(value: &str) -> Result<CellVAlign, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "top" => Ok(CellVAlign::Top),
         "middle" | "center" | "centre" => Ok(CellVAlign::Middle),
         "bottom" => Ok(CellVAlign::Bottom),
-        other => Err(scope.err(format!(
+        other => Err(format!(
             "invalid options.vertical_align '{other}': use top | center | bottom."
-        ))),
+        )),
     }
 }
 
-/// Builds a chart, validating everything the generator cannot express.
+/// Builds a chart plus its rewrite plan, validating everything the generator
+/// cannot express (X-3 parameter surface, X-10 single-series families).
 fn build_chart(
     input: ChartInput<'_>,
     geometry: Geometry,
     scope: &ElementScope,
-) -> Result<ppt_rs::Chart, String> {
+) -> Result<(ppt_rs::Chart, ChartPlan), String> {
     let chart_type = parse_chart_type(input.chart_type, scope)?;
+    let family = ChartFamily::of(chart_type);
     if input.categories.is_empty() {
         return Err(scope.err("chart categories must not be empty."));
     }
@@ -1033,19 +1301,35 @@ fn build_chart(
             )));
         }
     }
-    if let Some(legend) = input.legend {
-        let legend = legend.trim();
-        if !legend.is_empty() && !legend.eq_ignore_ascii_case("right") {
-            return Err(scope.err(format!(
-                "chart legend '{legend}' is not supported: the generator writes a right-hand legend."
-            )));
+    // X-10 / D-15①: the pie, doughnut and bubble generators read only the
+    // first series, so a second one would be dropped with a success response.
+    if family.single_series_only() && input.series.len() > 1 {
+        return Err(scope.err(format!(
+            "chart_type '{}' supports a single data series (extra series would be dropped by the generator): use bar or line for multi-series data, or split the series across separate charts.",
+            input.chart_type.trim()
+        )));
+    }
+    let legend = parse_chart_legend(input.legend, scope)?;
+    let axis_titles = match input.axis_titles {
+        Some(titles) => {
+            if !family.has_axes() {
+                return Err(scope.err(format!(
+                    "chart axis_titles are not supported for {} charts: the generated chart has no axes.",
+                    family.name()
+                )));
+            }
+            if titles.x.is_none() && titles.y.is_none() {
+                return Err(scope.err("chart axis_titles needs 'x' and/or 'y'."));
+            }
+            Some(titles.clone())
         }
-    }
-    if input.data_labels == Some(true) {
-        return Err(
-            scope.err("chart data_labels are not supported: the generator writes no value labels.")
-        );
-    }
+        None => None,
+    };
+    let series_colors: Vec<Option<String>> = input
+        .series
+        .iter()
+        .map(|series| normalize_color(series.color.as_deref(), scope, "series color"))
+        .collect::<Result<_, _>>()?;
 
     let (x, y, width, height) = geometry.resolve(CHART_DEFAULT, scope)?;
     let category_refs: Vec<&str> = input.categories.iter().map(String::as_str).collect();
@@ -1056,7 +1340,44 @@ fn build_chart(
     for series in input.series {
         builder = builder.add_series(ChartSeries::new(&series.name, series.values.clone()));
     }
-    Ok(builder.build())
+    let plan = ChartPlan {
+        family,
+        categories: input.categories.to_vec(),
+        series: input
+            .series
+            .iter()
+            .map(|series| ChartSeriesPlan {
+                name: series.name.clone(),
+                values: series.values.clone(),
+            })
+            .collect(),
+        legend,
+        data_labels: input.data_labels,
+        axis_titles,
+        series_colors,
+    };
+    Ok((builder.build(), plan))
+}
+
+/// Parses the `legend` chart parameter. `None` (omitted/empty) keeps the
+/// generator's right-hand legend (D-11①).
+fn parse_chart_legend(
+    value: Option<&str>,
+    scope: &ElementScope,
+) -> Result<Option<ChartLegend>, String> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "right" => Ok(Some(ChartLegend::Right)),
+        "left" => Ok(Some(ChartLegend::Left)),
+        "top" => Ok(Some(ChartLegend::Top)),
+        "bottom" => Ok(Some(ChartLegend::Bottom)),
+        "none" => Ok(Some(ChartLegend::Hidden)),
+        other => Err(scope.err(format!(
+            "invalid chart legend '{other}': use right | left | top | bottom | none."
+        ))),
+    }
 }
 
 /// Parses the 21 `ChartType` names (snake_case or the library's camelCase form).
@@ -1613,6 +1934,137 @@ pub(crate) fn postprocess_slide_xml(xml: &str, plan: &SlidePostProcess) -> Resul
     Ok(super::edit_pptx::serialize_slide_xml(&root, xml))
 }
 
+/// D12: gives the generator's own title/body shapes their layout placeholder
+/// reference (`p:ph`), so `insert location="placeholder"` can address a page
+/// this tool created.
+///
+/// The `ppt-rs` generator names those shapes [`TITLE_SHAPE_NAME`] /
+/// [`CONTENT_SHAPE_NAMES`] but writes an empty `p:nvPr`; only real PowerPoint
+/// decks carry `<p:ph type="title"/>` / `<p:ph type="body" idx="1"/>`. Shapes
+/// are only marked when the slide was actually built with a title/content, so a
+/// page without either keeps the generator's bytes (the R2 contract of the
+/// chart-only page).
+pub(crate) fn inject_slide_placeholders(
+    xml: &str,
+    has_title: bool,
+    has_content: bool,
+) -> Result<String, String> {
+    if !has_title && !has_content {
+        return Ok(xml.to_string());
+    }
+    let mut root = XmlParser::parse_str(xml).map_err(|e| tool_err!("parse slide XML", e))?;
+    // Read pass: which `p:spTree` child gets which placeholder.
+    let targets: Vec<(usize, &'static str, Option<&'static str>)> = {
+        let sp_tree = slide_sp_tree(&root)?;
+        sp_tree
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(index, child)| {
+                if child.local_name != "sp" {
+                    return None;
+                }
+                let name = child
+                    .find_descendant("cNvPr")
+                    .and_then(|c_nv_pr| c_nv_pr.attributes.get("name"))?;
+                let placeholder = match name.as_str() {
+                    "Title" if has_title => ("title", None),
+                    "Content" if has_content => ("body", Some("1")),
+                    _ => return None,
+                };
+                let nv_pr = child_of(child, "nvSpPr").and_then(|nv| child_of(nv, "nvPr"))?;
+                // Never touch a shape that already names its placeholder.
+                if nv_pr.children.iter().any(|c| c.local_name == "ph") {
+                    return None;
+                }
+                Some((index, placeholder.0, placeholder.1))
+            })
+            .collect()
+    };
+    if targets.is_empty() {
+        return Ok(xml.to_string());
+    }
+    // Write pass.
+    let sp_tree = slide_sp_tree_mut(&mut root)?;
+    for (index, kind, idx) in targets {
+        let Some(shape) = sp_tree.children.get_mut(index) else {
+            continue;
+        };
+        let Some(nv_pr) = child_of_mut(shape, "nvSpPr").and_then(|nv| child_of_mut(nv, "nvPr"))
+        else {
+            continue;
+        };
+        let mut ph = XmlElement::new("p:ph");
+        ph.attributes.insert("type".to_string(), kind.to_string());
+        if let Some(idx) = idx {
+            ph.attributes.insert("idx".to_string(), idx.to_string());
+        }
+        nv_pr.children.push(ph);
+    }
+    Ok(super::edit_pptx::serialize_slide_xml(&root, xml))
+}
+
+/// `p:cNvPr@name` of the title shape the `ppt-rs` generator writes on the
+/// layouts that have one (`generator/slide_xml/common.rs:67`); `blank` writes
+/// none.
+pub(crate) const TITLE_SHAPE_NAME: &str = "Title";
+
+/// `p:cNvPr@name` of the bullet body shapes the generator writes: the
+/// single-column layouts name it `Content`
+/// (`generator/slide_xml/layouts.rs:224/486`) and `twoColumn` names its halves
+/// `Left Content` / `Right Content` (`layouts.rs:344/384`). `blank`,
+/// `titleOnly`, `sectionHeader` and `centeredTitle` write no body shape at all.
+pub(crate) const CONTENT_SHAPE_NAMES: &[&str] = &["Content", "Left Content", "Right Content"];
+
+/// N02: a layout that cannot host the requested `title`/`content` refuses
+/// loudly instead of answering `success:true` for a page that carries neither.
+///
+/// `blank` renders no title and no bullets and `titleOnly`/`sectionHeader`/
+/// `centeredTitle` render no bullets, so the values were dropped without a
+/// trace (`success:true`, no warning). The check reads the generated slide: the
+/// shape names are the same ones [`inject_slide_placeholders`] wires, so the two
+/// can never disagree about whether a page has a title or a body.
+pub(crate) fn ensure_slide_hosts_title_content(
+    xml: &str,
+    layout: Option<&str>,
+    has_title: bool,
+    has_content: bool,
+) -> Result<(), String> {
+    if !has_title && !has_content {
+        return Ok(());
+    }
+    let root = XmlParser::parse_str(xml).map_err(|e| tool_err!("parse slide XML", e))?;
+    let names: Vec<String> = slide_sp_tree(&root)?
+        .children
+        .iter()
+        .filter(|child| child.local_name == "sp")
+        .filter_map(|child| child.find_descendant("cNvPr"))
+        .filter_map(|c_nv_pr| c_nv_pr.attributes.get("name").cloned())
+        .collect();
+    let mut missing: Vec<&str> = Vec::new();
+    if has_title && !names.iter().any(|name| name == TITLE_SHAPE_NAME) {
+        missing.push("'title'");
+    }
+    if has_content
+        && !names
+            .iter()
+            .any(|name| CONTENT_SHAPE_NAMES.contains(&name.as_str()))
+    {
+        missing.push("'content'");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "layout \"{}\" cannot host {}: the generated slide carries no shape for it, so the value \
+         would be dropped silently. Nothing was written; use layout=\"titleAndContent\" (title + \
+         bullets), keep only what the layout renders, or pass the text through 'elements' \
+         (text_box entries).",
+        layout.unwrap_or("default"),
+        missing.join(" and "),
+    ))
+}
+
 /// Proves the "element order ↔ `spTree` order" mapping (M-5/R-24) and returns
 /// the position of the first element-generated `p:sp` node.
 fn verify_element_nodes(root: &XmlElement, plan: &SlidePostProcess) -> Result<usize, String> {
@@ -1710,7 +2162,9 @@ fn slide_sp_tree(root: &XmlElement) -> Result<&XmlElement, String> {
         .ok_or_else(|| "generated slide XML has no p:cSld/p:spTree".to_string())
 }
 
-fn slide_sp_tree_mut(root: &mut XmlElement) -> Result<&mut XmlElement, String> {
+/// Mutable `p:cSld/p:spTree` of a slide (shared with the edit face's
+/// placeholder addressing, F-O14).
+pub(crate) fn slide_sp_tree_mut(root: &mut XmlElement) -> Result<&mut XmlElement, String> {
     child_of_mut(root, "cSld")
         .and_then(|c_sld| child_of_mut(c_sld, "spTree"))
         .ok_or_else(|| "generated slide XML has no p:cSld/p:spTree".to_string())
@@ -2071,6 +2525,250 @@ pub(crate) fn remove_shape_node(root: &mut XmlElement, shape_index: usize) -> Re
     Ok(())
 }
 
+// ============================================================================
+// PPTX table addressing (r6-office-23, F-O4b)
+// ============================================================================
+
+/// True for a `p:graphicFrame` that carries a table: the frame holds an
+/// `a:tbl` with at least one non-empty row. This mirrors the parser used by
+/// `read_mode=outline` (`SlideParser` pushes one `tables[]` entry per graphic
+/// frame whose `a:tbl` has rows), so `table_index` and the outline's
+/// `table[N]` share one enumeration; chart frames carry `c:chart`, not
+/// `a:tbl`, and are never counted.
+fn is_table_graphic_frame(node: &XmlElement) -> bool {
+    if node.local_name != "graphicFrame" {
+        return false;
+    }
+    match node.find_descendant("tbl") {
+        Some(tbl) => tbl
+            .find_all("tr")
+            .iter()
+            .any(|row| !row.find_all("tc").is_empty()),
+        None => false,
+    }
+}
+
+/// The table-bearing `p:graphicFrame` nodes of the slide, in `p:spTree` order
+/// — the enumeration `table_index` addresses (M-4: same source and order as
+/// the outline's `table[N]`).
+pub(crate) fn table_graphic_frames(root: &XmlElement) -> Result<Vec<&XmlElement>, String> {
+    Ok(slide_sp_tree(root)?
+        .children
+        .iter()
+        .filter(|child| is_table_graphic_frame(child))
+        .collect())
+}
+
+/// Error of an out-of-range `table_index`; the count comes from the same
+/// enumeration the index addresses.
+fn table_index_error(count: usize, table_index: usize) -> String {
+    format!("the slide has {count} table(s); there is no table at table_index {table_index}")
+}
+
+/// `p:cNvPr@name` of a shape node (empty when the node has none).
+fn shape_name(node: &XmlElement) -> String {
+    node.find_descendant("cNvPr")
+        .and_then(|c_nv_pr| c_nv_pr.attributes.get("name").cloned())
+        .unwrap_or_default()
+}
+
+/// Shape index of one entry of the same-ordered `targets` list: the two
+/// enumerations (`shape_index` = every shape node, `table_index` = the
+/// table-bearing frames) share the `p:spTree` order, so this maps one onto the
+/// other without re-parsing.
+fn shape_index_of(
+    root: &XmlElement,
+    matches: impl Fn(&XmlElement) -> bool,
+    nth: usize,
+) -> Result<Option<usize>, String> {
+    let mut seen = 0usize;
+    for (shape_index, node) in shape_nodes(root)?.iter().enumerate() {
+        if matches(node) {
+            if seen == nth {
+                return Ok(Some(shape_index));
+            }
+            seen += 1;
+        }
+    }
+    Ok(None)
+}
+
+/// D21: index of the shape carrying the table at `table_index` (default: the
+/// first table on the slide). `None` when the slide has no table at all; an
+/// out-of-range `table_index` is an error.
+pub(crate) fn table_shape_index(
+    root: &XmlElement,
+    table_index: usize,
+) -> Result<Option<usize>, String> {
+    let count = table_graphic_frames(root)?.len();
+    if count == 0 {
+        return Ok(None);
+    }
+    if table_index >= count {
+        return Err(table_index_error(count, table_index));
+    }
+    shape_index_of(root, is_table_graphic_frame, table_index)
+}
+
+/// D21: index of the first `p:pic` shape, `None` when the slide has none.
+pub(crate) fn first_picture_shape_index(root: &XmlElement) -> Result<Option<usize>, String> {
+    shape_index_of(root, |node| node.local_name == "pic", 0)
+}
+
+/// D21: index of the first `p:sp` (auto-shape/text box) node.
+pub(crate) fn first_sp_shape_index(root: &XmlElement) -> Result<Option<usize>, String> {
+    shape_index_of(root, |node| node.local_name == "sp", 0)
+}
+
+/// Number of shape nodes on the slide (the `shape_index` domain).
+pub(crate) fn shape_node_count(root: &XmlElement) -> Result<usize, String> {
+    Ok(shape_nodes(root)?.len())
+}
+
+/// Removes the shape node at `shape_index` and reports its `p:cNvPr@name`, so
+/// an element-type-driven delete can name what it removed.
+pub(crate) fn remove_shape_at(root: &mut XmlElement, shape_index: usize) -> Result<String, String> {
+    let name = shape_nodes(root)?
+        .get(shape_index)
+        .map(|node| shape_name(node))
+        .unwrap_or_default();
+    remove_shape_node(root, shape_index)?;
+    Ok(name)
+}
+
+/// Mutable access to the table at `table_index` (F-O4b `target="table"`).
+pub(crate) fn table_graphic_frame_mut(
+    root: &mut XmlElement,
+    table_index: usize,
+) -> Result<&mut XmlElement, String> {
+    let count = table_graphic_frames(root)?.len();
+    if table_index >= count {
+        return Err(table_index_error(count, table_index));
+    }
+    slide_sp_tree_mut(root)?
+        .children
+        .iter_mut()
+        .filter(|child| is_table_graphic_frame(child))
+        .nth(table_index)
+        .ok_or_else(|| table_index_error(count, table_index))
+}
+
+/// The `a:tbl` of a table graphic frame.
+pub(crate) fn table_of_graphic_frame(root: &mut XmlElement) -> Result<&mut XmlElement, String> {
+    find_descendant_mut(root, "tbl")
+        .ok_or_else(|| "the addressed graphic frame holds no a:tbl element".to_string())
+}
+
+/// Mutable depth-first descendant lookup (the read-only counterpart is
+/// [`XmlElement::find_descendant`]).
+pub(crate) fn find_descendant_mut<'a>(
+    parent: &'a mut XmlElement,
+    name: &str,
+) -> Option<&'a mut XmlElement> {
+    if let Some(index) = parent
+        .children
+        .iter()
+        .position(|child| child.local_name == name)
+    {
+        return Some(&mut parent.children[index]);
+    }
+    for child in parent.children.iter_mut() {
+        if let Some(found) = find_descendant_mut(child, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// `a:tcPr` child order (CT_TableCellProperties; new fill children must sit
+/// before `extLst` so PowerPoint does not report a repair).
+const TCPR_CHILD_ORDER: [&str; 15] = [
+    "lnL",
+    "lnR",
+    "lnT",
+    "lnB",
+    "lnTlToBr",
+    "lnBlToTr",
+    "cell3D",
+    "noFill",
+    "solidFill",
+    "gradFill",
+    "blipFill",
+    "pattFill",
+    "grpFill",
+    "headers",
+    "extLst",
+];
+
+/// Finds or creates the trailing `a:tcPr` child of an `a:tc` element (it is
+/// the last child of a cell in the schema).
+fn ensure_cell_properties(tc: &mut XmlElement) -> &mut XmlElement {
+    if let Some(index) = tc
+        .children
+        .iter()
+        .position(|child| child.local_name == "tcPr")
+    {
+        return &mut tc.children[index];
+    }
+    tc.children.push(XmlElement::new("a:tcPr"));
+    let index = tc.children.len() - 1;
+    &mut tc.children[index]
+}
+
+/// Sets or replaces the solid fill of one table cell (`a:tcPr/a:solidFill`).
+pub(crate) fn set_cell_solid_fill(tc: &mut XmlElement, color: &str) {
+    let tc_pr = ensure_cell_properties(tc);
+    tc_pr
+        .children
+        .retain(|child| child.local_name != "solidFill");
+    let mut solid_fill = XmlElement::new("a:solidFill");
+    let mut srgb_clr = XmlElement::new("a:srgbClr");
+    srgb_clr.set_attr("val", color);
+    solid_fill.add_child(srgb_clr);
+    insert_ordered_child(tc_pr, solid_fill, &TCPR_CHILD_ORDER);
+}
+
+/// Sets the vertical anchor of one table cell (`a:tcPr@anchor`).
+pub(crate) fn set_cell_anchor(tc: &mut XmlElement, anchor: &str) {
+    ensure_cell_properties(tc).set_attr("anchor", anchor);
+}
+
+/// Sets the alignment of one `a:p` paragraph (`a:pPr@algn`), creating the
+/// leading `a:pPr` when missing.
+pub(crate) fn set_paragraph_align(paragraph: &mut XmlElement, algn: &str) {
+    ensure_leading_child(paragraph, "pPr", "a:pPr").set_attr("algn", algn);
+}
+
+/// The `a:tc` cell at `(row, col)` of one table. Both indices are 0-based;
+/// out-of-range values fail loudly with the actual row/column counts.
+pub(crate) fn table_cell_mut(
+    table: &mut XmlElement,
+    row: usize,
+    col: usize,
+) -> Result<&mut XmlElement, String> {
+    let rows: Vec<&mut XmlElement> = table
+        .children
+        .iter_mut()
+        .filter(|child| child.local_name == "tr")
+        .collect();
+    let row_count = rows.len();
+    let Some(row_element) = rows.into_iter().nth(row) else {
+        return Err(format!(
+            "row_index {row} out of range (the table has {row_count} row(s))"
+        ));
+    };
+    let cells: Vec<&mut XmlElement> = row_element
+        .children
+        .iter_mut()
+        .filter(|child| child.local_name == "tc")
+        .collect();
+    let cell_count = cells.len();
+    cells
+        .into_iter()
+        .nth(col)
+        .ok_or_else(|| format!("col_index {col} out of range (row {row} has {cell_count} cell(s))"))
+}
+
 /// Writes the PPTX subset of a `TextFormatSpec` into one run's `a:rPr`
 /// (F-P7). The whitelist is R-15 (`sz`/`b`/`i`/`u`/`strike`/`solidFill`/
 /// `latin`); highlight/superscript/subscript are DOCX-only and fail loudly
@@ -2242,31 +2940,1470 @@ pub(crate) fn remove_run_hyperlink(run: &mut XmlElement) -> Option<String> {
 }
 
 // ============================================================================
+// Chart part rewriting (F-O1)
+// ============================================================================
+
+/// `c:ser` child order. The union of the per-family sequences is only used as
+/// an insert position table, so a broader table is safe (the generator writes
+/// `idx`/`order`/`tx` and then the family-specific reference elements).
+const SER_CHILD_ORDER: [&str; 20] = [
+    "idx",
+    "order",
+    "tx",
+    "spPr",
+    "invertIfNegative",
+    "pictureOptions",
+    "marker",
+    "dPt",
+    "dLbls",
+    "trendline",
+    "errBars",
+    "cat",
+    "xVal",
+    "yVal",
+    "bubbleSize",
+    "val",
+    "shape",
+    "smooth",
+    "bubble3D",
+    "extLst",
+];
+/// `c:dLbls` child order (only `showVal` is written; the pie/doughnut
+/// generators already carry `showCatName`/`showPercent`).
+const DLBLS_CHILD_ORDER: [&str; 15] = [
+    "dLbl",
+    "delete",
+    "numFmt",
+    "spPr",
+    "txPr",
+    "dLblPos",
+    "showLegendKey",
+    "showVal",
+    "showCatName",
+    "showSerName",
+    "showPercent",
+    "showBubbleSize",
+    "separator",
+    "showLeaderLines",
+    "leaderLines",
+];
+/// `c:chart` child order (legend insertion).
+const CHART_CHILD_ORDER: [&str; 13] = [
+    "title",
+    "autoTitleDeleted",
+    "pivotFmts",
+    "view3D",
+    "floor",
+    "sideWall",
+    "backWall",
+    "plotArea",
+    "legend",
+    "plotVisOnly",
+    "dispBlanksAs",
+    "showDLblsOverMax",
+    "extLst",
+];
+/// `c:catAx`/`c:valAx` child order (axis title insertion).
+const AXIS_CHILD_ORDER: [&str; 22] = [
+    "axId",
+    "scaling",
+    "delete",
+    "axPos",
+    "majorGridlines",
+    "minorGridlines",
+    "title",
+    "numFmt",
+    "majorTickMark",
+    "minorTickMark",
+    "tickLblPos",
+    "spPr",
+    "txPr",
+    "crossAx",
+    "crosses",
+    "crossesAt",
+    "auto",
+    "lblAlgn",
+    "lblOffset",
+    "noMultiLvlLbl",
+    "crossBetween",
+    "extLst",
+];
+/// `c:spPr` child order (series fill insertion).
+const SP_PR_CHILD_ORDER: [&str; 10] = [
+    "xfrm",
+    "prstGeom",
+    "custGeom",
+    "noFill",
+    "solidFill",
+    "gradFill",
+    "blipFill",
+    "pattFill",
+    "grpFill",
+    "ln",
+];
+/// `c:numCache` child order.
+const NUM_CACHE_CHILD_ORDER: [&str; 3] = ["formatCode", "ptCount", "pt"];
+
+/// Spreadsheet column name of a 1-based column number (`1` → `A`, `27` → `AA`).
+fn column_name(mut index: usize) -> String {
+    let mut name = String::new();
+    while index > 0 {
+        name.insert(0, (b'A' + ((index - 1) % 26) as u8) as char);
+        index = (index - 1) / 26;
+    }
+    name
+}
+
+/// The chart-type nodes of the part (`c:barChart`, `c:lineChart`,
+/// `c:pieChart`, …) in document order. A combo part holds two of them.
+fn chart_nodes(root: &XmlElement) -> Vec<&XmlElement> {
+    let Some(plot_area) = child_of(root, "chart").and_then(|chart| child_of(chart, "plotArea"))
+    else {
+        return Vec::new();
+    };
+    plot_area
+        .children
+        .iter()
+        .filter(|child| child.local_name.ends_with("Chart"))
+        .collect()
+}
+
+/// Every `c:ser` of the part in document order (= the order the generator
+/// emitted the series in, which is the element list's order).
+fn chart_series(root: &XmlElement) -> Vec<&XmlElement> {
+    chart_nodes(root)
+        .into_iter()
+        .flat_map(|node| {
+            node.children
+                .iter()
+                .filter(|child| child.local_name == "ser")
+        })
+        .collect()
+}
+
+fn chart_series_mut(root: &mut XmlElement) -> Vec<&mut XmlElement> {
+    let Some(plot_area) =
+        child_of_mut(root, "chart").and_then(|chart| child_of_mut(chart, "plotArea"))
+    else {
+        return Vec::new();
+    };
+    plot_area
+        .children
+        .iter_mut()
+        .filter(|child| child.local_name.ends_with("Chart"))
+        .flat_map(|node| node.children.iter_mut())
+        .filter(|child| child.local_name == "ser")
+        .collect()
+}
+
+/// Proves that the part belongs to the plan's family: every chart node must
+/// be in the family's allowed root set (the set matters for combo, which
+/// carries `c:barChart` **and** `c:lineChart`). A mismatch fails the whole
+/// call instead of rewriting the wrong chart (R-O1).
+fn verify_chart_family(root: &XmlElement, plan: &ChartPlan) -> Result<(), String> {
+    let nodes = chart_nodes(root);
+    if nodes.is_empty() {
+        return Err(
+            "the generated chart part has no chart node; nothing was rewritten (M-1).".to_string(),
+        );
+    }
+    let allowed = plan.family.allowed_roots();
+    for node in &nodes {
+        if !allowed.contains(&node.local_name.as_str()) {
+            return Err(format!(
+                "the generated chart part is a '{}' chart but the element list produced a {} chart; \
+                 the chart→part mapping is not stable, so nothing was rewritten (M-1).",
+                node.local_name,
+                plan.family.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_chart_series_count(root: &XmlElement, plan: &ChartPlan) -> Result<(), String> {
+    let count = chart_series(root).len();
+    if count != plan.series.len() {
+        return Err(format!(
+            "the generated chart part holds {count} series but the element list produced {}; \
+             the chart→part mapping is not stable, so nothing was rewritten (M-1).",
+            plan.series.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Sets the text of `parent`'s `local` child, creating the child when missing
+/// (the generated parts always carry `c:f`, so this is a safety net).
+fn set_child_text(parent: &mut XmlElement, tag: &str, text: &str) {
+    let local = tag.split(':').next_back().unwrap_or(tag);
+    if let Some(child) = child_of_mut(parent, local) {
+        child.text = text.to_string();
+        return;
+    }
+    let mut child = XmlElement::new(tag);
+    child.text = text.to_string();
+    parent.add_child(child);
+}
+
+/// Sets `attr` on `parent`'s `local` child, creating the child at its schema
+/// position when missing.
+fn set_child_attr(parent: &mut XmlElement, tag: &str, attr: &str, value: &str, order: &[&str]) {
+    let local = tag.split(':').next_back().unwrap_or(tag);
+    if !parent
+        .children
+        .iter()
+        .any(|child| child.local_name == local)
+    {
+        let mut child = XmlElement::new(tag);
+        child.set_attr(attr, value);
+        insert_ordered_child(parent, child, order);
+        return;
+    }
+    if let Some(child) = child_of_mut(parent, local) {
+        child.set_attr(attr, value);
+    }
+}
+
+/// Writes `c:numCache/c:ptCount@val` (X-9). Update-or-insert keeps the pass
+/// idempotent (M-6).
+fn set_pt_count(cache: &mut XmlElement, count: usize) {
+    let value = count.to_string();
+    if let Some(pt_count) = child_of_mut(cache, "ptCount") {
+        pt_count.set_attr("val", &value);
+        return;
+    }
+    let mut pt_count = XmlElement::new("c:ptCount");
+    pt_count.set_attr("val", &value);
+    insert_ordered_child(cache, pt_count, &NUM_CACHE_CHILD_ORDER);
+}
+
+/// Renumbers the `c:numCache` points to `0..n-1`: the category family writes a
+/// literal `idx="0"` for every point (X-9).
+fn renumber_points(cache: &mut XmlElement, count: usize) {
+    for (index, point) in cache
+        .children
+        .iter_mut()
+        .filter(|child| child.local_name == "pt")
+        .take(count)
+        .enumerate()
+    {
+        let expected = index.to_string();
+        if point.attr("idx") != Some(expected.as_str()) {
+            point.set_attr("idx", &expected);
+        }
+    }
+}
+
+/// Category family (bar/line/area/radar/stock/combo, §3.2): series i points at
+/// its own workbook column, the point indices are renumbered and every
+/// `c:numCache` gets its `c:ptCount`. `c:cat` and the inline `c:tx` stay.
+fn rewrite_category_family(root: &mut XmlElement, plan: &ChartPlan) -> Result<(), String> {
+    verify_chart_series_count(root, plan)?;
+    let count = plan.value_count();
+    for (index, series) in chart_series_mut(root).into_iter().enumerate() {
+        let column = column_name(2 + index);
+        let value_ref = format!("Sheet1!${column}$2:${column}${}", count + 1);
+        let val = child_of_mut(series, "val")
+            .ok_or_else(|| "the addressed chart series has no c:val.".to_string())?;
+        let num_ref = child_of_mut(val, "numRef")
+            .ok_or_else(|| "the addressed chart series c:val has no c:numRef.".to_string())?;
+        set_child_text(num_ref, "c:f", &value_ref);
+        let cache = child_of_mut(num_ref, "numCache").ok_or_else(|| {
+            "the addressed chart series c:val/c:numRef has no c:numCache.".to_string()
+        })?;
+        renumber_points(cache, count);
+        set_pt_count(cache, count);
+    }
+    Ok(())
+}
+
+/// Scatter family (§3.2): `c:xVal` keeps the generator's numeric A column;
+/// series i points `c:yVal` at its own column and the shared name reference
+/// `c:tx/c:strRef/c:f` at that column's header; every numeric cache gets
+/// `c:ptCount`.
+fn rewrite_scatter_family(root: &mut XmlElement, plan: &ChartPlan) -> Result<(), String> {
+    verify_chart_series_count(root, plan)?;
+    let count = plan.value_count();
+    for (index, series) in chart_series_mut(root).into_iter().enumerate() {
+        let column = column_name(2 + index);
+        let value_ref = format!("Sheet1!${column}$2:${column}${}", count + 1);
+        let name_ref = format!("Sheet1!${column}$1");
+
+        let y_val = child_of_mut(series, "yVal")
+            .ok_or_else(|| "the addressed chart series has no c:yVal.".to_string())?;
+        let y_ref = child_of_mut(y_val, "numRef")
+            .ok_or_else(|| "the addressed chart series c:yVal has no c:numRef.".to_string())?;
+        set_child_text(y_ref, "c:f", &value_ref);
+        let y_cache = child_of_mut(y_ref, "numCache").ok_or_else(|| {
+            "the addressed chart series c:yVal/c:numRef has no c:numCache.".to_string()
+        })?;
+        set_pt_count(y_cache, count);
+
+        let tx = child_of_mut(series, "tx")
+            .ok_or_else(|| "the addressed chart series has no c:tx.".to_string())?;
+        let str_ref = child_of_mut(tx, "strRef")
+            .ok_or_else(|| "the addressed chart series c:tx has no c:strRef.".to_string())?;
+        set_child_text(str_ref, "c:f", &name_ref);
+
+        let x_val = child_of_mut(series, "xVal")
+            .ok_or_else(|| "the addressed chart series has no c:xVal.".to_string())?;
+        let x_ref = child_of_mut(x_val, "numRef")
+            .ok_or_else(|| "the addressed chart series c:xVal has no c:numRef.".to_string())?;
+        let x_cache = child_of_mut(x_ref, "numCache").ok_or_else(|| {
+            "the addressed chart series c:xVal/c:numRef has no c:numCache.".to_string()
+        })?;
+        set_pt_count(x_cache, count);
+    }
+    Ok(())
+}
+
+/// Pie/doughnut/bubble (§3.2): the generated references are already
+/// self-consistent, so only the missing `c:ptCount` is added to the named
+/// `c:numRef` caches.
+fn add_family_pt_counts(
+    root: &mut XmlElement,
+    plan: &ChartPlan,
+    references: &[&str],
+) -> Result<(), String> {
+    verify_chart_series_count(root, plan)?;
+    let count = plan.value_count();
+    for series in chart_series_mut(root) {
+        for name in references {
+            let reference = child_of_mut(series, name)
+                .ok_or_else(|| format!("the addressed chart series has no c:{name}."))?;
+            let num_ref = child_of_mut(reference, "numRef")
+                .ok_or_else(|| format!("the addressed chart series c:{name} has no c:numRef."))?;
+            let cache = child_of_mut(num_ref, "numCache").ok_or_else(|| {
+                format!("the addressed chart series c:{name}/c:numRef has no c:numCache.")
+            })?;
+            set_pt_count(cache, count);
+        }
+    }
+    Ok(())
+}
+
+/// First descendant with the given local name, mutable (the crate's
+/// `XmlElement` only offers the immutable lookup).
+fn descendant_of_mut<'a>(node: &'a mut XmlElement, local_name: &str) -> Option<&'a mut XmlElement> {
+    if node
+        .children
+        .iter()
+        .any(|child| child.local_name == local_name)
+    {
+        return node
+            .children
+            .iter_mut()
+            .find(|child| child.local_name == local_name);
+    }
+    for child in node.children.iter_mut() {
+        if let Some(found) = descendant_of_mut(child, local_name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// A path to one axis node: the chart node holding it (`None` = the plot area
+/// itself) and the index of the axis among that node's children.
+///
+/// The ppt-rs generator nests `c:catAx`/`c:valAx` **inside** the chart-type
+/// node (`</c:valAx></c:barChart></c:plotArea>`); the plot-area level is kept
+/// as a fallback for parts that follow the OOXML placement.
+#[derive(Debug, Clone, Copy)]
+struct AxisSlot {
+    chart: Option<usize>,
+    child: usize,
+}
+
+fn is_axis_node(local_name: &str) -> bool {
+    local_name == "catAx" || local_name == "valAx"
+}
+
+/// Every axis slot of the plot area, in document order.
+fn axis_slots(plot_area: &XmlElement) -> Vec<AxisSlot> {
+    let mut slots = Vec::new();
+    for (index, child) in plot_area.children.iter().enumerate() {
+        if is_axis_node(&child.local_name) {
+            slots.push(AxisSlot {
+                chart: None,
+                child: index,
+            });
+        }
+    }
+    for (chart_index, node) in plot_area.children.iter().enumerate() {
+        if !node.local_name.ends_with("Chart") {
+            continue;
+        }
+        for (index, child) in node.children.iter().enumerate() {
+            if is_axis_node(&child.local_name) {
+                slots.push(AxisSlot {
+                    chart: Some(chart_index),
+                    child: index,
+                });
+            }
+        }
+    }
+    slots
+}
+
+/// Position of the x/y axis of the plot area.
+///
+/// The category family maps x → `c:catAx` and y → `c:valAx` (the axes of a
+/// horizontal bar chart are swapped, so the node type is the stable key);
+/// scatter/bubble carry two `c:valAx` and are keyed by `c:axPos` (`b` = x,
+/// `l` = y).
+fn axis_positions(
+    plot_area: &XmlElement,
+    family: ChartFamily,
+) -> (Option<AxisSlot>, Option<AxisSlot>) {
+    let slots = axis_slots(plot_area);
+    let local_name = |slot: AxisSlot| -> &str {
+        match slot.chart {
+            Some(chart) => &plot_area.children[chart].children[slot.child].local_name,
+            None => &plot_area.children[slot.child].local_name,
+        }
+    };
+    let position = |slot: AxisSlot| -> Option<&str> {
+        let node = match slot.chart {
+            Some(chart) => &plot_area.children[chart].children[slot.child],
+            None => &plot_area.children[slot.child],
+        };
+        node.children
+            .iter()
+            .find(|child| child.local_name == "axPos")
+            .and_then(|child| child.attr("val"))
+    };
+    match family {
+        ChartFamily::Categories => {
+            let x = slots
+                .iter()
+                .copied()
+                .find(|slot| local_name(*slot) == "catAx");
+            let y = slots
+                .iter()
+                .copied()
+                .find(|slot| local_name(*slot) == "valAx");
+            (x, y)
+        }
+        _ => {
+            let val_axes: Vec<AxisSlot> = slots
+                .iter()
+                .copied()
+                .filter(|slot| local_name(*slot) == "valAx")
+                .collect();
+            let x = val_axes
+                .iter()
+                .copied()
+                .find(|slot| position(*slot) == Some("b"))
+                .or_else(|| val_axes.first().copied());
+            let y = val_axes
+                .iter()
+                .copied()
+                .find(|slot| position(*slot) == Some("l"))
+                .or_else(|| val_axes.get(1).copied());
+            (x, y)
+        }
+    }
+}
+
+/// Mutable access to the axis a slot points at (the slots were computed from
+/// the same tree, so the indices are in range).
+fn axis_mut(plot_area: &mut XmlElement, slot: AxisSlot) -> &mut XmlElement {
+    match slot.chart {
+        Some(chart) => &mut plot_area.children[chart].children[slot.child],
+        None => &mut plot_area.children[slot.child],
+    }
+}
+
+/// `<c:title>` for one axis.
+fn axis_title_node(text: &str) -> XmlElement {
+    let mut title = XmlElement::new("c:title");
+    let mut tx = XmlElement::new("c:tx");
+    let mut rich = XmlElement::new("c:rich");
+    rich.add_child(XmlElement::new("a:bodyPr"));
+    rich.add_child(XmlElement::new("a:lstStyle"));
+    let mut paragraph = XmlElement::new("a:p");
+    let mut run = XmlElement::new("a:r");
+    let mut run_properties = XmlElement::new("a:rPr");
+    run_properties.set_attr("lang", "en-US");
+    run_properties.set_attr("sz", "1000");
+    run.add_child(run_properties);
+    let mut text_node = XmlElement::new("a:t");
+    text_node.text = text.to_string();
+    run.add_child(text_node);
+    paragraph.add_child(run);
+    rich.add_child(paragraph);
+    tx.add_child(rich);
+    title.add_child(tx);
+    title.add_child(XmlElement::new("c:layout"));
+    let mut overlay = XmlElement::new("c:overlay");
+    overlay.set_attr("val", "0");
+    title.add_child(overlay);
+    title
+}
+
+/// Writes (or replaces) the title of one axis.
+fn set_axis_title(axis: &mut XmlElement, text: &str) {
+    if let Some(title) = descendant_of_mut(axis, "title") {
+        if let Some(text_node) = descendant_of_mut(title, "t") {
+            text_node.text = text.to_string();
+            return;
+        }
+    }
+    axis.children.retain(|child| child.local_name != "title");
+    insert_ordered_child(axis, axis_title_node(text), &AXIS_CHILD_ORDER);
+}
+
+fn apply_axis_titles(
+    root: &mut XmlElement,
+    plan: &ChartPlan,
+    titles: &AxisTitles,
+) -> Result<(), String> {
+    let x_text = titles
+        .x
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let y_text = titles
+        .y
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if x_text.is_none() && y_text.is_none() {
+        return Ok(());
+    }
+    let plot_area = child_of_mut(root, "chart")
+        .and_then(|chart| child_of_mut(chart, "plotArea"))
+        .ok_or_else(|| "the generated chart part has no c:plotArea (M-1).".to_string())?;
+    let (x_slot, y_slot) = axis_positions(plot_area, plan.family);
+    if let Some(text) = x_text {
+        let slot = x_slot.ok_or_else(|| {
+            format!(
+                "the generated {} chart has no x axis; nothing was rewritten (M-1).",
+                plan.family.name()
+            )
+        })?;
+        set_axis_title(axis_mut(plot_area, slot), text);
+    }
+    if let Some(text) = y_text {
+        let slot = y_slot.ok_or_else(|| {
+            format!(
+                "the generated {} chart has no y axis; nothing was rewritten (M-1).",
+                plan.family.name()
+            )
+        })?;
+        set_axis_title(axis_mut(plot_area, slot), text);
+    }
+    Ok(())
+}
+
+fn solid_fill(color: &str) -> XmlElement {
+    let mut fill = XmlElement::new("a:solidFill");
+    let mut color_node = XmlElement::new("a:srgbClr");
+    color_node.set_attr("val", color);
+    fill.add_child(color_node);
+    fill
+}
+
+/// Writes `c:ser/c:spPr/a:solidFill/a:srgbClr@val` for series `index`.
+fn apply_series_color(root: &mut XmlElement, index: usize, color: &str) -> Result<(), String> {
+    let series = chart_series_mut(root)
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| {
+            format!("the generated chart part has no series {index} (M-1); nothing was rewritten.")
+        })?;
+    match child_of_mut(series, "spPr") {
+        Some(sp_pr) => {
+            sp_pr
+                .children
+                .retain(|child| child.local_name != "solidFill");
+            insert_ordered_child(sp_pr, solid_fill(color), &SP_PR_CHILD_ORDER);
+        }
+        None => {
+            let mut sp_pr = XmlElement::new("c:spPr");
+            sp_pr.add_child(solid_fill(color));
+            insert_ordered_child(series, sp_pr, &SER_CHILD_ORDER);
+        }
+    }
+    Ok(())
+}
+
+/// The parameters with no builder API (X-3): legend, data labels, axis titles
+/// and series colors. Every write is update-or-insert so a second pass over an
+/// already rewritten part changes nothing (M-6).
+fn apply_chart_parameters(root: &mut XmlElement, plan: &ChartPlan) -> Result<(), String> {
+    if let Some(legend) = plan.legend {
+        let chart = child_of_mut(root, "chart")
+            .ok_or_else(|| "the generated chart part has no c:chart (M-1).".to_string())?;
+        match legend.position() {
+            Some(position) => match child_of_mut(chart, "legend") {
+                Some(node) => {
+                    set_child_attr(node, "c:legendPos", "val", position, &["legendPos"]);
+                }
+                None => {
+                    let mut node = XmlElement::new("c:legend");
+                    set_child_attr(&mut node, "c:legendPos", "val", position, &["legendPos"]);
+                    node.add_child(XmlElement::new("c:layout"));
+                    let mut overlay = XmlElement::new("c:overlay");
+                    overlay.set_attr("val", "0");
+                    node.add_child(overlay);
+                    insert_ordered_child(chart, node, &CHART_CHILD_ORDER);
+                }
+            },
+            None => chart.children.retain(|child| child.local_name != "legend"),
+        }
+    }
+    if plan.data_labels == Some(true) {
+        for series in chart_series_mut(root) {
+            if !series
+                .children
+                .iter()
+                .any(|child| child.local_name == "dLbls")
+            {
+                insert_ordered_child(series, XmlElement::new("c:dLbls"), &SER_CHILD_ORDER);
+            }
+            let d_lbls = child_of_mut(series, "dLbls")
+                .ok_or_else(|| "the addressed chart series has no c:dLbls.".to_string())?;
+            set_child_attr(d_lbls, "c:showVal", "val", "1", &DLBLS_CHILD_ORDER);
+        }
+    }
+    if let Some(titles) = plan.axis_titles.as_ref() {
+        apply_axis_titles(root, plan, titles)?;
+    }
+    for (index, color) in plan.series_colors.iter().enumerate() {
+        if let Some(color) = color {
+            apply_series_color(root, index, color)?;
+        }
+    }
+    Ok(())
+}
+
+/// The per-family rewrite rules of §3.2 (references, point indices, `c:ptCount`)
+/// plus the parameters with no builder API (X-3).
+///
+/// The dispatch is shared by the generation-time pass
+/// ([`postprocess_chart_xml`]) and by [`update_chart_data`] (F-O7): the data
+/// update writes new caches and then runs the very same family rules, so both
+/// paths end up with one reference layout.
+fn apply_family_rules(root: &mut XmlElement, plan: &ChartPlan) -> Result<(), String> {
+    match plan.family {
+        ChartFamily::Categories => rewrite_category_family(root, plan)?,
+        ChartFamily::Pie | ChartFamily::Doughnut => add_family_pt_counts(root, plan, &["val"])?,
+        ChartFamily::Scatter => rewrite_scatter_family(root, plan)?,
+        ChartFamily::Bubble => add_family_pt_counts(root, plan, &["xVal", "yVal", "bubbleSize"])?,
+    }
+    apply_chart_parameters(root, plan)
+}
+
+/// Applies one [`ChartPlan`] to a generated `ppt/charts/chart{k}.xml` part.
+///
+/// The part's family is verified first (M-1/R-O1), then the family-specific
+/// rewrite rules run (§3.2) and finally the parameters with no builder API
+/// (X-3). A failed check fails the whole call before anything is written.
+pub(crate) fn postprocess_chart_xml(xml: &str, plan: &ChartPlan) -> Result<String, String> {
+    let mut root =
+        XmlParser::parse_str(xml).map_err(|e| tool_err!("parse generated chart XML", e))?;
+    verify_chart_family(&root, plan)?;
+    apply_family_rules(&mut root, plan)?;
+    Ok(super::edit_pptx::serialize_slide_xml(&root, xml))
+}
+
+/// Builds the embedded workbook `ppt/embeddings/Microsoft_Excel_Sheet{k}.xlsx`
+/// with the chart's real data (X-1). Layout per family (§3.2): category
+/// family and scatter put the series names in row 1 (B1…), pie/doughnut and
+/// bubble use B1 as the series name (the doughnut name formula reads it).
+fn build_chart_workbook(plan: &ChartPlan) -> Result<Vec<u8>, String> {
+    use rust_xlsxwriter::Workbook;
+
+    let mut workbook = Workbook::new();
+    let worksheet = workbook.add_worksheet();
+    worksheet
+        .set_name("Sheet1")
+        .map_err(|e| tool_err!("name the chart workbook sheet", e))?;
+    /// `rust_xlsxwriter` returns the worksheet from `write`; the error is what
+    /// matters here.
+    fn write_cell(
+        worksheet: &mut rust_xlsxwriter::Worksheet,
+        row: u32,
+        column: u16,
+        value: impl rust_xlsxwriter::IntoExcelData,
+    ) -> Result<(), String> {
+        worksheet
+            .write(row, column, value)
+            .map(|_| ())
+            .map_err(|e| tool_err!("write a chart workbook cell", e))
+    }
+
+    match plan.family {
+        ChartFamily::Categories => {
+            for (row, name) in plan.categories.iter().enumerate() {
+                write_cell(worksheet, (row + 1) as u32, 0, name)?;
+            }
+            for (column, series) in plan.series.iter().enumerate() {
+                let column = (column + 1) as u16;
+                write_cell(worksheet, 0, column, &series.name)?;
+                for (row, value) in series.values.iter().enumerate() {
+                    write_cell(worksheet, (row + 1) as u32, column, *value)?;
+                }
+            }
+        }
+        ChartFamily::Pie | ChartFamily::Doughnut => {
+            let series = plan
+                .series
+                .first()
+                .ok_or_else(|| "the chart plan holds no series.".to_string())?;
+            write_cell(worksheet, 0, 1, &series.name)?;
+            for (row, name) in plan.categories.iter().enumerate() {
+                write_cell(worksheet, (row + 1) as u32, 0, name)?;
+            }
+            for (row, value) in series.values.iter().enumerate() {
+                write_cell(worksheet, (row + 1) as u32, 1, *value)?;
+            }
+        }
+        ChartFamily::Scatter => {
+            for row in 0..plan.value_count() {
+                write_cell(worksheet, (row + 1) as u32, 0, (row + 1) as f64)?;
+            }
+            for (column, series) in plan.series.iter().enumerate() {
+                let column = (column + 1) as u16;
+                write_cell(worksheet, 0, column, &series.name)?;
+                for (row, value) in series.values.iter().enumerate() {
+                    write_cell(worksheet, (row + 1) as u32, column, *value)?;
+                }
+            }
+        }
+        ChartFamily::Bubble => {
+            let series = plan
+                .series
+                .first()
+                .ok_or_else(|| "the chart plan holds no series.".to_string())?;
+            write_cell(worksheet, 0, 1, &series.name)?;
+            for (row, value) in series.values.iter().enumerate() {
+                write_cell(worksheet, (row + 1) as u32, 0, (row + 1) as f64)?;
+                write_cell(worksheet, (row + 1) as u32, 1, *value)?;
+                write_cell(worksheet, (row + 1) as u32, 2, value.abs())?;
+            }
+        }
+    }
+    workbook
+        .save_to_buffer()
+        .map_err(|e| tool_err!("build the chart workbook", e))
+}
+
+/// Rewrites `ppt/charts/chart{k}.xml` and its embedded workbook, then stores
+/// both back into the package.
+fn rewrite_chart_part(
+    package: &mut Package,
+    chart_index: usize,
+    plan: &ChartPlan,
+) -> Result<(), String> {
+    let chart_part = format!("ppt/charts/chart{chart_index}.xml");
+    let xml = package.get_part_string(&chart_part).ok_or_else(|| {
+        format!("generated chart part '{chart_part}' is missing; the chart→part mapping is not stable (M-1).")
+    })?;
+    let updated = postprocess_chart_xml(&xml, plan)?;
+    package.add_part(chart_part, updated.into_bytes());
+
+    let workbook_part = format!("ppt/embeddings/Microsoft_Excel_Sheet{chart_index}.xlsx");
+    if !package.has_part(&workbook_part) {
+        return Err(format!(
+            "generated chart part has no embedded workbook '{workbook_part}' (M-1)."
+        ));
+    }
+    package.add_part(workbook_part, build_chart_workbook(plan)?);
+    Ok(())
+}
+
+/// Rewrites the chart parts `1..k` of a package whose charts all belong to the
+/// current call (used for the single-slide temporary deck of `add_slide`).
+pub(crate) fn postprocess_chart_parts(
+    package: &mut Package,
+    charts: &[ChartPlan],
+) -> Result<(), String> {
+    for (index, plan) in charts.iter().enumerate() {
+        rewrite_chart_part(package, index + 1, plan)?;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// set_chart_data (F-O7): same-structure data replacement of an existing chart
+// ============================================================================
+
+/// Parts rewritten by one [`update_chart_data`] call, plus the structural facts
+/// the caller reports back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChartDataUpdate {
+    pub(crate) chart_part: String,
+    pub(crate) workbook_part: String,
+    /// Number of data points (categories) of the chart.
+    pub(crate) points: usize,
+    /// Number of series of the chart.
+    pub(crate) series: usize,
+}
+
+/// Detects the family of an existing chart part from its chart nodes. A part
+/// whose nodes no family covers (e.g. a surface chart) is rejected: the update
+/// only ever replaces data inside a structure this tool knows (F-O7).
+fn detect_chart_family(root: &XmlElement) -> Result<ChartFamily, String> {
+    let nodes = chart_nodes(root);
+    if nodes.is_empty() {
+        return Err(
+            "the addressed chart part has no chart node (c:barChart/c:lineChart/…).".to_string(),
+        );
+    }
+    for family in [
+        ChartFamily::Categories,
+        ChartFamily::Pie,
+        ChartFamily::Doughnut,
+        ChartFamily::Scatter,
+        ChartFamily::Bubble,
+    ] {
+        if nodes
+            .iter()
+            .all(|node| family.allowed_roots().contains(&node.local_name.as_str()))
+        {
+            return Ok(family);
+        }
+    }
+    let names = nodes
+        .iter()
+        .map(|node| node.local_name.as_str())
+        .collect::<Vec<_>>()
+        .join("+");
+    Err(format!(
+        "the addressed chart part holds a '{names}' chart; set_chart_data supports bar/line/area/radar/stock/combo, pie, doughnut, scatter and bubble charts only."
+    ))
+}
+
+/// The `c:numCache` of one family reference element of a series (`c:val`,
+/// `c:xVal`, …), mutable.
+fn num_cache_mut<'a>(
+    series: &'a mut XmlElement,
+    reference: &str,
+) -> Result<&'a mut XmlElement, String> {
+    let element = child_of_mut(series, reference)
+        .ok_or_else(|| format!("the addressed chart series has no c:{reference}."))?;
+    let num_ref = child_of_mut(element, "numRef")
+        .ok_or_else(|| format!("the addressed chart series c:{reference} has no c:numRef."))?;
+    num_ref
+        .children
+        .iter_mut()
+        .find(|child| child.local_name == "numCache")
+        .ok_or_else(|| format!("the addressed chart series c:{reference} has no c:numCache."))
+}
+
+/// The data point count of an existing chart part, read from the first series'
+/// numeric cache of the family (the cache the family rules rewrite).
+fn existing_point_count(root: &XmlElement, family: ChartFamily) -> Result<usize, String> {
+    let series = chart_series(root);
+    let first = series
+        .first()
+        .ok_or_else(|| "the addressed chart part has no series (c:ser).".to_string())?;
+    let reference = match family {
+        ChartFamily::Categories | ChartFamily::Pie | ChartFamily::Doughnut => "val",
+        ChartFamily::Scatter | ChartFamily::Bubble => "yVal",
+    };
+    let cache = child_of(first, reference)
+        .and_then(|element| child_of(element, "numRef"))
+        .and_then(|num_ref| child_of(num_ref, "numCache"))
+        .ok_or_else(|| {
+            format!(
+                "the addressed chart series has no c:{reference}/c:numRef/c:numCache: its data cannot be replaced."
+            )
+        })?;
+    // The declared count wins: OOXML caches an empty cell by omitting its
+    // `c:pt`, so the actual point elements can be fewer than the data points
+    // (P2-3 — reading the elements alone would reject a sparse cache).
+    let count = cache
+        .children
+        .iter()
+        .find(|child| child.local_name == "ptCount")
+        .and_then(|pt_count| pt_count.attr("val"))
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            cache
+                .children
+                .iter()
+                .filter(|child| child.local_name == "pt")
+                .count()
+        });
+    Ok(count)
+}
+
+/// The `c:f` formula behind one reference element of a series (`c:val`,
+/// `c:cat`, `c:xVal`, …), when the part carries one.
+fn reference_formula<'a>(series: &'a XmlElement, reference: &str) -> Option<&'a str> {
+    let element = child_of(series, reference)?;
+    let reference = child_of(element, "numRef").or_else(|| child_of(element, "strRef"))?;
+    child_of(reference, "f").map(|formula| formula.text.as_str())
+}
+
+/// `Sheet1!$<column>$2:$<column>$(n+1)` — the range [`build_chart_workbook`]
+/// fills for one workbook column (`1` = A, `2` = B, …).
+fn workbook_column_range(column: usize, count: usize) -> String {
+    let name = column_name(column);
+    format!("Sheet1!${name}$2:${name}${}", count + 1)
+}
+
+/// `Sheet1!$<column>$1` — one workbook header cell (the series names row).
+fn workbook_header_cell(column: usize) -> String {
+    format!("Sheet1!${}$1", column_name(column))
+}
+
+/// Compares one kept `c:f` formula with the workbook layout the update writes.
+/// Sheet-name case and surrounding blanks are ignored (Excel formulas are
+/// case-insensitive about names).
+fn verify_formula(
+    formula: &str,
+    expected: &str,
+    reference: &str,
+    family: ChartFamily,
+) -> Result<(), String> {
+    if formula.trim().eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+    Err(format!(
+        "the addressed {} chart keeps its {reference} reference '{}' but set_chart_data rebuilds the embedded workbook as '{expected}': the chart would read cells the new workbook does not fill, so nothing was written.",
+        family.name(),
+        formula.trim()
+    ))
+}
+
+/// Proves that every reference the family rules do **not** rewrite already
+/// points at the range [`build_chart_workbook`] fills (P2-4).
+///
+/// The workbook is always rebuilt as `Sheet1` with the categories in column A,
+/// the series values in columns B… and the series names in row 1. Families
+/// whose references the family rules rewrite (the category family's `c:val`,
+/// scatter's `c:yVal`/`c:tx`, …) are aligned by that rewrite; the references
+/// that stay verbatim must already match, otherwise the chart would be left
+/// reading cells the newly written workbook does not fill. A rejected chart is
+/// not modified at all.
+fn verify_reference_layout(
+    root: &XmlElement,
+    family: ChartFamily,
+    count: usize,
+) -> Result<(), String> {
+    let category_range = workbook_column_range(1, count);
+    let check = |series: &XmlElement, reference: &str, expected: &str| -> Result<(), String> {
+        match reference_formula(series, reference) {
+            Some(formula) => verify_formula(formula, expected, &format!("c:{reference}"), family),
+            None => Ok(()),
+        }
+    };
+    for series in chart_series(root) {
+        match family {
+            ChartFamily::Categories => {
+                // `c:val` is rewritten; the categories (series `c:cat`) are not.
+                check(series, "cat", &category_range)?;
+            }
+            ChartFamily::Pie => {
+                // Both references of a pie stay verbatim.
+                check(series, "cat", &category_range)?;
+                check(series, "val", &workbook_column_range(2, count))?;
+            }
+            ChartFamily::Doughnut => {
+                check(series, "cat", &category_range)?;
+                check(series, "val", &workbook_column_range(2, count))?;
+                if let Some(formula) = title_reference_formula(series) {
+                    verify_formula(formula, &workbook_header_cell(2), "c:tx", family)?;
+                }
+            }
+            ChartFamily::Scatter => {
+                // `c:yVal` and `c:tx` are rewritten; `c:xVal` is not.
+                check(series, "xVal", &category_range)?;
+            }
+            ChartFamily::Bubble => {
+                check(series, "xVal", &category_range)?;
+                check(series, "yVal", &workbook_column_range(2, count))?;
+                check(series, "bubbleSize", &workbook_column_range(3, count))?;
+                if let Some(formula) = title_reference_formula(series) {
+                    verify_formula(formula, &workbook_header_cell(2), "c:tx", family)?;
+                }
+            }
+        }
+    }
+    // The category axis cache (the category family's spelling) is not rewritten
+    // either.
+    if family == ChartFamily::Categories {
+        for axis in root.find_all_descendants("catAx") {
+            if let Some(formula) = child_of(axis, "strRef")
+                .or_else(|| child_of(axis, "numRef"))
+                .and_then(|reference| child_of(reference, "f"))
+            {
+                verify_formula(formula.text.as_str(), &category_range, "c:catAx", family)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the `c:numCache` points with `values` (indices `0..n-1`, `ptCount`
+/// `n`). Update-or-insert keeps the pass idempotent (M-6).
+fn write_num_cache(cache: &mut XmlElement, values: &[f64]) {
+    cache.children.retain(|child| child.local_name != "pt");
+    for (index, value) in values.iter().enumerate() {
+        let mut point = XmlElement::new("c:pt");
+        point.set_attr("idx", &index.to_string());
+        let mut text = XmlElement::new("c:v");
+        text.text = format!("{value}");
+        point.add_child(text);
+        cache.add_child(point);
+    }
+    set_pt_count(cache, values.len());
+}
+
+/// Replaces the `c:strCache` points with `values` (indices `0..n-1`, `ptCount`
+/// `n`).
+fn write_str_cache(cache: &mut XmlElement, values: &[String]) {
+    cache.children.retain(|child| child.local_name != "pt");
+    for (index, value) in values.iter().enumerate() {
+        let mut point = XmlElement::new("c:pt");
+        point.set_attr("idx", &index.to_string());
+        let mut text = XmlElement::new("c:v");
+        text.text = value.clone();
+        point.add_child(text);
+        cache.add_child(point);
+    }
+    set_pt_count(cache, values.len());
+}
+
+/// Writes the category cache behind one `c:cat`/`c:catAx` reference: a
+/// `c:strCache` takes the labels, a `c:numCache` takes them parsed as numbers
+/// (PowerPoint writes numeric categories such as years as `c:numRef`).
+fn write_category_cache(category: &mut XmlElement, categories: &[String]) -> Result<(), String> {
+    // A cache that already holds a different number of points than the chart's
+    // value caches is a structural mismatch (only same-structure replacement is
+    // supported): rejected before anything is written. An empty cache is
+    // accepted — the labels simply have to be filled in.
+    let existing = category
+        .children
+        .iter()
+        .find_map(|child| match child.local_name.as_str() {
+            "strRef" | "numRef" => child.children.iter().find_map(|cache| {
+                (cache.local_name == "strCache" || cache.local_name == "numCache").then(|| {
+                    cache
+                        .children
+                        .iter()
+                        .filter(|point| point.local_name == "pt")
+                        .count()
+                })
+            }),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if existing != 0 && existing != categories.len() {
+        return Err(format!(
+            "the addressed chart's category cache holds {existing} point(s) but its values hold {}: only same-structure replacement is supported.",
+            categories.len()
+        ));
+    }
+    if let Some(str_ref) = child_of_mut(category, "strRef") {
+        let cache = child_of_mut(str_ref, "strCache").ok_or_else(|| {
+            "the addressed chart category reference has no c:strCache.".to_string()
+        })?;
+        write_str_cache(cache, categories);
+        return Ok(());
+    }
+    if let Some(num_ref) = child_of_mut(category, "numRef") {
+        let values = categories
+            .iter()
+            .map(|value| value.trim().parse::<f64>())
+            .collect::<Result<Vec<f64>, _>>()
+            .map_err(|_| {
+                "the categories of the addressed chart are numeric (c:numRef): pass numeric category labels."
+                    .to_string()
+            })?;
+        let cache = child_of_mut(num_ref, "numCache").ok_or_else(|| {
+            "the addressed chart category reference has no c:numCache.".to_string()
+        })?;
+        write_num_cache(cache, &values);
+        return Ok(());
+    }
+    Err("the addressed chart category reference has no c:strRef or c:numRef.".to_string())
+}
+
+/// Every descendant with the given local name, mutable, in document order (a
+/// matching node is not descended into).
+fn descendants_mut<'a>(
+    node: &'a mut XmlElement,
+    local_name: &str,
+    out: &mut Vec<&'a mut XmlElement>,
+) {
+    for child in node.children.iter_mut() {
+        if child.local_name == local_name {
+            out.push(child);
+        } else {
+            descendants_mut(child, local_name, out);
+        }
+    }
+}
+
+/// Writes the category labels of a chart that carries categories. Both OOXML
+/// spellings are updated: the per-series `c:cat` (PowerPoint parts) and the
+/// category axis cache `c:catAx/c:strRef|c:numRef` (the ppt-rs generator writes
+/// the category family's labels on the axis instead of in the series). A chart
+/// with neither cannot have its labels replaced.
+fn write_category_caches(root: &mut XmlElement, categories: &[String]) -> Result<(), String> {
+    let mut written = 0usize;
+    for series in chart_series_mut(root) {
+        if let Some(category) = child_of_mut(series, "cat") {
+            write_category_cache(category, categories)?;
+            written += 1;
+        }
+    }
+    let mut axes = Vec::new();
+    descendants_mut(root, "catAx", &mut axes);
+    for axis in axes {
+        if child_of_mut(axis, "strRef").is_none() && child_of_mut(axis, "numRef").is_none() {
+            continue;
+        }
+        write_category_cache(axis, categories)?;
+        written += 1;
+    }
+    if written == 0 {
+        return Err(
+            "the addressed chart carries no category cache (neither c:cat inside its series nor c:catAx on its category axis): its labels cannot be replaced."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Writes the new categories and values into the family caches (R-O11: never
+/// one shared rule). The category family and pie/doughnut replace the labels
+/// and the values; scatter keeps the numeric x index (the axis is numeric, not
+/// categorical — R-O13); bubble also rewrites the size cache with the absolute
+/// values (the generator's layout).
+fn write_chart_caches(root: &mut XmlElement, plan: &ChartPlan) -> Result<(), String> {
+    match plan.family {
+        ChartFamily::Categories | ChartFamily::Pie | ChartFamily::Doughnut => {
+            write_category_caches(root, &plan.categories)?
+        }
+        ChartFamily::Scatter | ChartFamily::Bubble => {}
+    }
+    let count = plan.value_count();
+    let indices: Vec<f64> = (1..=count).map(|value| value as f64).collect();
+    for (index, series) in chart_series_mut(root).into_iter().enumerate() {
+        let values = &plan.series[index].values;
+        match plan.family {
+            ChartFamily::Categories | ChartFamily::Pie | ChartFamily::Doughnut => {
+                let cache = num_cache_mut(series, "val")?;
+                write_num_cache(cache, values);
+            }
+            ChartFamily::Scatter => {
+                let cache = num_cache_mut(series, "xVal")?;
+                write_num_cache(cache, &indices);
+                let cache = num_cache_mut(series, "yVal")?;
+                write_num_cache(cache, values);
+            }
+            ChartFamily::Bubble => {
+                let cache = num_cache_mut(series, "xVal")?;
+                write_num_cache(cache, &indices);
+                let cache = num_cache_mut(series, "yVal")?;
+                write_num_cache(cache, values);
+                let sizes: Vec<f64> = values.iter().map(|value| value.abs()).collect();
+                let cache = num_cache_mut(series, "bubbleSize")?;
+                write_num_cache(cache, &sizes);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The series title container of one `c:ser`: `c:ser/c:title/c:tx` (category
+/// family, pie and doughnut) or `c:ser/c:tx` (scatter and bubble).
+fn series_title_mut(series: &mut XmlElement) -> Option<&mut XmlElement> {
+    let nested = series
+        .children
+        .iter()
+        .position(|child| child.local_name == "title")
+        .filter(|index| {
+            series.children[*index]
+                .children
+                .iter()
+                .any(|child| child.local_name == "tx")
+        });
+    match nested {
+        Some(index) => series.children[index]
+            .children
+            .iter_mut()
+            .find(|child| child.local_name == "tx"),
+        None => series
+            .children
+            .iter_mut()
+            .find(|child| child.local_name == "tx"),
+    }
+}
+
+/// The series title container of one `c:ser` (read-only counterpart of
+/// [`series_title_mut`]).
+fn series_title(series: &XmlElement) -> Option<&XmlElement> {
+    let nested = series
+        .children
+        .iter()
+        .position(|child| child.local_name == "title")
+        .filter(|index| {
+            series.children[*index]
+                .children
+                .iter()
+                .any(|child| child.local_name == "tx")
+        });
+    match nested {
+        Some(index) => series.children[index]
+            .children
+            .iter()
+            .find(|child| child.local_name == "tx"),
+        None => series
+            .children
+            .iter()
+            .find(|child| child.local_name == "tx"),
+    }
+}
+
+/// The `c:f` formula of a series name (`c:ser/c:title/c:tx/c:strRef/c:f` or
+/// `c:ser/c:tx/c:strRef/c:f`), when the part carries one.
+fn title_reference_formula(series: &XmlElement) -> Option<&str> {
+    let title = series_title(series)?;
+    child_of(title, "strRef")
+        .and_then(|reference| child_of(reference, "f"))
+        .map(|formula| formula.text.as_str())
+}
+
+/// Writes the requested series names into the chart's own title containers:
+/// the inline rich `c:tx/c:rich/a:t` (category family, pie), the literal
+/// `c:tx/c:v` (a simple spelling some decks use) and the
+/// `c:tx/c:strRef/c:strCache` (doughnut, scatter, bubble). The workbook's
+/// header row carries the same names, so the legend and the data agree.
+fn write_series_names(root: &mut XmlElement, plan: &ChartPlan) -> Result<(), String> {
+    for (index, series) in chart_series_mut(root).into_iter().enumerate() {
+        let name = &plan.series[index].name;
+        let Some(title) = series_title_mut(series) else {
+            continue;
+        };
+        if let Some(str_ref) = child_of_mut(title, "strRef") {
+            if let Some(cache) = child_of_mut(str_ref, "strCache") {
+                write_str_cache(cache, std::slice::from_ref(name));
+            }
+            continue;
+        }
+        // P3-1: `<c:tx><c:v>Series 1</c:v></c:tx>` is a legal literal-name
+        // spelling (no formula, no rich text).
+        if let Some(literal) = child_of_mut(title, "v") {
+            literal.text = name.clone();
+            continue;
+        }
+        if let Some(text) = descendant_of_mut(title, "t") {
+            text.text = name.clone();
+        }
+    }
+    Ok(())
+}
+
+/// The package part of a chart's embedded workbook, resolved through the chart
+/// part's own relationship table (never guessed from the chart number).
+fn chart_workbook_part(package: &Package, chart_part: &str) -> Result<String, String> {
+    let rels_part = pptx_package::rels_path_for_part(chart_part);
+    let rels = package.get_part_string(&rels_part).ok_or_else(|| {
+        format!(
+            "the addressed chart part has no relationship table ('{rels_part}'): its embedded workbook cannot be resolved."
+        )
+    })?;
+    for relationship in pptx_package::relationships(&rels) {
+        if !relationship.rel_type.ends_with("/package") {
+            continue;
+        }
+        let Some(target) = pptx_package::resolve_target(chart_part, &relationship.target) else {
+            continue;
+        };
+        if package.has_part(&target) {
+            return Ok(target);
+        }
+    }
+    Err(format!(
+        "the addressed chart part has no embedded workbook (no package relationship in '{rels_part}'): set_chart_data needs the chart's own data workbook."
+    ))
+}
+
+/// Replaces the data of one existing chart part (F-O7, L3).
+///
+/// The family, the series count and the data point count must match the
+/// existing chart — only a same-structure replacement is supported (a chart
+/// type change and added/removed series are rejected). The family caches, the
+/// series titles and the embedded workbook are rewritten; every other part of
+/// the package stays byte-identical. All checks run before anything is written,
+/// so a rejected call leaves the file untouched.
+pub(crate) fn update_chart_data(
+    package: &mut Package,
+    chart_part: &str,
+    spec: &ChartDataSpec,
+) -> Result<ChartDataUpdate, String> {
+    if spec.categories.is_empty() {
+        return Err("chart_data.categories must not be empty.".to_string());
+    }
+    if spec.series.is_empty() {
+        return Err("chart_data needs at least one data series.".to_string());
+    }
+    for series in &spec.series {
+        if series.values.len() != spec.categories.len() {
+            return Err(format!(
+                "chart_data series '{}' has {} value(s) but the chart has {} categor(y|ies): each series needs one value per category.",
+                series.name,
+                series.values.len(),
+                spec.categories.len()
+            ));
+        }
+        if series.values.iter().any(|value| !value.is_finite()) {
+            return Err(format!(
+                "chart_data series '{}' contains a non-finite value (NaN/infinity).",
+                series.name
+            ));
+        }
+    }
+
+    let xml = package.get_part_string(chart_part).ok_or_else(|| {
+        format!("the addressed chart part '{chart_part}' is missing from the package.")
+    })?;
+    let mut root =
+        XmlParser::parse_str(&xml).map_err(|e| tool_err!("parse the addressed chart XML", e))?;
+    let family = detect_chart_family(&root)?;
+    // X-10/D-15① carries over to the update path (P1-1): the generators of
+    // these families read `chart.series.first()`, so `build_chart_workbook`
+    // writes one series only — accepting a second one here would leave the
+    // caches and the workbook inconsistent.
+    if family.single_series_only() && spec.series.len() > 1 {
+        return Err(format!(
+            "a {} chart supports a single data series (its caches and the embedded workbook hold one series): use bar or line for multi-series data, or split the series across separate charts.",
+            family.name()
+        ));
+    }
+    let series_count = chart_series(&root).len();
+    if series_count != spec.series.len() {
+        return Err(format!(
+            "the addressed chart holds {series_count} series but chart_data provides {}: only same-structure replacement is supported (series are never added or removed).",
+            spec.series.len()
+        ));
+    }
+    let point_count = existing_point_count(&root, family)?;
+    if point_count != spec.categories.len() {
+        return Err(format!(
+            "the addressed chart holds {point_count} data point(s) but chart_data provides {} categor(y|ies): only same-structure replacement is supported.",
+            spec.categories.len()
+        ));
+    }
+    // P2-4: the references the family rules do not rewrite must already point
+    // at the layout the rebuilt workbook uses, or the chart would be left
+    // reading cells the new workbook does not fill.
+    verify_reference_layout(&root, family, point_count)?;
+
+    let plan = ChartPlan {
+        family,
+        categories: spec.categories.clone(),
+        series: spec
+            .series
+            .iter()
+            .map(|series| ChartSeriesPlan {
+                name: series.name.clone(),
+                values: series.values.clone(),
+            })
+            .collect(),
+        legend: None,
+        data_labels: None,
+        axis_titles: None,
+        series_colors: spec
+            .series
+            .iter()
+            .map(|series| normalize_color_plain(series.color.as_deref(), "chart_data series color"))
+            .collect::<Result<_, _>>()?,
+    };
+
+    write_chart_caches(&mut root, &plan)?;
+    write_series_names(&mut root, &plan)?;
+    apply_family_rules(&mut root, &plan)?;
+
+    let workbook_part = chart_workbook_part(package, chart_part)?;
+    let workbook = build_chart_workbook(&plan)?;
+    let updated = super::edit_pptx::serialize_slide_xml(&root, &xml);
+    package.add_part(chart_part.to_string(), updated.into_bytes());
+    package.add_part(workbook_part.clone(), workbook);
+    Ok(ChartDataUpdate {
+        chart_part: chart_part.to_string(),
+        workbook_part,
+        points: point_count,
+        series: series_count,
+    })
+}
+
+// ============================================================================
 // Deck output
 // ============================================================================
 
 /// Writes the generated deck to `path`, applying the per-slide post-processing
-/// plans. Slides without a plan are written exactly as the generator produced
-/// them; the pass never touches a slide that was not part of this call.
+/// plans (slide formatting/background and the chart parts). Slides without a
+/// plan are written exactly as the generator produced them; the pass never
+/// touches a slide that was not part of this call.
 pub(crate) fn write_pptx_deck(
     path: &Path,
     bytes: &[u8],
     plans: &[Option<SlidePostProcess>],
 ) -> Result<(), String> {
-    if !plans.iter().any(Option::is_some) {
+    // A pure chart page has no slide-level rewriting to do, but it must not
+    // take the early exit either: its embedded workbook has to be rebuilt
+    // (R-O12). Hence the two independent needs.
+    let needs_slide_pass = plans
+        .iter()
+        .flatten()
+        .any(SlidePostProcess::needs_slide_rewrite);
+    let needs_chart_pass = plans.iter().flatten().any(|plan| !plan.charts.is_empty());
+    if !needs_slide_pass && !needs_chart_pass {
         return std::fs::write(path, bytes).map_err(|e| tool_err!("write PPTX file", e));
     }
 
     let mut package = Package::open_reader(std::io::Cursor::new(bytes.to_vec()))
         .map_err(|e| tool_err!("open generated PPTX package", e))?;
+    // Chart parts are numbered across the deck in slide order, starting at 1
+    // (the generator assigns `slide_start_indices`, builder.rs:387-393).
+    let mut chart_index = 0usize;
     for (slide_index, plan) in plans.iter().enumerate() {
         let Some(plan) = plan else { continue };
-        let part = format!("ppt/slides/slide{}.xml", slide_index + 1);
-        let xml = package
-            .get_part_string(&part)
-            .ok_or_else(|| format!("generated slide part '{}' is missing", part))?;
-        let updated = postprocess_slide_xml(&xml, plan)?;
-        package.add_part(part, updated.into_bytes());
+        if plan.needs_slide_rewrite() {
+            let part = format!("ppt/slides/slide{}.xml", slide_index + 1);
+            let xml = package
+                .get_part_string(&part)
+                .ok_or_else(|| format!("generated slide part '{}' is missing", part))?;
+            let mut updated = postprocess_slide_xml(&xml, plan)?;
+            if plan.placeholder_title || plan.placeholder_content {
+                updated = inject_slide_placeholders(
+                    &updated,
+                    plan.placeholder_title,
+                    plan.placeholder_content,
+                )?;
+            }
+            package.add_part(part, updated.into_bytes());
+        }
+        for chart in &plan.charts {
+            chart_index += 1;
+            rewrite_chart_part(&mut package, chart_index, chart)?;
+        }
+    }
+
+    // M-1/R-O1 (P2-2): every chart part of the deck must belong to a plan — a
+    // part the plans do not cover would keep the generator's reference
+    // workbook without any error, so the "sum(charts) == part count" half of
+    // the invariant is asserted here instead of being left to the probes.
+    let chart_parts = package
+        .part_paths()
+        .into_iter()
+        .filter(|part| part.starts_with("ppt/charts/chart") && part.ends_with(".xml"))
+        .count();
+    if chart_parts != chart_index {
+        return Err(format!(
+            "the generated deck holds {chart_parts} chart part(s) but the element list produced {chart_index}; \
+             the chart→part mapping is not stable, so nothing was written (M-1)."
+        ));
     }
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -2276,7 +4413,7 @@ pub(crate) fn write_pptx_deck(
     package
         .save(&temp_path)
         .map_err(|e| tool_err!("save PPTX file", e))?;
-    std::fs::rename(&temp_path, path).map_err(|e| tool_err!("rename temp file", e))
+    std::fs::rename(&temp_path, path).map_err(|e| super::save_failure(path, &e))
 }
 
 #[cfg(test)]
@@ -2589,7 +4726,9 @@ mod tests {
                  "header":true,"width":8.0,"height":2.0,
                  "options":{"header_fill":"AABBCC","align":"left","vertical_align":"top"}}]"#,
         );
-        let (slide, plan) = apply_elements(SlideContent::new("T"), Some(&elements), 0, tmp.path())
+        // An empty title keeps the slide free of D12 placeholder work, so a
+        // table alone still needs no post-processing plan.
+        let (slide, plan) = apply_elements(SlideContent::new(""), Some(&elements), 0, tmp.path())
             .expect("mapping");
         assert!(plan.is_none(), "a table needs no XML post-processing");
         let table = slide.table.clone().expect("table");
@@ -2680,13 +4819,33 @@ mod tests {
     fn test_chart_mapping_and_validation() {
         let tmp = temp_dir();
         let chart_elements = elements(
-            r#"[{"type":"chart","chart_type":"bar_stacked","title":"Sales","legend":"right",
-                 "categories":["Q1","Q2"],"series":[{"name":"2024","values":[1.5,2.5]}]}]"#,
+            r##"[{"type":"chart","chart_type":"bar_stacked","title":"Sales","legend":"right",
+                 "categories":["Q1","Q2"],"series":[{"name":"2024","values":[1.5,2.5],"color":"#1F3864"}],
+                 "data_labels":true,"axis_titles":{"x":"Quarter","y":"Revenue"}}]"##,
         );
         let (slide, plan) =
-            apply_elements(SlideContent::new("T"), Some(&chart_elements), 0, tmp.path())
+            apply_elements(SlideContent::new(""), Some(&chart_elements), 0, tmp.path())
                 .expect("mapping");
-        assert!(plan.is_none());
+        // Round 6 batch 1: a chart always produces a plan (the embedded
+        // workbook is rebuilt even when no slide-level rewriting is needed).
+        let plan = plan.expect("chart plan");
+        assert!(!plan.needs_slide_rewrite());
+        assert_eq!(plan.charts.len(), 1);
+        let chart = &plan.charts[0];
+        assert_eq!(chart.family, ChartFamily::Categories);
+        assert_eq!(chart.categories, vec!["Q1", "Q2"]);
+        assert_eq!(chart.series.len(), 1);
+        assert_eq!(chart.series[0].name, "2024");
+        assert_eq!(chart.legend, Some(ChartLegend::Right));
+        assert_eq!(chart.data_labels, Some(true));
+        assert_eq!(chart.series_colors, vec![Some("1F3864".to_string())]);
+        assert_eq!(
+            chart
+                .axis_titles
+                .as_ref()
+                .map(|titles| (titles.x.as_deref(), titles.y.as_deref())),
+            Some((Some("Quarter"), Some("Revenue")))
+        );
         assert_eq!(slide.charts.len(), 1);
         let xml = generated_slide_xml(slide);
         assert!(xml.contains("c:chart"), "{xml}");
@@ -2709,18 +4868,906 @@ mod tests {
                 "one value per category",
             ),
             (
-                r#"[{"type":"chart","chart_type":"bar","legend":"bottom","categories":["a"],"series":[{"name":"s","values":[1.0]}]}]"#,
-                "legend 'bottom' is not supported",
+                r#"[{"type":"chart","chart_type":"bar","legend":"middle","categories":["a"],"series":[{"name":"s","values":[1.0]}]}]"#,
+                "invalid chart legend 'middle'",
+            ),
+            // D-15①: the pie/doughnut/bubble generators drop every series but
+            // the first, so a second one is rejected instead of ignored.
+            (
+                r#"[{"type":"chart","chart_type":"pie","categories":["a"],"series":[{"name":"s","values":[1.0]},{"name":"t","values":[2.0]}]}]"#,
+                "supports a single data series",
             ),
             (
-                r#"[{"type":"chart","chart_type":"bar","data_labels":true,"categories":["a"],"series":[{"name":"s","values":[1.0]}]}]"#,
-                "data_labels are not supported",
+                r#"[{"type":"chart","chart_type":"doughnut","categories":["a"],"series":[{"name":"s","values":[1.0]},{"name":"t","values":[2.0]}]}]"#,
+                "supports a single data series",
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"bubble","categories":["a"],"series":[{"name":"s","values":[1.0]},{"name":"t","values":[2.0]}]}]"#,
+                "supports a single data series",
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"bar","categories":["a"],"series":[{"name":"s","values":[1.0],"color":"blue"}]}]"#,
+                "invalid series color",
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"pie","axis_titles":{"x":"Cat"},"categories":["a"],"series":[{"name":"s","values":[1.0]}]}]"#,
+                "axis_titles are not supported for pie",
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"bar","axis_titles":{},"categories":["a"],"series":[{"name":"s","values":[1.0]}]}]"#,
+                "axis_titles needs 'x' and/or 'y'",
             ),
         ] {
             let err = apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
                 .expect_err("validation must fail");
             assert!(err.contains(expected), "expected '{expected}' in: {err}");
         }
+    }
+
+    #[test]
+    fn test_chart_families_and_allowed_roots() {
+        // The 21 chart types split into five families; the check keys on the
+        // part's root node set (combo carries two nodes: R-O11/M-1).
+        for (chart_type, family, root) in [
+            (ChartType::Bar, ChartFamily::Categories, "barChart"),
+            (
+                ChartType::BarHorizontal,
+                ChartFamily::Categories,
+                "barChart",
+            ),
+            (ChartType::BarStacked, ChartFamily::Categories, "barChart"),
+            (
+                ChartType::BarStacked100,
+                ChartFamily::Categories,
+                "barChart",
+            ),
+            (ChartType::Line, ChartFamily::Categories, "lineChart"),
+            (ChartType::LineMarkers, ChartFamily::Categories, "lineChart"),
+            (ChartType::LineStacked, ChartFamily::Categories, "lineChart"),
+            (ChartType::Area, ChartFamily::Categories, "areaChart"),
+            (ChartType::AreaStacked, ChartFamily::Categories, "areaChart"),
+            (
+                ChartType::AreaStacked100,
+                ChartFamily::Categories,
+                "areaChart",
+            ),
+            (ChartType::Radar, ChartFamily::Categories, "radarChart"),
+            (
+                ChartType::RadarFilled,
+                ChartFamily::Categories,
+                "radarChart",
+            ),
+            (ChartType::StockHLC, ChartFamily::Categories, "stockChart"),
+            (ChartType::StockOHLC, ChartFamily::Categories, "stockChart"),
+            (ChartType::Combo, ChartFamily::Categories, "barChart"),
+            (ChartType::Pie, ChartFamily::Pie, "pieChart"),
+            (ChartType::Doughnut, ChartFamily::Doughnut, "doughnutChart"),
+            (ChartType::Scatter, ChartFamily::Scatter, "scatterChart"),
+            (
+                ChartType::ScatterLines,
+                ChartFamily::Scatter,
+                "scatterChart",
+            ),
+            (
+                ChartType::ScatterSmooth,
+                ChartFamily::Scatter,
+                "scatterChart",
+            ),
+            (ChartType::Bubble, ChartFamily::Bubble, "bubbleChart"),
+        ] {
+            let actual = ChartFamily::of(chart_type);
+            assert_eq!(actual, family, "{chart_type:?} must map to {family:?}");
+            assert!(
+                actual.allowed_roots().contains(&root),
+                "{chart_type:?} → {family:?} must allow {root}"
+            );
+        }
+        // The combo root set is exactly the five category-family nodes.
+        assert_eq!(ChartFamily::Categories.allowed_roots().len(), 5);
+        assert!(ChartFamily::Pie.allowed_roots() == ["pieChart"]);
+        assert!(!ChartFamily::Pie.has_axes());
+        assert!(!ChartFamily::Doughnut.has_axes());
+        assert!(ChartFamily::Scatter.has_axes());
+    }
+
+    /// r6-office-56 (F-O7): the family of an **existing** chart part is
+    /// detected from its root nodes (the same allowed-root sets), and a part
+    /// no family covers is rejected instead of being rewritten.
+    #[test]
+    fn test_detect_chart_family_of_existing_part() {
+        let parse =
+            |xml: &str| ppt_rs::oxml::xmlchemy::XmlParser::parse_str(xml).expect("parse chart XML");
+        let categories = r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><c:chart><c:plotArea>
+            <c:barChart><c:ser><c:val/></c:ser></c:barChart>
+            <c:lineChart><c:ser><c:val/></c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#;
+        assert_eq!(
+            detect_chart_family(&parse(categories)).expect("combo"),
+            ChartFamily::Categories
+        );
+        let pie = r#"<c:chartSpace xmlns:c="c"><c:chart><c:plotArea><c:pieChart/></c:plotArea></c:chart></c:chartSpace>"#;
+        assert_eq!(
+            detect_chart_family(&parse(pie)).expect("pie"),
+            ChartFamily::Pie
+        );
+        let surface = r#"<c:chartSpace xmlns:c="c"><c:chart><c:plotArea><c:surfaceChart/></c:plotArea></c:chart></c:chartSpace>"#;
+        let error = detect_chart_family(&parse(surface)).expect_err("unsupported family");
+        assert!(error.contains("surfaceChart"), "{error}");
+        assert!(error.contains("set_chart_data supports"), "{error}");
+        let empty = r#"<c:chartSpace xmlns:c="c"><c:chart><c:plotArea/></c:chart></c:chartSpace>"#;
+        assert!(detect_chart_family(&parse(empty))
+            .expect_err("no chart node")
+            .contains("no chart node"));
+    }
+
+    #[test]
+    fn test_chart_legend_parsing() {
+        let scope = scope();
+        assert_eq!(
+            parse_chart_legend(Some(" right "), &scope).expect("right"),
+            Some(ChartLegend::Right)
+        );
+        assert_eq!(
+            parse_chart_legend(Some("LEFT"), &scope).expect("left"),
+            Some(ChartLegend::Left)
+        );
+        assert_eq!(
+            parse_chart_legend(Some("top"), &scope).expect("top"),
+            Some(ChartLegend::Top)
+        );
+        assert_eq!(
+            parse_chart_legend(Some("bottom"), &scope).expect("bottom"),
+            Some(ChartLegend::Bottom)
+        );
+        assert_eq!(
+            parse_chart_legend(Some("none"), &scope).expect("none"),
+            Some(ChartLegend::Hidden)
+        );
+        assert_eq!(parse_chart_legend(None, &scope).expect("omitted"), None);
+        assert_eq!(parse_chart_legend(Some(" "), &scope).expect("blank"), None);
+        let err = parse_chart_legend(Some("middle"), &scope).expect_err("invalid");
+        assert!(
+            err.contains("use right | left | top | bottom | none"),
+            "{err}"
+        );
+        assert_eq!(ChartLegend::Right.position(), Some("r"));
+        assert_eq!(ChartLegend::Left.position(), Some("l"));
+        assert_eq!(ChartLegend::Top.position(), Some("t"));
+        assert_eq!(ChartLegend::Bottom.position(), Some("b"));
+        assert_eq!(ChartLegend::Hidden.position(), None);
+    }
+
+    #[test]
+    fn test_column_name() {
+        assert_eq!(column_name(1), "A");
+        assert_eq!(column_name(2), "B");
+        assert_eq!(column_name(26), "Z");
+        assert_eq!(column_name(27), "AA");
+        assert_eq!(column_name(28), "AB");
+        assert_eq!(column_name(52), "AZ");
+        assert_eq!(column_name(53), "BA");
+    }
+
+    #[test]
+    fn test_postprocess_chart_xml_rewrites_anchor_positions() {
+        let tmp = temp_dir();
+        let chart_elements = elements(
+            r#"[{"type":"chart","chart_type":"bar","title":"t","legend":"none","data_labels":true,
+                 "axis_titles":{"x":"Cat","y":"Val"},
+                 "categories":["A","B"],"series":[{"name":"s","values":[1.0,2.0],"color":"FF0000"}]}]"#,
+        );
+        let (_, plan) =
+            apply_elements(SlideContent::new("T"), Some(&chart_elements), 0, tmp.path())
+                .expect("mapping");
+        let plan = plan.expect("chart plan");
+        let xml = chart_part_xml(ChartType::Bar, &["A", "B"], &[("s", &[1.0, 2.0])]);
+        let updated = postprocess_chart_xml(&xml, &plan.charts[0]).expect("chart pass");
+        assert!(updated.contains("Sheet1!$B$2:$B$3"), "{updated}");
+        assert!(updated.contains("<c:ptCount val=\"2\"/>"), "{updated}");
+        assert!(updated.contains("<c:pt idx=\"0\">"), "{updated}");
+        assert!(updated.contains("<c:pt idx=\"1\">"), "{updated}");
+        assert!(!updated.contains("<c:legend"), "{updated}");
+        assert!(updated.contains("<c:showVal val=\"1\"/>"), "{updated}");
+        assert!(updated.contains("<a:t>Cat</a:t>"), "{updated}");
+        assert!(updated.contains("<a:t>Val</a:t>"), "{updated}");
+        assert!(updated.contains("<a:srgbClr val=\"FF0000\"/>"), "{updated}");
+    }
+
+    #[test]
+    fn test_postprocess_chart_xml_legend_positions() {
+        // §3.4: right/left/top/bottom map to r/l/t/b; `none` removes the
+        // whole c:legend (already covered); the default keeps the generator's.
+        let tmp = temp_dir();
+        for (legend, expected) in [
+            ("right", "<c:legendPos val=\"r\"/>"),
+            ("left", "<c:legendPos val=\"l\"/>"),
+            ("top", "<c:legendPos val=\"t\"/>"),
+            ("bottom", "<c:legendPos val=\"b\"/>"),
+        ] {
+            let json = format!(
+                r#"[{{"type":"chart","chart_type":"line","legend":"{legend}","categories":["A"],
+                     "series":[{{"name":"s","values":[1.0]}}]}}]"#
+            );
+            let (_, plan) = apply_elements(
+                SlideContent::new("T"),
+                Some(&elements(&json)),
+                0,
+                tmp.path(),
+            )
+            .expect("mapping");
+            let plan = plan.expect("chart plan");
+            let raw = chart_part_xml(ChartType::Line, &["A"], &[("s", &[1.0])]);
+            let updated = postprocess_chart_xml(&raw, &plan.charts[0]).expect("chart pass");
+            assert!(updated.contains(expected), "legend '{legend}': {updated}");
+        }
+        // Omitted legend keeps the generator's right-hand legend.
+        let json = r#"[{"type":"chart","chart_type":"line","categories":["A"],
+                       "series":[{"name":"s","values":[1.0]}]}]"#;
+        let (_, plan) =
+            apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
+                .expect("mapping");
+        let plan = plan.expect("chart plan");
+        let raw = chart_part_xml(ChartType::Line, &["A"], &[("s", &[1.0])]);
+        let updated = postprocess_chart_xml(&raw, &plan.charts[0]).expect("chart pass");
+        assert!(updated.contains("<c:legendPos val=\"r\"/>"), "{updated}");
+    }
+
+    #[test]
+    fn test_postprocess_chart_xml_diff_is_limited_to_allowed_fields() {
+        // §6.2 重点回归点 ②: for the default parameters the category family
+        // may only differ in the `c:f` texts, the `c:pt@idx` values and the
+        // added `c:ptCount`; for scatter the same holds (only the y/name
+        // columns legitimately change).
+        let tmp = temp_dir();
+        for (json, chart_type) in [
+            (
+                r#"[{"type":"chart","chart_type":"bar","categories":["A","B","C"],
+                     "series":[{"name":"s1","values":[1.0,2.0,3.0]},{"name":"s2","values":[4.0,5.0,6.0]}]}]"#,
+                ChartType::Bar,
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"combo","categories":["A","B"],
+                     "series":[{"name":"s1","values":[1.0,2.0]},{"name":"s2","values":[3.0,4.0]}]}]"#,
+                ChartType::Combo,
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"scatter","categories":["A","B"],
+                     "series":[{"name":"s1","values":[1.0,2.0]},{"name":"s2","values":[3.0,4.0]}]}]"#,
+                ChartType::Scatter,
+            ),
+        ] {
+            let (_, plan) =
+                apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
+                    .expect("mapping");
+            let plan = plan.expect("chart plan");
+            let raw = chart_part_xml(
+                chart_type,
+                &["A", "B", "C"],
+                &[("s1", &[1.0, 2.0, 3.0]), ("s2", &[4.0, 5.0, 6.0])],
+            );
+            let updated = postprocess_chart_xml(&raw, &plan.charts[0]).expect("chart pass");
+            assert_eq!(
+                canonical_masking_rewritten_fields(&updated),
+                canonical_masking_rewritten_fields(&raw),
+                "{chart_type:?}: only c:f / c:pt@idx / c:ptCount may change"
+            );
+        }
+    }
+
+    /// Canonical dump with the three fields the chart pass is allowed to
+    /// rewrite masked: `c:f` texts, `c:pt@idx` and `c:ptCount` elements.
+    fn canonical_masking_rewritten_fields(xml: &str) -> String {
+        fn mask(node: &mut XmlElement) {
+            node.children.retain(|child| child.local_name != "ptCount");
+            if node.local_name == "f" {
+                node.text = "#".to_string();
+            }
+            if node.local_name == "pt" {
+                node.set_attr("idx", "#");
+            }
+            for child in &mut node.children {
+                mask(child);
+            }
+        }
+        let mut root = XmlParser::parse_str(xml).expect("parse chart XML");
+        mask(&mut root);
+        canonical_node(&root)
+    }
+
+    #[test]
+    fn test_write_deck_rejects_series_count_mismatch_without_writing() {
+        // P2-1 (batch review): the second gate — a part whose series count does
+        // not match the plan fails the batch and leaves the file untouched.
+        let tmp = temp_dir();
+        let json = r#"[{"type":"chart","chart_type":"bar","categories":["A","B"],
+                       "series":[{"name":"s1","values":[1.0,2.0]},{"name":"s2","values":[3.0,4.0]}]}]"#;
+        let (_, plan) = apply_elements(SlideContent::new(""), Some(&elements(json)), 0, tmp.path())
+            .expect("mapping");
+        let plan = plan.expect("chart plan");
+        assert_eq!(plan.charts[0].series.len(), 2);
+
+        // The deck carries a one-series chart while the plan says two.
+        let chart = ChartBuilder::new("t", ChartType::Bar)
+            .categories(vec!["A", "B"])
+            .position(0, 0)
+            .size(1, 1)
+            .add_series(ChartSeries::new("s1", vec![1.0, 2.0]))
+            .build();
+        let bytes = ppt_rs::Presentation::with_title("")
+            .add_slide(SlideContent::new("").add_chart(chart))
+            .build()
+            .expect("build deck");
+        let path = tmp.path().join("series-mismatch.pptx");
+        std::fs::write(&path, &bytes).expect("seed file");
+
+        let err = write_pptx_deck(&path, &bytes, &[Some(plan)]).expect_err("series gate");
+        assert!(err.contains("series"), "{err}");
+        assert_eq!(
+            std::fs::read(&path).expect("read file"),
+            bytes,
+            "a failed batch must not write anything"
+        );
+    }
+
+    #[test]
+    fn test_write_deck_rejects_unplanned_chart_parts_without_writing() {
+        // P2-2 (batch review): the package-level count gate — a chart part the
+        // plans do not cover (here: a second slide without a plan) fails the
+        // batch instead of silently keeping the reference workbook.
+        let tmp = temp_dir();
+        let json = r#"[{"type":"chart","chart_type":"bar","categories":["A"],
+                       "series":[{"name":"s","values":[1.0]}]}]"#;
+        let (slide1, plan1) =
+            apply_elements(SlideContent::new(""), Some(&elements(json)), 0, tmp.path())
+                .expect("mapping");
+        let second = ChartBuilder::new("t", ChartType::Bar)
+            .categories(vec!["A"])
+            .position(0, 0)
+            .size(1, 1)
+            .add_series(ChartSeries::new("s", vec![1.0]))
+            .build();
+        let bytes = ppt_rs::Presentation::with_title("")
+            .add_slide(slide1)
+            .add_slide(SlideContent::new("").add_chart(second))
+            .build()
+            .expect("build deck");
+        let path = tmp.path().join("unplanned-chart.pptx");
+        std::fs::write(&path, &bytes).expect("seed file");
+
+        let err = write_pptx_deck(&path, &bytes, &[plan1]).expect_err("count gate");
+        assert!(err.contains("2 chart part(s)"), "{err}");
+        assert_eq!(
+            std::fs::read(&path).expect("read file"),
+            bytes,
+            "a failed batch must not write anything"
+        );
+    }
+
+    #[test]
+    fn test_postprocess_chart_xml_family_mismatch_fails() {
+        let tmp = temp_dir();
+        let chart_elements = elements(
+            r#"[{"type":"chart","chart_type":"pie","categories":["A"],"series":[{"name":"s","values":[1.0]}]}]"#,
+        );
+        let (_, plan) =
+            apply_elements(SlideContent::new("T"), Some(&chart_elements), 0, tmp.path())
+                .expect("mapping");
+        let plan = plan.expect("chart plan");
+        let xml = chart_part_xml(ChartType::Bar, &["A"], &[("s", &[1.0])]);
+        let err = postprocess_chart_xml(&xml, &plan.charts[0]).expect_err("family mismatch");
+        assert!(err.contains("barChart"), "{err}");
+        assert!(err.contains("pie"), "{err}");
+    }
+
+    #[test]
+    fn test_postprocess_chart_xml_keeps_single_series_family_refs() {
+        // §3.2 "不改什么" / R-O11: for pie, doughnut and bubble the generated
+        // references are correct — the pass may only add `c:ptCount`.
+        let tmp = temp_dir();
+        for (json, chart_type) in [
+            (
+                r#"[{"type":"chart","chart_type":"pie","categories":["Q1","Q2"],
+                     "series":[{"name":"s","values":[1.0,2.0]}]}]"#,
+                ChartType::Pie,
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"doughnut","categories":["Q1","Q2"],
+                     "series":[{"name":"s","values":[1.0,2.0]}]}]"#,
+                ChartType::Doughnut,
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"bubble","categories":["Q1","Q2"],
+                     "series":[{"name":"s","values":[1.0,-2.0]}]}]"#,
+                ChartType::Bubble,
+            ),
+        ] {
+            let (_, plan) =
+                apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
+                    .expect("mapping");
+            let plan = plan.expect("chart plan");
+            let raw = chart_part_xml(chart_type, &["Q1", "Q2"], &[("s", &[1.0, 2.0])]);
+            let updated = postprocess_chart_xml(&raw, &plan.charts[0]).expect("chart pass");
+            assert!(
+                updated.contains("<c:ptCount val=\"2\"/>"),
+                "{chart_type:?} must gain c:ptCount: {updated}"
+            );
+            assert_eq!(
+                canonical_without_pt_counts(&updated),
+                canonical_without_pt_counts(&raw),
+                "{chart_type:?}: the pass must not change anything but c:ptCount"
+            );
+        }
+    }
+
+    #[test]
+    fn test_postprocess_chart_xml_scatter_splits_columns() {
+        // §3.2 scatter row: x keeps the numeric A column, series i gets its own
+        // y column and its own name cell; every numeric cache gains ptCount.
+        let tmp = temp_dir();
+        let json = r#"[{"type":"chart","chart_type":"scatter","categories":["Q1","Q2"],
+                       "series":[{"name":"s1","values":[1.0,2.0]},{"name":"s2","values":[3.0,4.0]}]}]"#;
+        let (_, plan) =
+            apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
+                .expect("mapping");
+        let plan = plan.expect("chart plan");
+        let raw = chart_part_xml(
+            ChartType::Scatter,
+            &["Q1", "Q2"],
+            &[("s1", &[1.0, 2.0]), ("s2", &[3.0, 4.0])],
+        );
+        let updated = postprocess_chart_xml(&raw, &plan.charts[0]).expect("chart pass");
+
+        // Preconditions: the generator repeated $B for every series.
+        assert!(raw.matches("Sheet1!$B$2:$B$3").count() == 2, "{raw}");
+        assert!(raw.matches("Sheet1!$B$1").count() == 2, "{raw}");
+
+        assert_eq!(
+            updated.matches("Sheet1!$A$2:$A$3").count(),
+            2,
+            "xVal keeps the A column: {updated}"
+        );
+        assert!(updated.contains("Sheet1!$B$2:$B$3"), "{updated}");
+        assert!(updated.contains("Sheet1!$C$2:$C$3"), "{updated}");
+        assert!(updated.contains("Sheet1!$B$1"), "{updated}");
+        assert!(updated.contains("Sheet1!$C$1"), "{updated}");
+        assert_eq!(
+            updated.matches("Sheet1!$B$2:$B$3").count(),
+            1,
+            "yVal must be split per series: {updated}"
+        );
+        // Every numeric cache carries its point count (xVal + yVal per series).
+        let counts = num_cache_pt_counts(&updated);
+        assert_eq!(counts, vec![2, 2, 2, 2], "{updated}");
+    }
+
+    #[test]
+    fn test_write_deck_chart_parts_and_part_invariants() {
+        // R-O12 + §6.1 部件不变量: a pure chart page keeps the generator's
+        // slide bytes, its chart part and workbook change, and nothing else in
+        // the package does; a page with a text box is re-serialized (R2).
+        let tmp = temp_dir();
+        let text_elements = elements(r#"[{"type":"text_box","text":"hello","font":{"size":12}}]"#);
+        let chart_elements = elements(
+            r#"[{"type":"chart","chart_type":"bar","categories":["A","B"],
+                 "series":[{"name":"s","values":[1.0,2.0]}]}]"#,
+        );
+        let (slide1, plan1) =
+            apply_elements(SlideContent::new("T"), Some(&text_elements), 0, tmp.path())
+                .expect("map text");
+        let (slide2, plan2) =
+            apply_elements(SlideContent::new(""), Some(&chart_elements), 1, tmp.path())
+                .expect("map chart");
+        let plan2 = plan2.expect("chart page plan");
+        assert!(
+            !plan2.needs_slide_rewrite(),
+            "a chart page has no slide pass"
+        );
+
+        let bytes = ppt_rs::Presentation::with_title("")
+            .add_slide(slide1)
+            .add_slide(slide2)
+            .build()
+            .expect("build deck");
+        let before = package_parts(&bytes);
+        let slide2_before = before.get("ppt/slides/slide2.xml").expect("slide2").clone();
+        let chart_before = before.get("ppt/charts/chart1.xml").expect("chart1").clone();
+        let workbook_before = before
+            .get("ppt/embeddings/Microsoft_Excel_Sheet1.xlsx")
+            .expect("workbook")
+            .clone();
+        // X-1 precondition: the generator writes the static reference workbook.
+        assert_eq!(
+            workbook_before.as_slice(),
+            ppt_rs::generator::charts::reference_workbook_bytes()
+        );
+
+        let path = tmp.path().join("deck.pptx");
+        let expected_workbook = build_chart_workbook(&plan2.charts[0]).expect("workbook");
+        write_pptx_deck(&path, &bytes, &[plan1, Some(plan2)]).expect("write deck");
+        let bytes_after = std::fs::read(&path).expect("read deck");
+        let after = package_parts(&bytes_after);
+
+        assert_ne!(
+            after["ppt/slides/slide1.xml"], before["ppt/slides/slide1.xml"],
+            "the text box page must be re-serialized"
+        );
+        assert_eq!(
+            after["ppt/slides/slide2.xml"], slide2_before,
+            "the pure chart page keeps the generator's slide bytes (R2)"
+        );
+        assert_ne!(after["ppt/charts/chart1.xml"], chart_before);
+        assert_ne!(
+            after["ppt/embeddings/Microsoft_Excel_Sheet1.xlsx"],
+            workbook_before
+        );
+        // The embedded workbook is rebuilt by `write_pptx_deck` after
+        // `expected_workbook` was built, so the wall-clock timestamps in
+        // `docProps/core.xml` may differ; everything else must match.
+        assert_workbooks_equal_ignoring_timestamps(
+            &after["ppt/embeddings/Microsoft_Excel_Sheet1.xlsx"],
+            &expected_workbook,
+            "chart page workbook",
+        );
+        for (name, content) in &before {
+            if name == "ppt/slides/slide1.xml"
+                || name == "ppt/charts/chart1.xml"
+                || name == "ppt/embeddings/Microsoft_Excel_Sheet1.xlsx"
+            {
+                continue;
+            }
+            assert_eq!(
+                after.get(name).map(Vec::as_slice),
+                Some(content.as_slice()),
+                "{name} must stay byte-identical"
+            );
+        }
+        for name in after.keys() {
+            assert!(before.contains_key(name), "{name} must not be added");
+        }
+    }
+
+    /// `c:ptCount` values of every `c:numCache` of a chart part, in document
+    /// order (a missing `c:ptCount` would panic — that is the X-9 assertion).
+    fn num_cache_pt_counts(xml: &str) -> Vec<usize> {
+        let root = XmlParser::parse_str(xml).expect("parse chart XML");
+        root.find_all_descendants("numCache")
+            .into_iter()
+            .map(|cache| {
+                cache
+                    .find("ptCount")
+                    .and_then(|pt_count| pt_count.attr("val"))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .expect("every c:numCache needs a c:ptCount (X-9)")
+            })
+            .collect()
+    }
+
+    /// Canonical dump of the document with every `c:ptCount` removed.
+    fn canonical_without_pt_counts(xml: &str) -> String {
+        fn strip(node: &mut XmlElement) {
+            node.children.retain(|child| child.local_name != "ptCount");
+            for child in &mut node.children {
+                strip(child);
+            }
+        }
+        let mut root = XmlParser::parse_str(xml).expect("parse chart XML");
+        strip(&mut root);
+        canonical_node(&root)
+    }
+
+    /// Every part of a PPTX package as `name → bytes`.
+    fn package_parts(bytes: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).expect("open deck");
+        (0..archive.len())
+            .map(|index| {
+                let mut file = archive.by_index(index).expect("part");
+                let name = file.name().to_string();
+                let mut content = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut content).expect("read part");
+                (name, content)
+            })
+            .collect()
+    }
+
+    /// Compare two generated xlsx packages ignoring the wall clock.
+    ///
+    /// `rust_xlsxwriter` stamps `dcterms:created` / `dcterms:modified` inside
+    /// `docProps/core.xml` with `utc_now()`, so two builds of the same plan a
+    /// second apart are not byte-identical (the deflate stream can even differ
+    /// by one byte). Every other part must still match byte for byte, and the
+    /// timestamp part must match with digits masked — that keeps the assertion
+    /// strong while removing the flake.
+    fn assert_workbooks_equal_ignoring_timestamps(left: &[u8], right: &[u8], context: &str) {
+        let mask_digits = |bytes: &[u8]| -> Vec<u8> {
+            bytes
+                .iter()
+                .map(|byte| if byte.is_ascii_digit() { b'0' } else { *byte })
+                .collect()
+        };
+        let left_parts = package_parts(left);
+        let right_parts = package_parts(right);
+        assert_eq!(
+            left_parts.keys().collect::<Vec<_>>(),
+            right_parts.keys().collect::<Vec<_>>(),
+            "{context}: workbook part sets differ"
+        );
+        for (name, content) in &left_parts {
+            let expected = &right_parts[name];
+            if name == "docProps/core.xml" {
+                assert_eq!(
+                    mask_digits(content),
+                    mask_digits(expected),
+                    "{context}: {name} differs beyond its timestamps"
+                );
+            } else {
+                assert_eq!(content, expected, "{context}: {name} differs");
+            }
+        }
+    }
+
+    #[test]
+    fn test_postprocess_chart_xml_is_idempotent() {
+        // M-6: a second pass over an already rewritten part changes nothing
+        // (the XML serializer normalizes attribute order, so the comparison is
+        // on the canonical form; the workbook bytes are compared verbatim).
+        let tmp = temp_dir();
+        for (json, chart_type, series) in [
+            (
+                r#"[{"type":"chart","chart_type":"bar","categories":["A","B","C"],
+                     "series":[{"name":"s1","values":[1.0,2.0,3.0]},{"name":"s2","values":[4.0,5.0,6.0]}],
+                     "data_labels":true,"legend":"bottom","axis_titles":{"y":"Y"}}]"#,
+                ChartType::Bar,
+                vec![("s1", vec![1.0, 2.0, 3.0]), ("s2", vec![4.0, 5.0, 6.0])],
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"combo","categories":["A","B"],
+                     "series":[{"name":"s1","values":[1.0,2.0]},{"name":"s2","values":[3.0,4.0]}]}]"#,
+                ChartType::Combo,
+                vec![("s1", vec![1.0, 2.0]), ("s2", vec![3.0, 4.0])],
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"scatter","categories":["A","B"],
+                     "series":[{"name":"s1","values":[1.0,2.0]},{"name":"s2","values":[3.0,4.0]}]}]"#,
+                ChartType::Scatter,
+                vec![("s1", vec![1.0, 2.0]), ("s2", vec![3.0, 4.0])],
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"pie","categories":["A","B"],
+                     "series":[{"name":"s","values":[1.0,2.0]}]}]"#,
+                ChartType::Pie,
+                vec![("s", vec![1.0, 2.0])],
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"bubble","categories":["A","B"],
+                     "series":[{"name":"s","values":[1.0,-2.0]}]}]"#,
+                ChartType::Bubble,
+                vec![("s", vec![1.0, -2.0])],
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"doughnut","categories":["A","B"],
+                     "series":[{"name":"s","values":[1.0,2.0]}],"legend":"none"}]"#,
+                ChartType::Doughnut,
+                vec![("s", vec![1.0, 2.0])],
+            ),
+        ] {
+            let (_, plan) =
+                apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
+                    .expect("mapping");
+            let plan = plan.expect("chart plan");
+            let borrowed: Vec<(&str, &[f64])> = series
+                .iter()
+                .map(|(name, values)| (*name, values.as_slice()))
+                .collect();
+            let xml = chart_part_xml(chart_type, &["A", "B", "C"], &borrowed);
+            let first = postprocess_chart_xml(&xml, &plan.charts[0]).expect("first pass");
+            let second = postprocess_chart_xml(&first, &plan.charts[0]).expect("second pass");
+            assert_eq!(
+                canonical_xml(&first),
+                canonical_xml(&second),
+                "{chart_type:?}: the second pass changed the chart XML"
+            );
+            let workbook = build_chart_workbook(&plan.charts[0]).expect("workbook");
+            let workbook_again = build_chart_workbook(&plan.charts[0]).expect("workbook again");
+            assert_workbooks_equal_ignoring_timestamps(
+                &workbook,
+                &workbook_again,
+                &format!("{chart_type:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_chart_workbook_layouts() {
+        // Every family writes the workbook its chart references point at
+        // (plan §3.2 column layouts) and the bytes are not the ppt-rs
+        // reference workbook (X-1).
+        let tmp = temp_dir();
+        for (json, rows) in [
+            (
+                r#"[{"type":"chart","chart_type":"bar","categories":["Q1","Q2"],
+                     "series":[{"name":"s1","values":[1.0,2.0]},{"name":"s2","values":[3.0,4.0]}]}]"#,
+                vec![
+                    vec!["", "s1", "s2"],
+                    vec!["Q1", "1", "3"],
+                    vec!["Q2", "2", "4"],
+                ],
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"pie","categories":["Q1","Q2"],
+                     "series":[{"name":"s","values":[1.0,2.0]}]}]"#,
+                vec![vec!["", "s"], vec!["Q1", "1"], vec!["Q2", "2"]],
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"scatter","categories":["Q1","Q2"],
+                     "series":[{"name":"s","values":[5.0,6.0]}]}]"#,
+                vec![vec!["", "s"], vec!["1", "5"], vec!["2", "6"]],
+            ),
+            (
+                r#"[{"type":"chart","chart_type":"bubble","categories":["Q1","Q2"],
+                     "series":[{"name":"s","values":[5.0,-6.0]}]}]"#,
+                // Bubble: A = x (1..n), B = y, C = |size| (plan §3.2).
+                vec![vec!["", "s", ""], vec!["1", "5", "5"], vec!["2", "-6", "6"]],
+            ),
+        ] {
+            let (_, plan) =
+                apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
+                    .expect("mapping");
+            let plan = plan.expect("chart plan");
+            let workbook = build_chart_workbook(&plan.charts[0]).expect("workbook");
+            assert!(
+                workbook.as_slice() != ppt_rs::generator::charts::reference_workbook_bytes(),
+                "the workbook must not be the ppt-rs reference file"
+            );
+            let sheet = read_workbook_rows(&workbook);
+            assert_eq!(sheet, rows, "{json}");
+        }
+    }
+
+    /// P1-1 regression: two builds of the same plan straddling a wall-clock
+    /// second produce different `docProps/core.xml` bytes, and the
+    /// timestamp-robust comparison must still accept them (the raw byte
+    /// comparison this replaced was the flake).
+    #[test]
+    fn test_workbook_comparison_tolerates_wall_clock_crossing() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let tmp = temp_dir();
+        let json = r#"[{"type":"chart","chart_type":"bar","categories":["A","B"],
+                       "series":[{"name":"s","values":[1.0,2.0]}]}]"#;
+        let (_, plan) =
+            apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
+                .expect("mapping");
+        let plan = plan.expect("chart plan");
+
+        // Align just after a second boundary, build, then cross the next one.
+        loop {
+            let millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.subsec_millis())
+                .unwrap_or(0);
+            if millis < 100 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let first = build_chart_workbook(&plan.charts[0]).expect("workbook");
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+        let second = build_chart_workbook(&plan.charts[0]).expect("workbook");
+
+        // Precondition: the wall-clock crossing really did change the stamp.
+        assert_ne!(
+            package_parts(&first)["docProps/core.xml"],
+            package_parts(&second)["docProps/core.xml"],
+            "the two builds must straddle a second boundary"
+        );
+        assert_workbooks_equal_ignoring_timestamps(&first, &second, "second boundary");
+    }
+
+    /// Non-vacuity lock for the timestamp-robust workbook comparison: a
+    /// genuinely different workbook must still be rejected.
+    #[test]
+    fn test_workbook_comparison_rejects_real_differences() {
+        let tmp = temp_dir();
+        let json = r#"[{"type":"chart","chart_type":"bar","categories":["A","B"],
+                       "series":[{"name":"s","values":[1.0,2.0]}]}]"#;
+        let (_, plan) =
+            apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
+                .expect("mapping");
+        let plan = plan.expect("chart plan");
+        let workbook = build_chart_workbook(&plan.charts[0]).expect("workbook");
+
+        let outcome = std::panic::catch_unwind(|| {
+            assert_workbooks_equal_ignoring_timestamps(
+                &workbook,
+                ppt_rs::generator::charts::reference_workbook_bytes(),
+                "non-vacuity lock",
+            );
+        });
+        assert!(
+            outcome.is_err(),
+            "a different workbook must fail the comparison"
+        );
+    }
+
+    /// Sheet `Sheet1` of a generated workbook, as cell strings per row.
+    fn read_workbook_rows(bytes: &[u8]) -> Vec<Vec<String>> {
+        use calamine::{open_workbook_auto_from_rs, Data, Reader};
+        let mut workbook = open_workbook_auto_from_rs(std::io::Cursor::new(bytes.to_vec()))
+            .expect("open generated workbook");
+        assert_eq!(workbook.sheet_names(), ["Sheet1"]);
+        let range = workbook.worksheet_range("Sheet1").expect("Sheet1 range");
+        range
+            .rows()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| match cell {
+                        Data::Empty => String::new(),
+                        Data::String(value) => value.clone(),
+                        Data::Float(value) => {
+                            if value.fract() == 0.0 {
+                                format!("{}", *value as i64)
+                            } else {
+                                value.to_string()
+                            }
+                        }
+                        Data::Int(value) => value.to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A generated chart part for a hand-built chart (same generator the
+    /// element path uses).
+    fn chart_part_xml(
+        chart_type: ChartType,
+        categories: &[&str],
+        series: &[(&str, &[f64])],
+    ) -> String {
+        let mut builder = ChartBuilder::new("t", chart_type)
+            .categories(categories.to_vec())
+            .position(0, 0)
+            .size(1, 1);
+        for (name, values) in series {
+            builder = builder.add_series(ChartSeries::new(name, values.to_vec()));
+        }
+        ppt_rs::generator::generate_chart_part_xml(&builder.build())
+    }
+
+    /// Canonical dump of an XML document: element names, sorted attributes and
+    /// text, recursively — insensitive to the serializer's attribute order.
+    fn canonical_xml(xml: &str) -> String {
+        let root = XmlParser::parse_str(xml).expect("parse canonical XML");
+        canonical_node(&root)
+    }
+
+    fn canonical_node(root: &XmlElement) -> String {
+        fn dump(node: &XmlElement, out: &mut String) {
+            out.push('<');
+            out.push_str(&node.tag);
+            let mut attributes: Vec<(&String, &String)> = node.attributes.iter().collect();
+            attributes.sort();
+            for (key, value) in attributes {
+                out.push(' ');
+                out.push_str(key);
+                out.push('=');
+                out.push_str(value);
+            }
+            out.push('>');
+            if !node.text.is_empty() {
+                out.push_str(&node.text);
+            }
+            for child in &node.children {
+                dump(child, out);
+            }
+            out.push_str("</");
+            out.push_str(&node.tag);
+            out.push('>');
+        }
+        let mut out = String::new();
+        dump(root, &mut out);
+        out
     }
 
     // ---- shape / connector / image ----

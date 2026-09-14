@@ -13,7 +13,7 @@ use std::path::PathBuf;
                     Features / 功能特性:\n\
                     - Streamable HTTP transport / Streamable HTTP 传输\n\
                     - WebUI control panel for tool management / WebUI 控制面板管理工具\n\
-                                     - 21 built-in tools (file ops, HTTP, diff, archive, notes, etc.) / 21个内置工具（文件操作、HTTP、差异比较、归档、笔记等）\n\
+                                     - 20 built-in tools (file ops, HTTP, diff, archive, notes, etc.) / 20个内置工具（文件操作、HTTP、差异比较、归档、笔记等）\n\
                     - Tool preset profiles for quick scenario switching / 工具预设集快速切换场景\n\
                     - Real-time tool call statistics / 实时工具调用统计\n\
                     - Tool enable/disable control / 工具启用/禁用控制",
@@ -41,7 +41,7 @@ pub struct AppConfig {
     pub max_concurrency: usize,
 
     /// Disabled tools, comma-separated / 禁用的工具列表，逗号分隔
-    /// Default enabled: Glob, Read, Grep, FileStat, Git, ExecutePython, Diff, NoteStorage, WebSearch, WebFetch, NotebookEdit, Monitor
+    /// Default enabled: Glob, Read, Grep, Git, ExecutePython, Diff, NoteStorage, WebSearch, WebFetch, NotebookEdit, Monitor
     /// Default disabled: Write, FileOps, Edit, Office, Bash, SystemInfo, Archive, Task, AskUser
     #[arg(
         long,
@@ -82,6 +82,7 @@ pub struct AppConfig {
     /// 默认全部禁止，可通过序号启用特定命令
     /// 1=rm, 2=del, 3=format, 4=mkfs, 5=dd, 6=fork, 7=eval, 8=exec, 9=system, 10=shred
     /// 11=rd, 12=format, 13=diskpart, 14=reg, 15=net, 16=sc, 17=schtasks, 18=powercfg, 19=bcdedit, 20=wevtutil
+    /// 21=PowerShell Remove-Item(-Recurse/-Force), 22=PowerShell Format-Volume/Clear-Disk/diskpart
     #[arg(
         long,
         value_delimiter = ',',
@@ -89,7 +90,8 @@ pub struct AppConfig {
         help = "Allowed dangerous command IDs, comma-separated. Default: none. / 允许执行的危险命令序号，逗号分隔。默认全部禁止。\n\
                 Dangerous command list / 危险命令列表:\n\
                 Linux: 1=rm(delete), 2=del(delete), 3=format, 4=mkfs, 5=dd, 6=fork(:(){:|:&};:), 7=eval, 8=exec, 9=system, 10=shred\n\
-                Windows: 11=rd/s, 12=format, 13=diskpart, 14=reg(registry/注册表), 15=net(network/网络), 16=sc(service/服务), 17=schtasks(scheduled tasks/计划任务), 18=powercfg, 19=bcdedit, 20=wevtutil"
+                Windows: 11=rd/s, 12=format, 13=diskpart, 14=reg(registry/注册表), 15=net(network/网络), 16=sc(service/服务), 17=schtasks(scheduled tasks/计划任务), 18=powercfg, 19=bcdedit, 20=wevtutil\n\
+                PowerShell: 21=Remove-Item -Recurse/-Force(recursive/forced delete), 22=Format-Volume/Clear-Disk/diskpart(disk destruction)"
     )]
     #[serde(default)]
     pub allow_dangerous_commands: Vec<u8>,
@@ -110,6 +112,17 @@ pub struct AppConfig {
     #[arg(long, value_delimiter = ',', env = "MCP_GIT_ALLOWED_HOSTS")]
     #[serde(default)]
     pub git_allowed_hosts: Option<Vec<String>>,
+
+    /// Extra allowed browser origins for the MCP CORS layer (comma-separated). Loopback only:
+    /// http(s)://localhost | 127.0.0.1 | [::1] with any port. Other entries are ignored with a
+    /// warning; the literal `null` (opaque origins: file:// pages, sandboxed iframes, data: URLs)
+    /// is always allowed and needs no entry.
+    /// Unset = current defaults only. / MCP CORS 额外放行来源（逗号分隔；仅限回环地址，端口任意）。
+    /// 非回环项忽略并告警；`null`（**不透明来源**：`file://` 页面、沙箱 iframe、`data:` 等）始终放行，无需配置。
+    /// 未配置 = 仅默认名单。
+    #[arg(long, value_delimiter = ',', env = "MCP_ALLOWED_ORIGINS")]
+    #[serde(default)]
+    pub allowed_origins: Option<Vec<String>>,
 
     /// Enable Git write actions (init/add/commit/branch/tag/config/checkout/merge/reset/stash).
     /// Disabled by default; read actions are unaffected. / 启用 Git 写操作（默认关闭）。
@@ -152,6 +165,14 @@ pub struct AppConfig {
     #[arg(long, env = "MCP_MOONSHOT_API_KEY")]
     #[serde(skip_serializing)] // Sensitive: do not persist to config.json
     pub moonshot_api_key: Option<String>,
+
+    /// PDF page rendering engine: "auto" (default: embedded PDFium, then pdftoppm,
+    /// then the images embedded in the PDF), "pdfium" (force PDFium; no silent
+    /// fallback) or "legacy" (skip PDFium; Win7 field escape hatch).
+    /// / PDF 页面渲染引擎：auto（默认）/ pdfium（强制）/ legacy（跳过 PDFium，Win7 逃生舱）
+    #[arg(long, env = "MCP_PDF_RENDER_ENGINE")]
+    #[serde(default)]
+    pub pdf_render_engine: Option<String>,
 }
 
 /// Default value for web_search_provider
@@ -193,6 +214,7 @@ impl Default for AppConfig {
             allowed_hosts: None,
             disable_allowed_hosts: false,
             git_allowed_hosts: None,
+            allowed_origins: None,
             git_allow_write: false,
             git_allow_network: false,
             force_cli_config: false,
@@ -200,57 +222,104 @@ impl Default for AppConfig {
             web_search_provider: default_web_search_provider(),
             moonshot_search_url: None,
             moonshot_api_key: None,
+            pdf_render_engine: None,
         }
     }
 }
 
-/// Dangerous command profiles: (id, base_command_prefixes, required_substrings)
-const DANGEROUS_COMMAND_PROFILES: &[(u8, &[&str], &[&str])] = &[
+/// PowerShell executable prefixes shared by the PowerShell profiles (21-23).
+///
+/// Prefix-anchored like every other profile: the cmdlet must be reached through
+/// a PowerShell one-liner. Wrappers such as `cmd /c powershell …` are outside the
+/// prefix anchor, exactly like the long-standing `/bin/rm` limitation (H27).
+const POWERSHELL_PROFILE_PREFIXES: &[&str] = &["powershell ", "powershell.exe ", "pwsh ", "pwsh.exe "];
+
+/// Dangerous command profiles: (id, prefixes, substrings, all_substrings_required).
+///
+/// Matching semantics: the trimmed lower-cased command must start with one of
+/// `prefixes` (an empty `prefixes` slice means "match anywhere"), and then either
+/// **any** or **all** of `substrings` must be present (`all_substrings_required`).
+///
+/// The all-of mode exists for cmdlets whose destructive power comes from a flag
+/// combination (`Remove-Item -Recurse` / `-Force`): requiring only `remove-item`
+/// would flag every plain single-file delete, and requiring only the flag would
+/// flag read-only recursive listing. Two rows may share one id when the same
+/// user-facing toggle covers several flag combinations.
+const DANGEROUS_COMMAND_PROFILES: &[(u8, &[&str], &[&str], bool)] = &[
     // 1: rm with recursive/delete flags
-    (1, &["rm "], &["-r", "-rf", "--recursive", "-fr"]),
+    (1, &["rm "], &["-r", "-rf", "--recursive", "-fr"], false),
     // 2: del / erase with recursive/force flags
-    (2, &["del ", "erase "], &["/s", "/q", "/f"]),
+    (2, &["del ", "erase "], &["/s", "/q", "/f"], false),
     // 3: format disk (Linux)
-    (3, &["format "], &[]),
+    (3, &["format "], &[], false),
     // 4: mkfs
-    (4, &["mkfs.", "mkfs "], &[]),
+    (4, &["mkfs.", "mkfs "], &[], false),
     // 5: dd with if=/of=
-    (5, &["dd "], &["if=", "of="]),
+    (5, &["dd "], &["if=", "of="], false),
     // 6: fork bomb
-    (6, &[], &[":(){:|:&};:", "fork bomb"]),
+    (6, &[], &[":(){:|:&};:", "fork bomb"], false),
     // 7: eval with code execution patterns
-    (7, &["eval "], &["$(", "`"]),
+    (7, &["eval "], &["$(", "`"], false),
     // 8: exec
-    (8, &["exec "], &[]),
+    (8, &["exec "], &[], false),
     // 9: system
-    (9, &["system(", "system "], &[]),
+    (9, &["system(", "system "], &[], false),
     // 10: shred
-    (10, &["shred "], &[]),
+    (10, &["shred "], &[], false),
     // 11: rd / rmdir with /s
-    (11, &["rd ", "rmdir "], &["/s", "/q"]),
+    (11, &["rd ", "rmdir "], &["/s", "/q"], false),
     // 12: format (Windows)
-    (12, &["format "], &[]),
+    (12, &["format "], &[], false),
     // 13: diskpart
-    (13, &["diskpart", "diskpart.exe"], &[]),
+    (13, &["diskpart", "diskpart.exe"], &[], false),
     // 14: reg modifications
-    (14, &["reg "], &["delete", "add", "import"]),
+    (14, &["reg "], &["delete", "add", "import"], false),
     // 15: net commands
     (
         15,
         &["net "],
         &["user", "localgroup", "stop", "start", "share", "use"],
+        false,
     ),
     // 16: sc service control
-    (16, &["sc "], &["delete", "config", "stop", "start"]),
+    (16, &["sc "], &["delete", "config", "stop", "start"], false),
     // 17: schtasks
-    (17, &["schtasks "], &["/create", "/delete", "/run"]),
+    (17, &["schtasks "], &["/create", "/delete", "/run"], false),
     // 18: powercfg
-    (18, &["powercfg ", "powercfg-"], &[]),
+    (18, &["powercfg ", "powercfg-"], &[], false),
     // 19: bcdedit
-    (19, &["bcdedit ", "bcdedit-"], &[]),
+    (19, &["bcdedit ", "bcdedit-"], &[], false),
     // 20: wevtutil clear
-    (20, &["wevtutil "], &["cl", "clear-log"]),
+    (20, &["wevtutil "], &["cl", "clear-log"], false),
+    // 21: PowerShell `Remove-Item` combined with a recursive or forced delete
+    // flag. Two rows, one id: each row is an all-of group (cmdlet + one flag) and
+    // both map to the same `allow_dangerous_commands` toggle.
+    (
+        21,
+        POWERSHELL_PROFILE_PREFIXES,
+        &["remove-item", "-recurse"],
+        true,
+    ),
+    (
+        21,
+        POWERSHELL_PROFILE_PREFIXES,
+        &["remove-item", "-force"],
+        true,
+    ),
+    // 22: PowerShell / disk-level destruction (`Format-Volume`, `Clear-Disk`,
+    // `Initialize-Disk` wipe a volume or disk; `diskpart` is destructive by
+    // nature even when reached through a one-liner).
+    (
+        22,
+        POWERSHELL_PROFILE_PREFIXES,
+        &["format-volume", "clear-disk", "initialize-disk", "diskpart"],
+        false,
+    ),
 ];
+
+/// Highest id in [`DANGEROUS_COMMAND_PROFILES`]; bounds `allow_dangerous_commands`
+/// in validation. A unit test keeps this constant and the table in sync.
+pub const MAX_DANGEROUS_COMMAND_ID: u8 = 22;
 
 impl AppConfig {
     /// Load configuration following the priority: CLI > config.json > env > default.
@@ -292,6 +361,7 @@ impl AppConfig {
                     "allowed_hosts",
                     "disable_allowed_hosts",
                     "git_allowed_hosts",
+                    "allowed_origins",
                     "git_allow_write",
                     "git_allow_network",
                     "custom_shell_enabled",
@@ -299,6 +369,7 @@ impl AppConfig {
                     "web_search_provider",
                     "moonshot_search_url",
                     "moonshot_api_key",
+                    "pdf_render_engine",
                 ];
                 if cli_arg_names.iter().any(|&name| is_cli(name)) {
                     tracing::warn!(
@@ -356,11 +427,13 @@ impl AppConfig {
     }
 
     /// Merge CLI/env config with file config respecting priority:
-    /// CLI explicit > config.json field presence > env/default.
+    /// CLI explicit > config.json concrete value > env/default.
     ///
-    /// `file_value` is the raw JSON object from config.json. A field is only
-    /// considered "present in config.json" if it exists in `file_value`,
-    /// preventing serde defaults from silently overriding environment variables.
+    /// `file_value` is the raw JSON object from config.json. A field only counts
+    /// as "present in config.json" when it exists in `file_value` **and is not
+    /// `null`**, preventing both serde defaults and the startup write-back (which
+    /// materializes unset `Option` keys as `null`) from silently overriding
+    /// environment variables. A key stored as `null` therefore means "not set".
     pub(crate) fn merge_with_file(
         mut config: Self,
         matches: &clap::ArgMatches,
@@ -377,74 +450,113 @@ impl AppConfig {
             return config;
         };
 
-        if !is_cli("webui_host") && value.get("webui_host").is_some() {
+        if !is_cli("webui_host") && value.get("webui_host").is_some_and(|v| !v.is_null()) {
             config.webui_host = file.webui_host.clone();
         }
-        if !is_cli("webui_port") && value.get("webui_port").is_some() {
+        if !is_cli("webui_port") && value.get("webui_port").is_some_and(|v| !v.is_null()) {
             config.webui_port = file.webui_port;
         }
-        if !is_cli("mcp_host") && value.get("mcp_host").is_some() {
+        if !is_cli("mcp_host") && value.get("mcp_host").is_some_and(|v| !v.is_null()) {
             config.mcp_host = file.mcp_host.clone();
         }
-        if !is_cli("mcp_port") && value.get("mcp_port").is_some() {
+        if !is_cli("mcp_port") && value.get("mcp_port").is_some_and(|v| !v.is_null()) {
             config.mcp_port = file.mcp_port;
         }
-        if !is_cli("max_concurrency") && value.get("max_concurrency").is_some() {
+        if !is_cli("max_concurrency") && value.get("max_concurrency").is_some_and(|v| !v.is_null())
+        {
             config.max_concurrency = file.max_concurrency;
         }
-        if !is_cli("disable_tools") && value.get("disable_tools").is_some() {
+        if !is_cli("disable_tools") && value.get("disable_tools").is_some_and(|v| !v.is_null()) {
             config.disable_tools = file.disable_tools.clone();
         }
-        if !is_cli("working_dir") && value.get("working_dir").is_some() {
+        if !is_cli("working_dir") && value.get("working_dir").is_some_and(|v| !v.is_null()) {
             config.working_dir = file.working_dir.clone();
         }
-        if !is_cli("log_level") && value.get("log_level").is_some() {
+        if !is_cli("log_level") && value.get("log_level").is_some_and(|v| !v.is_null()) {
             config.log_level = file.log_level.clone();
         }
-        if !is_cli("disable_webui") && value.get("disable_webui").is_some() {
+        if !is_cli("disable_webui") && value.get("disable_webui").is_some_and(|v| !v.is_null()) {
             config.disable_webui = file.disable_webui;
         }
-        if !is_cli("preset") && value.get("preset").is_some() {
+        if !is_cli("preset") && value.get("preset").is_some_and(|v| !v.is_null()) {
             config.preset = file.preset.clone();
         }
-        if !is_cli("system_prompt") && value.get("system_prompt").is_some() {
+        if !is_cli("system_prompt") && value.get("system_prompt").is_some_and(|v| !v.is_null()) {
             config.system_prompt = file.system_prompt.clone();
         }
-        if !is_cli("webui_token") && value.get("webui_token").is_some() {
+        if !is_cli("webui_token") && value.get("webui_token").is_some_and(|v| !v.is_null()) {
             config.webui_token = file.webui_token.clone();
         }
-        if !is_cli("allow_dangerous_commands") && value.get("allow_dangerous_commands").is_some() {
+        if !is_cli("allow_dangerous_commands")
+            && value
+                .get("allow_dangerous_commands")
+                .is_some_and(|v| !v.is_null())
+        {
             config.allow_dangerous_commands = file.allow_dangerous_commands.clone();
         }
-        if !is_cli("allowed_hosts") && value.get("allowed_hosts").is_some() {
+        if !is_cli("allowed_hosts") && value.get("allowed_hosts").is_some_and(|v| !v.is_null()) {
             config.allowed_hosts = file.allowed_hosts.clone();
         }
-        if !is_cli("disable_allowed_hosts") && value.get("disable_allowed_hosts").is_some() {
+        if !is_cli("disable_allowed_hosts")
+            && value
+                .get("disable_allowed_hosts")
+                .is_some_and(|v| !v.is_null())
+        {
             config.disable_allowed_hosts = file.disable_allowed_hosts;
         }
-        if !is_cli("git_allowed_hosts") && value.get("git_allowed_hosts").is_some() {
+        if !is_cli("git_allowed_hosts")
+            && value.get("git_allowed_hosts").is_some_and(|v| !v.is_null())
+        {
             config.git_allowed_hosts = file.git_allowed_hosts.clone();
         }
-        if !is_cli("git_allow_write") && value.get("git_allow_write").is_some() {
+        if !is_cli("allowed_origins") && value.get("allowed_origins").is_some_and(|v| !v.is_null())
+        {
+            config.allowed_origins = file.allowed_origins.clone();
+        }
+        if !is_cli("git_allow_write") && value.get("git_allow_write").is_some_and(|v| !v.is_null())
+        {
             config.git_allow_write = file.git_allow_write;
         }
-        if !is_cli("git_allow_network") && value.get("git_allow_network").is_some() {
+        if !is_cli("git_allow_network")
+            && value.get("git_allow_network").is_some_and(|v| !v.is_null())
+        {
             config.git_allow_network = file.git_allow_network;
         }
-        if !is_cli("custom_shell_enabled") && value.get("custom_shell_enabled").is_some() {
+        if !is_cli("custom_shell_enabled")
+            && value
+                .get("custom_shell_enabled")
+                .is_some_and(|v| !v.is_null())
+        {
             config.custom_shell_enabled = file.custom_shell_enabled;
         }
-        if !is_cli("force_cli_config") && value.get("force_cli_config").is_some() {
+        if !is_cli("force_cli_config")
+            && value.get("force_cli_config").is_some_and(|v| !v.is_null())
+        {
             config.force_cli_config = file.force_cli_config;
         }
-        if !is_cli("web_search_provider") && value.get("web_search_provider").is_some() {
+        if !is_cli("web_search_provider")
+            && value
+                .get("web_search_provider")
+                .is_some_and(|v| !v.is_null())
+        {
             config.web_search_provider = file.web_search_provider.clone();
         }
-        if !is_cli("moonshot_search_url") && value.get("moonshot_search_url").is_some() {
+        if !is_cli("moonshot_search_url")
+            && value
+                .get("moonshot_search_url")
+                .is_some_and(|v| !v.is_null())
+        {
             config.moonshot_search_url = file.moonshot_search_url.clone();
         }
-        if !is_cli("moonshot_api_key") && value.get("moonshot_api_key").is_some() {
+        if !is_cli("moonshot_api_key")
+            && value.get("moonshot_api_key").is_some_and(|v| !v.is_null())
+        {
             config.moonshot_api_key = file.moonshot_api_key.clone();
+        }
+        if !is_cli("pdf_render_engine")
+            && value.get("pdf_render_engine").is_some_and(|v| !v.is_null())
+        {
+            config.pdf_render_engine = file.pdf_render_engine.clone();
         }
 
         config
@@ -500,7 +612,7 @@ impl AppConfig {
             None => "None".to_string(),
         };
         format!(
-            "AppConfig {{ webui_host: {:?}, webui_port: {}, mcp_host: {:?}, mcp_port: {}, max_concurrency: {}, disable_tools: {:?}, working_dir: {:?}, log_level: {:?}, disable_webui: {}, preset: {:?}, system_prompt: {}, webui_token: {}, allow_dangerous_commands: {:?}, allowed_hosts: {:?}, disable_allowed_hosts: {}, git_allowed_hosts: {:?}, git_allow_write: {}, git_allow_network: {}, custom_shell_enabled: {}, force_cli_config: {}, web_search_provider: {:?}, moonshot_search_url: {:?}, moonshot_api_key: {} }}",
+            "AppConfig {{ webui_host: {:?}, webui_port: {}, mcp_host: {:?}, mcp_port: {}, max_concurrency: {}, disable_tools: {:?}, working_dir: {:?}, log_level: {:?}, disable_webui: {}, preset: {:?}, system_prompt: {}, webui_token: {}, allow_dangerous_commands: {:?}, allowed_hosts: {:?}, disable_allowed_hosts: {}, git_allowed_hosts: {:?}, allowed_origins: {:?}, git_allow_write: {}, git_allow_network: {}, custom_shell_enabled: {}, force_cli_config: {}, web_search_provider: {:?}, moonshot_search_url: {:?}, moonshot_api_key: {}, pdf_render_engine: {:?} }}",
             self.webui_host,
             self.webui_port,
             self.mcp_host,
@@ -517,13 +629,15 @@ impl AppConfig {
             self.allowed_hosts,
             self.disable_allowed_hosts,
             self.git_allowed_hosts,
+            self.allowed_origins,
             self.git_allow_write,
             self.git_allow_network,
             self.custom_shell_enabled,
             self.force_cli_config,
             self.web_search_provider,
             self.moonshot_search_url,
-            api_key_str
+            api_key_str,
+            self.pdf_render_engine
         )
     }
 
@@ -593,6 +707,9 @@ impl AppConfig {
             18 => Some("powercfg (power configuration)"),
             19 => Some("bcdedit (boot configuration)"),
             20 => Some("wevtutil (event logs)"),
+            // PowerShell commands
+            21 => Some("PowerShell Remove-Item (recursive or forced delete)"),
+            22 => Some("PowerShell disk destruction (Format-Volume/Clear-Disk/diskpart)"),
             _ => None,
         }
     }
@@ -626,10 +743,11 @@ impl AppConfig {
         }
 
         for &id in &self.allow_dangerous_commands {
-            if !(1..=20).contains(&id) {
+            if !(1..=MAX_DANGEROUS_COMMAND_ID).contains(&id) {
                 anyhow::bail!(
-                    "Invalid configuration: allow_dangerous_commands contains invalid id '{}'. Valid range: 1-20",
-                    id
+                    "Invalid configuration: allow_dangerous_commands contains invalid id '{}'. Valid range: 1-{}",
+                    id,
+                    MAX_DANGEROUS_COMMAND_ID
                 );
             }
         }
@@ -656,6 +774,21 @@ impl AppConfig {
                 self.web_search_provider,
                 VALID_WEB_SEARCH_PROVIDERS.join(", ")
             );
+        }
+
+        // Unset = "auto" (the default), so only an explicit value is validated.
+        // Case-sensitive exact match, consistent with `preset`/`log_level`/
+        // `web_search_provider`; `utils::pdfium::PdfRenderEngine::from_config_value`
+        // documents the same口径 on the runtime side (no case folding there either).
+        const VALID_PDF_RENDER_ENGINES: &[&str] = &["auto", "pdfium", "legacy"];
+        if let Some(engine) = &self.pdf_render_engine {
+            if !VALID_PDF_RENDER_ENGINES.contains(&engine.as_str()) {
+                anyhow::bail!(
+                    "Invalid configuration: pdf_render_engine '{}' is not valid. Valid values: {}",
+                    engine,
+                    VALID_PDF_RENDER_ENGINES.join(", ")
+                );
+            }
         }
 
         // The remote backend is fail-fast: a missing endpoint or key aborts
@@ -712,20 +845,26 @@ impl AppConfig {
     /// - Absolute paths to binaries (e.g., `/bin/rm` instead of `rm`)
     /// - Subshells or indirect execution
     /// - Commands embedded in scripts passed to interpreters
+    /// - Shell wrappers around a prefixed command (e.g. `cmd /c powershell …`)
     ///
     /// Returns Some(command_id) if dangerous command found and not allowed
     pub fn check_dangerous_command(&self, command: &str) -> Option<u8> {
         let cmd_lower = command.to_lowercase();
         let cmd_trimmed = cmd_lower.trim();
 
-        for &(id, prefixes, substrings) in DANGEROUS_COMMAND_PROFILES {
+        for &(id, prefixes, substrings, all_required) in DANGEROUS_COMMAND_PROFILES {
             if self.is_dangerous_command_allowed(id) {
                 continue;
             }
 
             let matched = if prefixes.is_empty() {
                 // Pure substring match (e.g. fork bomb)
-                substrings.iter().any(|&s| cmd_trimmed.contains(s))
+                let hit = |s: &str| cmd_trimmed.contains(s);
+                if all_required {
+                    substrings.iter().all(|&s| hit(s))
+                } else {
+                    substrings.iter().any(|&s| hit(s))
+                }
             } else {
                 // Must match a prefix first
                 prefixes.iter().any(|&prefix| {
@@ -735,7 +874,12 @@ impl AppConfig {
                     if substrings.is_empty() {
                         return true;
                     }
-                    substrings.iter().any(|&s| cmd_trimmed.contains(s))
+                    let hit = |s: &str| cmd_trimmed.contains(s);
+                    if all_required {
+                        substrings.iter().all(|&s| hit(s))
+                    } else {
+                        substrings.iter().any(|&s| hit(s))
+                    }
                 })
             };
 
@@ -766,6 +910,7 @@ impl AppConfig {
             allowed_hosts: None,
             disable_allowed_hosts: false,
             git_allowed_hosts: None,
+            allowed_origins: None,
             git_allow_write: false,
             git_allow_network: false,
             preset: "minimal".to_string(),
@@ -776,6 +921,7 @@ impl AppConfig {
             web_search_provider: default_web_search_provider(),
             moonshot_search_url: None,
             moonshot_api_key: None,
+            pdf_render_engine: None,
         }
     }
 }
@@ -819,6 +965,7 @@ mod tests {
             allowed_hosts: None,
             disable_allowed_hosts: false,
             git_allowed_hosts: None,
+            allowed_origins: None,
             git_allow_write: false,
             git_allow_network: false,
             custom_shell_enabled: false,
@@ -826,6 +973,7 @@ mod tests {
             web_search_provider: "duckduckgo".to_string(),
             moonshot_search_url: None,
             moonshot_api_key: None,
+            pdf_render_engine: None,
         };
 
         assert!(config.is_tool_disabled("Bash"));
@@ -979,6 +1127,185 @@ mod tests {
         assert_eq!(config.check_dangerous_command("DISKPART"), Some(13));
     }
 
+    /// E-SYS-02: a PowerShell recursive/forced delete must hit the blacklist
+    /// exactly like `rm -rf` (the historical gap let
+    /// `powershell -Command "Remove-Item -Recurse -Force <dir>"` through).
+    #[test]
+    fn esys02_powershell_remove_item_intercepted() {
+        let config = AppConfig::default();
+        assert_eq!(
+            config.check_dangerous_command(
+                r#"powershell -NoProfile -Command "Remove-Item -Recurse -Force 'C:/tmp/x'""#
+            ),
+            Some(21)
+        );
+        // Flag order and case never matter (all-of substring match, lower-cased).
+        assert_eq!(
+            config.check_dangerous_command(
+                r#"PowerShell.exe -Command "Remove-Item -Force -Recurse C:\tmp\x""#
+            ),
+            Some(21)
+        );
+        assert_eq!(
+            config.check_dangerous_command(r#"pwsh -Command "remove-item -recurse .\d""#),
+            Some(21)
+        );
+        assert_eq!(
+            config.check_dangerous_command(r#"pwsh.exe -Command "Remove-Item -force x""#),
+            Some(21)
+        );
+    }
+
+    /// E-SYS-02 anti-false-positive set: read-only recursive listings, copies
+    /// and plain single-file deletes keep working without a confirmation prompt.
+    #[test]
+    fn esys02_powershell_benign_forms_not_flagged() {
+        let config = AppConfig::default();
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "Get-ChildItem -Recurse""#),
+            None
+        );
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "Copy-Item -Recurse a b""#),
+            None
+        );
+        // Plain single-file delete: no recursive/force flag, same as `del file.txt`.
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "Remove-Item file.txt""#),
+            None
+        );
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "Get-Volume""#),
+            None
+        );
+        // The cmdlet name outside a PowerShell prefix is not a command invocation.
+        assert_eq!(
+            config.check_dangerous_command(r#"echo "Remove-Item -Recurse -Force""#),
+            None
+        );
+    }
+
+    /// E-SYS-02: disk-destruction cmdlets reached through a PowerShell one-liner,
+    /// plus `diskpart` called from PowerShell (profile 13 only anchors the bare
+    /// command at position 0).
+    #[test]
+    fn esys02_powershell_disk_destruction_intercepted() {
+        let config = AppConfig::default();
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "Format-Volume -DriveLetter D""#),
+            Some(22)
+        );
+        assert_eq!(
+            config.check_dangerous_command(r#"pwsh -Command "Clear-Disk -Number 1""#),
+            Some(22)
+        );
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "diskpart /s wipe.txt""#),
+            Some(22)
+        );
+    }
+
+    /// E-SYS-02: an explicit `allow_dangerous_commands` entry for the new ids
+    /// disables both PowerShell profiles, and the existing ids stay untouched.
+    #[test]
+    fn esys02_powershell_profiles_are_allow_listable() {
+        let config = AppConfig {
+            allow_dangerous_commands: vec![21, 22],
+            ..Default::default()
+        };
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "Remove-Item -Recurse -Force x""#),
+            None
+        );
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "Format-Volume""#),
+            None
+        );
+        // Untouched profiles still fire.
+        assert_eq!(config.check_dangerous_command("rm -rf /home"), Some(1));
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "Get-ChildItem""#),
+            None
+        );
+    }
+
+    /// E-SYS-02 drift guard: the documented valid id range must match the table,
+    /// and every id must be nameable (the name is shown in the security warning).
+    #[test]
+    fn esys02_dangerous_id_range_matches_profiles() {
+        let max_id = DANGEROUS_COMMAND_PROFILES
+            .iter()
+            .map(|entry| entry.0)
+            .max()
+            .expect("profile table is not empty");
+        assert_eq!(max_id, MAX_DANGEROUS_COMMAND_ID);
+        for id in 1..=MAX_DANGEROUS_COMMAND_ID {
+            assert!(
+                AppConfig::get_dangerous_command_name(id).is_some(),
+                "missing name for id {}",
+                id
+            );
+            assert!(
+                DANGEROUS_COMMAND_PROFILES.iter().any(|entry| entry.0 == id),
+                "no profile row for id {}",
+                id
+            );
+        }
+        assert!(AppConfig::get_dangerous_command_name(MAX_DANGEROUS_COMMAND_ID + 1).is_none());
+        // Validation accepts the new ids and rejects anything above the range.
+        let config = AppConfig {
+            allow_dangerous_commands: vec![MAX_DANGEROUS_COMMAND_ID],
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+        let config = AppConfig {
+            allow_dangerous_commands: vec![MAX_DANGEROUS_COMMAND_ID + 1],
+            ..Default::default()
+        };
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("allow_dangerous_commands"), "{}", err);
+    }
+
+    /// E-SYS-02 regression: the historical 20 profiles keep firing unchanged
+    /// (prefix anchoring, flag combinations and allow-list behavior).
+    #[test]
+    fn esys02_existing_profiles_not_regressed() {
+        let config = AppConfig::default();
+        let cases: &[(&str, Option<u8>)] = &[
+            ("rm -rf /home", Some(1)),
+            ("rm -r /home", Some(1)),
+            ("del /s /q C:\\x", Some(2)),
+            ("format C:", Some(3)),
+            ("mkfs.ext4 /dev/sda1", Some(4)),
+            ("dd if=/dev/zero of=/dev/sda", Some(5)),
+            (":(){:|:&};:", Some(6)),
+            ("eval $(whoami)", Some(7)),
+            ("exec sh", Some(8)),
+            ("system(x)", Some(9)),
+            ("shred /dev/sda", Some(10)),
+            ("rd /s /q C:\\x", Some(11)),
+            ("diskpart", Some(13)),
+            ("reg delete HKLM\\Software\\X", Some(14)),
+            ("net user root /add", Some(15)),
+            ("sc delete spooler", Some(16)),
+            ("schtasks /create /tn x", Some(17)),
+            ("powercfg /h off", Some(18)),
+            ("bcdedit /set x", Some(19)),
+            ("wevtutil cl System", Some(20)),
+            ("echo hello", None),
+            ("ls -la", None),
+            ("git status", None),
+        ];
+        for (command, expected) in cases {
+            assert_eq!(
+                config.check_dangerous_command(command),
+                *expected,
+                "command: {}",
+                command
+            );
+        }
+    }
+
     #[test]
     fn test_check_dangerous_command_empty_and_whitespace() {
         let config = AppConfig::default();
@@ -1108,6 +1435,44 @@ mod tests {
         assert_eq!(AppConfig::default().web_search_provider, "duckduckgo");
         assert!(AppConfig::default().moonshot_search_url.is_none());
         assert!(AppConfig::default().moonshot_api_key.is_none());
+    }
+
+    // r6-pdfium P5: PDFium escape hatch (`auto` default | pdfium | legacy).
+    #[test]
+    fn test_pdf_render_engine_default_and_validation() {
+        let matches = AppConfig::command().try_get_matches_from(["test"]).unwrap();
+        let cli = AppConfig::from_arg_matches(&matches).unwrap();
+        assert!(
+            cli.pdf_render_engine.is_none(),
+            "unset = auto (the default); the chain maps None to auto"
+        );
+        assert!(AppConfig::default().pdf_render_engine.is_none());
+
+        for valid in ["auto", "pdfium", "legacy"] {
+            let config = AppConfig {
+                pdf_render_engine: Some(valid.to_string()),
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "{valid} must be accepted");
+        }
+
+        let config = AppConfig {
+            pdf_render_engine: Some("pdf.js".to_string()),
+            ..Default::default()
+        };
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("pdf_render_engine"), "{err}");
+        assert!(err.contains("pdf.js"), "{err}");
+
+        // Persisted like the other config keys (and read back).
+        let config = AppConfig {
+            pdf_render_engine: Some("legacy".to_string()),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&config).expect("config serializes");
+        assert_eq!(value["pdf_render_engine"], "legacy");
+        let back: AppConfig = serde_json::from_value(value).expect("config deserializes");
+        assert_eq!(back.pdf_render_engine.as_deref(), Some("legacy"));
     }
 
     #[test]
@@ -1354,6 +1719,103 @@ mod tests {
         );
     }
 
+    /// cors-null batch: the `allowed_origins` key must exist, default to None
+    /// (default list only), survive a serde round-trip, be visible in the log
+    /// representation, and stay optional for older config.json files.
+    #[test]
+    fn test_allowed_origins_default_roundtrip_and_log() {
+        let config = AppConfig::default();
+        assert!(config.allowed_origins.is_none());
+
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(
+            json.get("allowed_origins").is_some(),
+            "allowed_origins must be part of the serialized config"
+        );
+
+        let with_origins = AppConfig {
+            allowed_origins: Some(vec!["http://127.0.0.1:9000".to_string()]),
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&with_origins).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.allowed_origins,
+            Some(vec!["http://127.0.0.1:9000".to_string()])
+        );
+        assert!(with_origins.to_log_string().contains("127.0.0.1:9000"));
+
+        // Older config.json without the key still loads (None, defaults only).
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("allowed_origins");
+        let legacy: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(legacy.allowed_origins.is_none());
+    }
+
+    /// cors-null batch: CLI and config.json both feed the key; CLI wins.
+    #[test]
+    fn test_merge_with_file_allowed_origins() {
+        let _env = env_lock();
+        let file_config = || AppConfig {
+            allowed_origins: Some(vec!["http://127.0.0.1:9000".to_string()]),
+            ..AppConfig::default()
+        };
+        let file_value = serde_json::json!({"allowed_origins": ["http://127.0.0.1:9000"]});
+        let file_value = Some(&file_value);
+
+        let matches = AppConfig::command().try_get_matches_from(["test"]).unwrap();
+        let cli_and_env = AppConfig::from_arg_matches(&matches).unwrap();
+        let config =
+            AppConfig::merge_with_file(cli_and_env, &matches, Some(file_config()), file_value);
+        assert_eq!(
+            config.allowed_origins,
+            Some(vec!["http://127.0.0.1:9000".to_string()])
+        );
+
+        let matches = AppConfig::command()
+            .try_get_matches_from([
+                "test",
+                "--allowed-origins",
+                "http://127.0.0.1:9001,http://localhost:9002",
+            ])
+            .unwrap();
+        let cli_and_env = AppConfig::from_arg_matches(&matches).unwrap();
+        let config =
+            AppConfig::merge_with_file(cli_and_env, &matches, Some(file_config()), file_value);
+        assert_eq!(
+            config.allowed_origins,
+            Some(vec![
+                "http://127.0.0.1:9001".to_string(),
+                "http://localhost:9002".to_string()
+            ])
+        );
+    }
+
+    /// cors-null batch: the env binding (MCP_ALLOWED_ORIGINS) feeds the key and
+    /// honors the comma delimiter.
+    #[test]
+    fn test_allowed_origins_env_binding() {
+        let _env = env_lock();
+        std::env::set_var(
+            "MCP_ALLOWED_ORIGINS",
+            "http://127.0.0.1:9000,http://localhost:9001",
+        );
+        let parsed = AppConfig::command()
+            .try_get_matches_from(["test"])
+            .ok()
+            .and_then(|matches| AppConfig::from_arg_matches(&matches).ok());
+        std::env::remove_var("MCP_ALLOWED_ORIGINS");
+
+        let config = parsed.expect("env-bound parse");
+        assert_eq!(
+            config.allowed_origins,
+            Some(vec![
+                "http://127.0.0.1:9000".to_string(),
+                "http://localhost:9001".to_string()
+            ])
+        );
+    }
+
     /// fix2-git batch 3 (D2): `git_allow_write` / `git_allow_network` default to
     /// false, survive a serde round-trip, appear in the log representation and
     /// stay optional for older config.json files.
@@ -1440,5 +1902,110 @@ mod tests {
         let config = parsed.expect("env-bound parse");
         assert!(config.git_allow_write);
         assert!(!config.git_allow_network);
+    }
+
+    /// cors-null P3 closure: the startup write-back materializes unset `Option`
+    /// keys as `null`, so a key holding `null` must count as "not set" — the
+    /// environment variable must not be silently shadowed by config.json.
+    #[test]
+    fn test_merge_with_file_null_key_keeps_env_allowed_origins() {
+        let _env = env_lock();
+        std::env::set_var("MCP_ALLOWED_ORIGINS", "http://127.0.0.1:9000");
+        let matches = AppConfig::command().try_get_matches_from(["test"]).unwrap();
+        let cli_and_env = AppConfig::from_arg_matches(&matches).unwrap();
+        std::env::remove_var("MCP_ALLOWED_ORIGINS");
+
+        let file_value = serde_json::json!({"allowed_origins": null});
+        let file_value = Some(&file_value);
+        let config = AppConfig::merge_with_file(
+            cli_and_env,
+            &matches,
+            Some(AppConfig::default()),
+            file_value,
+        );
+
+        assert_eq!(
+            config.allowed_origins,
+            Some(vec!["http://127.0.0.1:9000".to_string()]),
+            "a `null` file entry must not shadow MCP_ALLOWED_ORIGINS"
+        );
+    }
+
+    /// Same `null`-means-unset semantics for another `Option` field.
+    #[test]
+    fn test_merge_with_file_null_key_keeps_env_pdf_render_engine() {
+        let _env = env_lock();
+        std::env::set_var("MCP_PDF_RENDER_ENGINE", "legacy");
+        let matches = AppConfig::command().try_get_matches_from(["test"]).unwrap();
+        let cli_and_env = AppConfig::from_arg_matches(&matches).unwrap();
+        std::env::remove_var("MCP_PDF_RENDER_ENGINE");
+
+        let file_value = serde_json::json!({"pdf_render_engine": null});
+        let file_value = Some(&file_value);
+        let config = AppConfig::merge_with_file(
+            cli_and_env,
+            &matches,
+            Some(AppConfig::default()),
+            file_value,
+        );
+
+        assert_eq!(
+            config.pdf_render_engine.as_deref(),
+            Some("legacy"),
+            "a `null` file entry must not shadow MCP_PDF_RENDER_ENGINE"
+        );
+    }
+
+    /// Priority regression: a concrete file value still outranks the environment.
+    #[test]
+    fn test_merge_with_file_concrete_value_beats_env() {
+        let _env = env_lock();
+        std::env::set_var("MCP_ALLOWED_ORIGINS", "http://127.0.0.1:9000");
+        let matches = AppConfig::command().try_get_matches_from(["test"]).unwrap();
+        let cli_and_env = AppConfig::from_arg_matches(&matches).unwrap();
+        std::env::remove_var("MCP_ALLOWED_ORIGINS");
+
+        let file_config = AppConfig {
+            allowed_origins: Some(vec!["http://127.0.0.1:9001".to_string()]),
+            ..AppConfig::default()
+        };
+        let file_value = serde_json::json!({"allowed_origins": ["http://127.0.0.1:9001"]});
+        let file_value = Some(&file_value);
+        let config =
+            AppConfig::merge_with_file(cli_and_env, &matches, Some(file_config), file_value);
+
+        assert_eq!(
+            config.allowed_origins,
+            Some(vec!["http://127.0.0.1:9001".to_string()]),
+            "a concrete file value must outrank MCP_ALLOWED_ORIGINS"
+        );
+    }
+
+    /// Priority regression: the CLI value still outranks both the concrete file
+    /// value and the environment variable.
+    #[test]
+    fn test_merge_with_file_cli_beats_file_and_env() {
+        let _env = env_lock();
+        std::env::set_var("MCP_ALLOWED_ORIGINS", "http://127.0.0.1:9000");
+        let matches = AppConfig::command()
+            .try_get_matches_from(["test", "--allowed-origins", "http://127.0.0.1:9002"])
+            .unwrap();
+        let cli_and_env = AppConfig::from_arg_matches(&matches).unwrap();
+        std::env::remove_var("MCP_ALLOWED_ORIGINS");
+
+        let file_config = AppConfig {
+            allowed_origins: Some(vec!["http://127.0.0.1:9001".to_string()]),
+            ..AppConfig::default()
+        };
+        let file_value = serde_json::json!({"allowed_origins": ["http://127.0.0.1:9001"]});
+        let file_value = Some(&file_value);
+        let config =
+            AppConfig::merge_with_file(cli_and_env, &matches, Some(file_config), file_value);
+
+        assert_eq!(
+            config.allowed_origins,
+            Some(vec!["http://127.0.0.1:9002".to_string()]),
+            "the CLI value must outrank config.json and the environment"
+        );
     }
 }

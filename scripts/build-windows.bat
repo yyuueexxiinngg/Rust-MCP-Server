@@ -7,7 +7,7 @@ setlocal
 :: Builds the Windows 7 x64 release artifact published by this project:
 ::   target\x86_64-win7-windows-msvc\release\rust-mcp-server.exe
 ::
-:: The command below is the exact one used for the published 0.5.0 build; it
+:: The command below is the exact one used for the published release build; it
 :: mirrors Rust-Win7-Compatibility-Guide.md. VC-LTL5 + YY-Thunks injection, the
 :: icon/version resource, and the pdfium assets are handled automatically by
 :: build.rs. No frontend dependency download is needed (the WebUI charts are

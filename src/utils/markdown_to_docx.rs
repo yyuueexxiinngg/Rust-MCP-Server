@@ -59,11 +59,11 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
                 && !trimmed.is_empty()
                 && !is_hr_only
             {
-                let heading_runs = parse_inline_spans(trimmed);
-                let mut para = Paragraph::new().style("Heading1");
-                for r in heading_runs {
-                    para = para.add_run(r.bold().size(36));
-                }
+                let para = append_inline_markdown(
+                    Paragraph::new().style("Heading1"),
+                    trimmed,
+                    |r| r.bold().size(36),
+                );
                 children.push(DocumentChild::Paragraph(Box::new(para)));
                 i += 2;
                 continue;
@@ -73,11 +73,11 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
                 && !trimmed.is_empty()
                 && !is_hr_only
             {
-                let heading_runs = parse_inline_spans(trimmed);
-                let mut para = Paragraph::new().style("Heading2");
-                for r in heading_runs {
-                    para = para.add_run(r.bold().size(30));
-                }
+                let para = append_inline_markdown(
+                    Paragraph::new().style("Heading2"),
+                    trimmed,
+                    |r| r.bold().size(30),
+                );
                 children.push(DocumentChild::Paragraph(Box::new(para)));
                 i += 2;
                 continue;
@@ -109,11 +109,11 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
             };
             let sizes = [36usize, 30, 26, 22, 20, 18];
             let size = sizes[(level - 1).min(5)];
-            let heading_runs = parse_inline_spans(text);
-            let mut para = Paragraph::new().style(style_id);
-            for r in heading_runs {
-                para = para.add_run(r.bold().size(size));
-            }
+            let para = append_inline_markdown(
+                Paragraph::new().style(style_id),
+                text,
+                |r| r.bold().size(size),
+            );
             children.push(DocumentChild::Paragraph(Box::new(para)));
             i += 1;
             continue;
@@ -137,11 +137,10 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
                 if bq_line.is_empty() {
                     continue;
                 }
-                let runs = parse_inline_spans(bq_line);
-                let mut para = Paragraph::new();
-                for r in runs {
-                    para = para.add_run(r);
-                }
+                // D20③: the same `Quote` paragraph style the `blocks` face
+                // writes; the nesting depth stays a direct indent so the read
+                // face keeps detecting the blockquote level.
+                let mut para = append_inline_markdown(Paragraph::new().style("Quote"), bq_line, |r| r);
                 let base_indent = 720;
                 let nest_indent = base_indent + (*nest_level as i32 - 1) * 360;
                 para = para.indent(Some(nest_indent), None, None, None);
@@ -181,20 +180,18 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
                         .iter()
                         .take(col_count)
                         .map(|cell_text| {
-                            let runs = parse_inline_spans(cell_text.trim());
-                            let mut para = Paragraph::new();
-                            for r in runs {
-                                if ri == 0 {
-                                    para = para.add_run(r.bold());
-                                } else {
-                                    para = para.add_run(r);
-                                }
-                            }
+                            let para = append_inline_markdown(
+                                Paragraph::new(),
+                                cell_text.trim(),
+                                |r| if ri == 0 { r.bold() } else { r },
+                            );
                             TableCell::new().add_paragraph(para)
                         })
                         .collect();
                     table = table.add_row(TableRow::new(cells));
                 }
+                // D18: markdown tables used to ship an empty `<w:tblGrid/>`.
+                table = table.set_grid(equal_column_grid(col_count));
                 children.push(DocumentChild::Table(Box::new(table)));
                 children.push(DocumentChild::Paragraph(Box::new(Paragraph::new())));
             }
@@ -202,14 +199,10 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
         }
 
         if let Some((indent, text)) = parse_unordered_list_md(trimmed) {
-            let runs = parse_inline_spans(text);
-            let mut para = Paragraph::new();
             let bullets = ["\u{2022} ", "\u{25E6} ", "\u{25AA} "];
             let bullet = bullets[indent.min(2) % 3];
-            para = para.add_run(Run::new().add_text(bullet));
-            for r in runs {
-                para = para.add_run(r);
-            }
+            let mut para = Paragraph::new().add_run(Run::new().add_text(bullet));
+            para = append_inline_markdown(para, text, |r| r);
             let left = 720 + (indent as i32) * 360;
             para = para.indent(
                 Some(left),
@@ -226,12 +219,8 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
             let dot_pos = text.find('.').unwrap_or(0);
             let number = &text[..dot_pos];
             let rest = text[dot_pos + 1..].trim();
-            let runs = parse_inline_spans(rest);
-            let mut para = Paragraph::new();
-            para = para.add_run(Run::new().add_text(format!("{}. ", number)));
-            for r in runs {
-                para = para.add_run(r);
-            }
+            let mut para = Paragraph::new().add_run(Run::new().add_text(format!("{}. ", number)));
+            para = append_inline_markdown(para, rest, |r| r);
             let left = 720 + (indent as i32) * 360;
             para = para.indent(
                 Some(left),
@@ -245,13 +234,9 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
         }
 
         if let Some((nest, checked, text)) = parse_task_list_md(trimmed) {
-            let runs = parse_inline_spans(text);
-            let mut para = Paragraph::new();
             let checkbox = if checked { "\u{2611} " } else { "\u{2610} " };
-            para = para.add_run(Run::new().add_text(checkbox));
-            for r in runs {
-                para = para.add_run(r);
-            }
+            let mut para = Paragraph::new().add_run(Run::new().add_text(checkbox));
+            para = append_inline_markdown(para, text, |r| r);
             let indent = 720 + nest as i32 * 360;
             para = para.indent(
                 Some(indent),
@@ -321,11 +306,7 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
             continue;
         }
 
-        let runs = parse_inline_spans(trimmed);
-        let mut para = Paragraph::new();
-        for r in runs {
-            para = para.add_run(r);
-        }
+        let para = append_inline_markdown(Paragraph::new(), trimmed, |r| r);
         children.push(DocumentChild::Paragraph(Box::new(para)));
         i += 1;
     }
@@ -412,6 +393,27 @@ fn parse_table_row_md(line: &str) -> Vec<String> {
     content.split('|').map(|s| s.to_string()).collect()
 }
 
+/// Total width of a markdown-built table in twips: the docx-rs default page
+/// (A4, 11906 twips) minus its default left/right margins (1701 each).
+const DEFAULT_TABLE_CONTENT_WIDTH: usize = 8504;
+
+/// D18: the `w:gridCol` widths of a table with `columns` columns. A markdown
+/// table carries no width information, so the columns share the content width
+/// equally; the last column absorbs the rounding remainder so the widths add
+/// up. Without a `w:tblGrid` Word guesses the columns and readers such as
+/// python-docx report the table as `N x 0`.
+fn equal_column_grid(columns: usize) -> Vec<usize> {
+    if columns == 0 {
+        return Vec::new();
+    }
+    let width = DEFAULT_TABLE_CONTENT_WIDTH / columns;
+    let mut grid = vec![width; columns];
+    if let Some(last) = grid.last_mut() {
+        *last = DEFAULT_TABLE_CONTENT_WIDTH - width * (columns - 1);
+    }
+    grid
+}
+
 pub fn markdown_table_to_docx_full(markdown: &str) -> docx_rs::Table {
     use docx_rs::*;
 
@@ -440,21 +442,87 @@ pub fn markdown_table_to_docx_full(markdown: &str) -> docx_rs::Table {
             .iter()
             .take(col_count)
             .map(|cell_text| {
-                let runs = parse_inline_spans(cell_text.trim());
-                let mut para = Paragraph::new();
-                for r in runs {
-                    if ri == 0 {
-                        para = para.add_run(r.bold());
-                    } else {
-                        para = para.add_run(r);
-                    }
-                }
+                let para = append_inline_markdown(
+                    Paragraph::new(),
+                    cell_text.trim(),
+                    |r| if ri == 0 { r.bold() } else { r },
+                );
                 TableCell::new().add_paragraph(para)
             })
             .collect();
         table = table.add_row(TableRow::new(cells));
     }
-    table
+    // D18: the column definitions the table used to omit.
+    table.set_grid(equal_column_grid(col_count))
+}
+
+/// One inline markdown span of a paragraph.
+// `Run` is a heavy value type (docx-rs keeps the whole run property inline) and
+// the parser builds one of these per span: boxing every run would add an
+// allocation per span of every paragraph, and this enum only lives inside the
+// parser.
+#[allow(clippy::large_enum_variant)]
+enum InlineItem {
+    /// A plain (possibly decorated) run.
+    Run(docx_rs::Run),
+    /// `[text](url)`: written as a real `<w:hyperlink>` with an external
+    /// relationship (D20④ — it used to be only color+underline styled text).
+    Link {
+        runs: Vec<docx_rs::Run>,
+        url: String,
+    },
+}
+
+/// Appends the inline markdown spans of `text` to `para`, applying `decorate`
+/// to every run (heading size, table-header bold, ...).
+///
+/// `[text](url)` becomes a real `w:hyperlink` child carrying the URL in an
+/// external relationship, so the target survives a round trip and Word renders
+/// it as a link (D20④).
+fn append_inline_markdown(
+    mut para: docx_rs::Paragraph,
+    text: &str,
+    decorate: impl Fn(docx_rs::Run) -> docx_rs::Run,
+) -> docx_rs::Paragraph {
+    use docx_rs::{Hyperlink, HyperlinkType};
+    for item in parse_inline_spans(text) {
+        match item {
+            InlineItem::Run(run) => para = para.add_run(decorate(run)),
+            InlineItem::Link { runs, url } => {
+                let mut link = Hyperlink::new(url, HyperlinkType::External);
+                for run in runs {
+                    link = link.add_run(decorate(run));
+                }
+                para = para.add_hyperlink(link);
+            }
+        }
+    }
+    para
+}
+
+/// Flattens inline spans to their runs (used for nested link text, which
+/// markdown does not allow to contain another link).
+fn inline_runs(items: Vec<InlineItem>) -> Vec<docx_rs::Run> {
+    let mut runs: Vec<docx_rs::Run> = Vec::new();
+    for item in items {
+        match item {
+            InlineItem::Run(run) => runs.push(run),
+            InlineItem::Link { runs: mut inner, .. } => runs.append(&mut inner),
+        }
+    }
+    runs
+}
+
+/// Pushes the runs of a nested span with one decoration applied (bold, italic,
+/// strike, ...), keeping the span order.
+fn push_decorated(
+    runs: &mut Vec<InlineItem>,
+    inner: Vec<InlineItem>,
+    decorate: impl Fn(docx_rs::Run) -> docx_rs::Run,
+) {
+    for run in inline_runs(inner) {
+        runs.push(InlineItem::Run(decorate(run)));
+    }
 }
 
 fn visual_indent(line: &str) -> usize {
@@ -506,26 +574,26 @@ fn parse_task_list_md(trimmed: &str) -> Option<(usize, bool, &str)> {
 
 const MAX_INLINE_DEPTH: usize = 50;
 
-pub fn parse_inline_spans(text: &str) -> Vec<docx_rs::Run> {
+fn parse_inline_spans(text: &str) -> Vec<InlineItem> {
     parse_inline_spans_inner(text, 0)
 }
 
-fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
+fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<InlineItem> {
     use docx_rs::*;
 
     if depth > MAX_INLINE_DEPTH {
-        return vec![Run::new().add_text(text)];
+        return vec![InlineItem::Run(Run::new().add_text(text))];
     }
 
-    let mut runs: Vec<Run> = Vec::new();
+    let mut runs: Vec<InlineItem> = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
     let mut i = 0;
     let mut buf = String::new();
 
-    let flush_buf = |runs: &mut Vec<Run>, buf: &mut String| {
+    let flush_buf = |runs: &mut Vec<InlineItem>, buf: &mut String| {
         if !buf.is_empty() {
-            runs.push(Run::new().add_text(buf.clone()));
+            runs.push(InlineItem::Run(Run::new().add_text(buf.clone())));
             buf.clear();
         }
     };
@@ -549,11 +617,13 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
             }
             flush_buf(&mut runs, &mut buf);
             runs.push(
-                Run::new()
-                    .add_text(&code)
-                    .fonts(RunFonts::new().ascii("Courier New").hi_ansi("Courier New"))
-                    .highlight("lightGray")
-                    .size(20),
+                InlineItem::Run(
+                    Run::new()
+                        .add_text(&code)
+                        .fonts(RunFonts::new().ascii("Courier New").hi_ansi("Courier New"))
+                        .highlight("lightGray")
+                        .size(20),
+                ),
             );
             continue;
         }
@@ -576,9 +646,11 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
             let inner: String = chars[inner_start..i].iter().collect();
             i += 2;
             flush_buf(&mut runs, &mut buf);
-            for r in parse_inline_spans_inner(&inner, depth + 1) {
-                runs.push(r.strike());
-            }
+            push_decorated(
+                &mut runs,
+                parse_inline_spans_inner(&inner, depth + 1),
+                |r| r.strike(),
+            );
             continue;
         }
 
@@ -601,9 +673,11 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
             let inner: String = chars[inner_start..i].iter().collect();
             i += 3;
             flush_buf(&mut runs, &mut buf);
-            for r in parse_inline_spans_inner(&inner, depth + 1) {
-                runs.push(r.bold().italic());
-            }
+            push_decorated(
+                &mut runs,
+                parse_inline_spans_inner(&inner, depth + 1),
+                |r| r.bold().italic(),
+            );
             continue;
         }
 
@@ -625,9 +699,11 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
             let inner: String = chars[inner_start..i].iter().collect();
             i += 2;
             flush_buf(&mut runs, &mut buf);
-            for r in parse_inline_spans_inner(&inner, depth + 1) {
-                runs.push(r.bold());
-            }
+            push_decorated(
+                &mut runs,
+                parse_inline_spans_inner(&inner, depth + 1),
+                |r| r.bold(),
+            );
             continue;
         }
 
@@ -656,9 +732,11 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
                 i += 1;
             }
             flush_buf(&mut runs, &mut buf);
-            for r in parse_inline_spans_inner(&inner, depth + 1) {
-                runs.push(r.italic());
-            }
+            push_decorated(
+                &mut runs,
+                parse_inline_spans_inner(&inner, depth + 1),
+                |r| r.italic(),
+            );
             continue;
         }
 
@@ -681,9 +759,11 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
             let inner: String = chars[inner_start..i].iter().collect();
             i += 3;
             flush_buf(&mut runs, &mut buf);
-            for r in parse_inline_spans_inner(&inner, depth + 1) {
-                runs.push(r.bold().italic());
-            }
+            push_decorated(
+                &mut runs,
+                parse_inline_spans_inner(&inner, depth + 1),
+                |r| r.bold().italic(),
+            );
             continue;
         }
 
@@ -705,9 +785,11 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
             let inner: String = chars[inner_start..i].iter().collect();
             i += 2;
             flush_buf(&mut runs, &mut buf);
-            for r in parse_inline_spans_inner(&inner, depth + 1) {
-                runs.push(r.bold());
-            }
+            push_decorated(
+                &mut runs,
+                parse_inline_spans_inner(&inner, depth + 1),
+                |r| r.bold(),
+            );
             continue;
         }
 
@@ -731,9 +813,11 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
             }
             if i >= len || !chars[i].is_alphanumeric() {
                 flush_buf(&mut runs, &mut buf);
-                for r in parse_inline_spans_inner(&inner, depth + 1) {
-                    runs.push(r.italic());
-                }
+                push_decorated(
+                    &mut runs,
+                    parse_inline_spans_inner(&inner, depth + 1),
+                    |r| r.italic(),
+                );
                 continue;
             }
             buf.push('_');
@@ -768,7 +852,9 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
                 } else {
                     format!("[Image: {}]", alt)
                 };
-                runs.push(Run::new().add_text(&label).color("888888").italic());
+                runs.push(InlineItem::Run(
+                    Run::new().add_text(&label).color("888888").italic(),
+                ));
             } else {
                 buf.push_str("![");
                 buf.push_str(&alt);
@@ -806,14 +892,26 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
                     i += 1;
                 }
                 flush_buf(&mut runs, &mut buf);
-                let inner_runs = parse_inline_spans_inner(&link_text, depth + 1);
-                for r in inner_runs {
-                    runs.push(r.underline("single").color("0563C1"));
+                // D20④: a real hyperlink, not just styled text.
+                let inner_runs: Vec<Run> = inline_runs(parse_inline_spans_inner(&link_text, depth + 1))
+                    .into_iter()
+                    .map(|r| r.style("Hyperlink"))
+                    .collect();
+                let url = url.trim().to_string();
+                if url.is_empty() {
+                    for run in inner_runs {
+                        runs.push(InlineItem::Run(run));
+                    }
+                } else {
+                    runs.push(InlineItem::Link {
+                        runs: inner_runs,
+                        url,
+                    });
                 }
             } else if i < len && chars[i] == '[' {
-                let inner_runs = parse_inline_spans_inner(&link_text, depth + 1);
+                let inner_runs = inline_runs(parse_inline_spans_inner(&link_text, depth + 1));
                 for r in inner_runs {
-                    runs.push(r);
+                    runs.push(InlineItem::Run(r));
                 }
             } else {
                 buf.push('[');
@@ -851,13 +949,13 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
                     i += 1; // skip closing $
                 }
                 flush_buf(&mut runs, &mut buf);
-                runs.push(
+                runs.push(InlineItem::Run(
                     Run::new()
                         .add_text(&formula)
                         .fonts(RunFonts::new().ascii("Courier New").hi_ansi("Courier New"))
                         .italic()
                         .highlight("lightGray"),
-                );
+                ));
             } else {
                 // Not a valid formula; treat $ as literal text
                 i = start + 1;
@@ -879,7 +977,7 @@ fn parse_inline_spans_inner(text: &str, depth: usize) -> Vec<docx_rs::Run> {
     flush_buf(&mut runs, &mut buf);
 
     if runs.is_empty() {
-        runs.push(Run::new().add_text(""));
+        runs.push(InlineItem::Run(Run::new().add_text("")));
     }
 
     runs

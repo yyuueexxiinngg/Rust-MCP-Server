@@ -453,13 +453,14 @@ pub fn is_text_file(path: &Path) -> bool {
 /// Maximum bytes sampled when sniffing unknown-extension files for text content.
 const TEXT_SNIFF_SAMPLE_BYTES: u64 = 8192;
 
-/// Check whether a file looks like UTF-8 text by sampling its content.
+/// Check whether a file looks like text by sampling its content.
 ///
 /// Content-based fallback for paths where [`is_text_file`] (extension
 /// whitelist) returns `false`. Only the first [`TEXT_SNIFF_SAMPLE_BYTES`]
-/// bytes are read. IO errors (missing file, unreadable path, directory on
-/// some platforms) conservatively report `false` — an unreadable file is
-/// never treated as text.
+/// bytes are read. UTF-16 input (BOM or NUL-layout heuristic) counts as text;
+/// otherwise the sample goes through [`sniff_text_bytes`]. IO errors (missing
+/// file, unreadable path, directory on some platforms) conservatively report
+/// `false` — an unreadable file is never treated as text.
 pub fn is_probably_text_file(path: &Path) -> bool {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
@@ -473,6 +474,9 @@ pub fn is_probably_text_file(path: &Path) -> bool {
         .is_err()
     {
         return false;
+    }
+    if detect_text_encoding(&sample) != TextEncoding::Utf8 {
+        return true;
     }
     sniff_text_bytes(&sample)
 }
@@ -518,6 +522,112 @@ fn has_acceptable_control_ratio(text: &str) -> bool {
         }
     }
     total == 0 || control * 100 <= total * 30
+}
+
+/// Text encoding detected for a file's raw bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    /// Plain UTF-8 (also the bucket for "nothing else detected").
+    Utf8,
+    /// UTF-16 little-endian (BOM, or the BOM-less NUL-layout heuristic).
+    Utf16Le,
+    /// UTF-16 big-endian (BOM, or the BOM-less NUL-layout heuristic).
+    Utf16Be,
+}
+
+impl TextEncoding {
+    /// Display label used by the Read footers.
+    pub fn label(self) -> &'static str {
+        match self {
+            TextEncoding::Utf8 => "UTF-8",
+            TextEncoding::Utf16Le => "UTF-16 LE",
+            TextEncoding::Utf16Be => "UTF-16 BE",
+        }
+    }
+}
+
+/// Detect the text encoding of `bytes`.
+///
+/// Order: a leading BOM wins (`FF FE` → UTF-16LE, `FE FF` → UTF-16BE,
+/// `EF BB BF` → UTF-8), then the BOM-less UTF-16 heuristic ([`sniff_bomless_utf16`]),
+/// otherwise UTF-8 — for that bucket the existing [`sniff_text_bytes`] decision
+/// (NUL bytes, invalid sequences, control-char ratio) stays in charge.
+pub fn detect_text_encoding(bytes: &[u8]) -> TextEncoding {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return TextEncoding::Utf8;
+    }
+    if bytes.len() >= 2 {
+        match (bytes[0], bytes[1]) {
+            (0xFF, 0xFE) => return TextEncoding::Utf16Le,
+            (0xFE, 0xFF) => return TextEncoding::Utf16Be,
+            _ => {}
+        }
+    }
+    sniff_bomless_utf16(bytes).unwrap_or(TextEncoding::Utf8)
+}
+
+/// BOM-less UTF-16 heuristic (B09).
+///
+/// The direction comes from the NUL distribution: UTF-16LE stores the high
+/// byte second, so ASCII-heavy text puts NUL bytes on odd indices; UTF-16BE
+/// mirrors that. CJK code units usually carry no NUL at all, so the older
+/// "NULs strictly on one parity covering >= half the sample" rule missed
+/// mixed CJK/ASCII files whose few code units with a zero low byte (e.g.
+/// U+4E00 stores `00 4E`) put a stray NUL on the other parity. The relaxed
+/// rule still demands that one parity carries at least half of the units and
+/// that the stray side stays small (<= 1/4 of the dominant side), so binary
+/// noise with balanced NULs is still rejected.
+fn sniff_bomless_utf16(bytes: &[u8]) -> Option<TextEncoding> {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let even_nuls = bytes.iter().step_by(2).filter(|b| **b == 0).count();
+    let odd_nuls = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+
+    let (encoding, dominant, minority) = if odd_nuls > even_nuls {
+        (TextEncoding::Utf16Le, odd_nuls, even_nuls)
+    } else if even_nuls > odd_nuls {
+        (TextEncoding::Utf16Be, even_nuls, odd_nuls)
+    } else {
+        return None;
+    };
+
+    let units = bytes.len() / 2;
+    // One parity must carry at least half of the units; a small minority on the
+    // other parity is normal for CJK code units whose low byte is zero, while a
+    // balanced split is binary noise.
+    if dominant * 2 < units || minority * 4 > dominant {
+        return None;
+    }
+
+    let (text, lossy) = decode_text(bytes, encoding);
+    if lossy || !has_acceptable_control_ratio(&text) {
+        return None;
+    }
+    Some(encoding)
+}
+
+/// Decode `bytes` as `encoding`, reporting whether decoding was lossy
+/// (malformed sequences replaced with U+FFFD).
+///
+/// UTF-16 input carrying a BOM has it stripped by `encoding_rs`; UTF-8 input
+/// with invalid sequences falls back to a lossy decode so the caller can turn
+/// that into an explicit error.
+pub fn decode_text(bytes: &[u8], encoding: TextEncoding) -> (String, bool) {
+    match encoding {
+        TextEncoding::Utf8 => match std::str::from_utf8(bytes) {
+            Ok(text) => (text.to_string(), false),
+            Err(_) => (String::from_utf8_lossy(bytes).into_owned(), true),
+        },
+        TextEncoding::Utf16Le => {
+            let (text, _, had_errors) = encoding_rs::UTF_16LE.decode(bytes);
+            (text.into_owned(), had_errors)
+        }
+        TextEncoding::Utf16Be => {
+            let (text, _, had_errors) = encoding_rs::UTF_16BE.decode(bytes);
+            (text.into_owned(), had_errors)
+        }
+    }
 }
 
 /// Check if a directory should be skipped during recursive traversal
@@ -640,6 +750,43 @@ pub struct ReadFileOutput {
     /// and were rendered truncated with a `...` marker. Lines cut by the
     /// character budget before rendering are not listed here.
     pub truncated_lines: Vec<usize>,
+    /// Zero-based column the first rendered line starts at (nonzero only for a
+    /// `column_offset` fragment read).
+    pub first_line_column: usize,
+    /// Zero-based continuation column of the first per-line-truncated rendered
+    /// line (its start column plus [`MAX_LINE_RENDER_CHARS`]), when any line was
+    /// cut by the per-line limit.
+    pub line_fragment_end: Option<usize>,
+    /// Encoding detected for the file's raw bytes.
+    pub encoding: TextEncoding,
+    /// True when decoding replaced malformed sequences with U+FFFD.
+    pub lossy_decoding: bool,
+    /// `(1-based line number, rendered character length)` of the first line that
+    /// did not fit `max_chars` when nothing was rendered at all.
+    pub blocked_line: Option<(usize, usize)>,
+}
+
+/// Rendering result of one region, before it is wrapped into [`ReadFileOutput`].
+struct RegionRender {
+    text: String,
+    lines_included: usize,
+    truncated: bool,
+    truncated_lines: Vec<usize>,
+    fragment_end: Option<usize>,
+    blocked_line: Option<(usize, usize)>,
+}
+
+impl RegionRender {
+    fn empty() -> Self {
+        Self {
+            text: String::new(),
+            lines_included: 0,
+            truncated: false,
+            truncated_lines: Vec::new(),
+            fragment_end: None,
+            blocked_line: None,
+        }
+    }
 }
 
 pub const MAX_READ_FILE_SIZE: u64 = 100 * 1024 * 1024; // 100 MB
@@ -650,7 +797,7 @@ pub async fn check_file_size(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to read file metadata: {}", e))?;
     if metadata.len() > MAX_READ_FILE_SIZE {
         return Err(format!(
-            "File size ({}) exceeds maximum allowed size ({}). Use FileStat to inspect, or read in smaller chunks.",
+            "File size ({}) exceeds the {}-byte read limit. Use Bash (e.g. head/sed) or Glob to inspect it, or process it with a script.",
             format_file_size(metadata.len()),
             format_file_size(MAX_READ_FILE_SIZE)
         ));
@@ -666,20 +813,24 @@ pub async fn check_file_size(path: &Path) -> Result<(), String> {
 /// — callers own the explicit parameter validation). Out-of-range bounds are
 /// clamped to the file; lines longer than [`MAX_LINE_RENDER_CHARS`] characters
 /// are truncated with a `...` marker and reported in
-/// [`ReadFileOutput::truncated_lines`].
+/// [`ReadFileOutput::truncated_lines`]. `column_offset` skips that many
+/// characters of the first rendered line only (a value past the end of the line
+/// is an error).
 ///
 /// Returns the rendered text, number of lines rendered, whether rendering was
 /// cut by `max_chars`, the total line count of the file, the 1-based number of
-/// the first rendered line, and the per-line-truncated line numbers.
+/// the first rendered line, the per-line-truncated line numbers, and the
+/// detected encoding.
 pub async fn read_file_with_options(
     path: &Path,
     start_line: usize,
     end_line: usize,
     max_chars: usize,
     line_numbers: bool,
+    column_offset: usize,
 ) -> Result<ReadFileOutput, String> {
     check_file_size(path).await?;
-    let content = read_text_or_nul_error(path).await?;
+    let (content, encoding, lossy_decoding) = read_text_or_nul_error(path).await?;
 
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
@@ -688,24 +839,43 @@ pub async fn read_file_with_options(
     let start_idx = first_line_number.saturating_sub(1);
     let end_idx = end_line.min(total_lines);
 
-    let (text, lines_included, truncated, truncated_lines) = if start_idx < end_idx {
+    if column_offset > 0 {
+        let line_len = lines
+            .get(start_idx)
+            .map(|line| line.chars().count())
+            .unwrap_or(0);
+        if column_offset > line_len {
+            return Err(format!(
+                "column_offset={} is past the end of line {} (length {} characters)",
+                column_offset, first_line_number, line_len
+            ));
+        }
+    }
+
+    let render = if start_idx < end_idx {
         render_line_region(
             &lines[start_idx..end_idx],
             first_line_number,
             max_chars,
             line_numbers,
+            column_offset,
         )
     } else {
-        (String::new(), 0, false, Vec::new())
+        RegionRender::empty()
     };
 
     Ok(ReadFileOutput {
-        text,
-        lines_included,
-        truncated,
+        text: render.text,
+        lines_included: render.lines_included,
+        truncated: render.truncated,
         total_lines,
         first_line_number,
-        truncated_lines,
+        truncated_lines: render.truncated_lines,
+        first_line_column: column_offset,
+        line_fragment_end: render.fragment_end,
+        encoding,
+        lossy_decoding,
+        blocked_line: render.blocked_line,
     })
 }
 
@@ -722,7 +892,7 @@ pub async fn read_file_tail(
     line_numbers: bool,
 ) -> Result<ReadFileOutput, String> {
     check_file_size(path).await?;
-    let content = read_text_or_nul_error(path).await?;
+    let (content, encoding, lossy_decoding) = read_text_or_nul_error(path).await?;
 
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
@@ -731,84 +901,121 @@ pub async fn read_file_tail(
     let start_idx = total_lines - n;
     let first_line_number = start_idx + 1;
 
-    let (text, lines_included, truncated, truncated_lines) = render_line_region(
+    let render = render_line_region(
         &lines[start_idx..],
         first_line_number,
         max_chars,
         line_numbers,
+        0,
     );
 
     Ok(ReadFileOutput {
-        text,
-        lines_included,
-        truncated,
+        text: render.text,
+        lines_included: render.lines_included,
+        truncated: render.truncated,
         total_lines,
         first_line_number,
-        truncated_lines,
+        truncated_lines: render.truncated_lines,
+        first_line_column: 0,
+        line_fragment_end: render.fragment_end,
+        encoding,
+        lossy_decoding,
+        blocked_line: render.blocked_line,
     })
 }
 
-/// Read a file as UTF-8 text, mapping NUL-containing content to an explicit
-/// "binary, not readable as text" error instead of emitting it verbatim.
-async fn read_text_or_nul_error(path: &Path) -> Result<String, String> {
-    let content = tokio::fs::read_to_string(path)
+/// Read a file as text, detecting its encoding.
+///
+/// Returns the decoded text, the detected [`TextEncoding`], and whether
+/// decoding was lossy. UTF-16 input (BOM or the NUL-layout heuristic) is
+/// transcoded to UTF-8 for display; UTF-8 input with invalid byte sequences is
+/// reported with conversion guidance instead of being silently mangled, and
+/// decoded content that still contains NUL bytes is refused as binary.
+pub async fn read_text_or_nul_error(path: &Path) -> Result<(String, TextEncoding, bool), String> {
+    let bytes = tokio::fs::read(path)
         .await
         .map_err(|e| format!("Failed to read file '{}': {}", path.display(), e))?;
+    let encoding = detect_text_encoding(&bytes);
+    let (content, lossy_decoding) = decode_text(&bytes, encoding);
+    if encoding == TextEncoding::Utf8 && lossy_decoding {
+        return Err(format!(
+            "Cannot read '{}': the content is not valid UTF-8 (binary or unsupported encoding). Convert it to UTF-8 (e.g. `iconv -f GBK -t UTF-8`) and retry, or use mode=\"media\" for images.",
+            path.display()
+        ));
+    }
     if content.contains('\0') {
         return Err(format!(
             "File '{}' is not readable as UTF-8 text: content contains NUL bytes. This is likely a binary file — use mode=\"media\" or Bash instead.",
             path.display()
         ));
     }
-    Ok(content)
+    Ok((content, encoding, lossy_decoding))
 }
 
-/// Render a slice of file lines with 1-based numbering, per-line truncation
-/// and a total character budget. Returns the text (trailing newline trimmed),
-/// lines rendered, whether the budget cut rendering short, and the numbers of
-/// lines truncated by the per-line limit.
+/// Render a slice of file lines with 1-based numbering, per-line truncation and
+/// a total character budget.
+///
+/// `first_column` skips that many characters of the first rendered line.
+/// Returns the rendered text (trailing newline trimmed), lines rendered, whether
+/// the budget cut rendering short, the per-line-truncated line numbers, the
+/// continuation column of the first per-line-truncated line, and the first line
+/// that did not fit at all.
 fn render_line_region(
     selected: &[&str],
     first_line_number: usize,
     max_chars: usize,
     line_numbers: bool,
-) -> (String, usize, bool, Vec<usize>) {
-    let mut result = String::new();
-    let mut chars_count = 0usize;
-    let mut truncated = false;
-    let mut lines_included = 0usize;
-    let mut truncated_lines: Vec<usize> = Vec::new();
+    first_column: usize,
+) -> RegionRender {
+    let mut render = RegionRender::empty();
+    let mut budget_used = 0usize;
 
     for (idx, line) in selected.iter().enumerate() {
         let line_num = first_line_number + idx;
-        let (line_text, line_cut) = truncate_line_content(line, MAX_LINE_RENDER_CHARS);
+        let start_column = if idx == 0 { first_column } else { 0 };
+        let content = if start_column > 0 {
+            line.chars().skip(start_column).collect::<String>()
+        } else {
+            (*line).to_string()
+        };
+        // B10: a lone CR (a carriage return that is not part of a CRLF pair) is
+        // displayed as the two-character escape `\r` instead of leaking the raw
+        // control byte into the output.
+        let content = content.replace('\r', "\\r");
+        let (line_text, line_cut) = truncate_line_content(&content, MAX_LINE_RENDER_CHARS);
         let formatted = if line_numbers {
             format!("{:4} | {}\n", line_num, line_text)
         } else {
             format!("{}\n", line_text)
         };
 
-        if chars_count + formatted.len() > max_chars {
-            truncated = true;
+        if budget_used + formatted.len() > max_chars {
+            render.truncated = true;
+            if idx == 0 {
+                render.blocked_line = Some((line_num, line_text.chars().count()));
+            }
             break;
         }
 
         // Register only lines actually rendered: a line cut by the budget
         // before rendering must not appear in the truncated-lines footer.
         if line_cut {
-            truncated_lines.push(line_num);
+            render.truncated_lines.push(line_num);
+            if render.fragment_end.is_none() {
+                render.fragment_end = Some(start_column + MAX_LINE_RENDER_CHARS);
+            }
         }
 
-        chars_count += formatted.len();
-        result.push_str(&formatted);
-        lines_included += 1;
+        budget_used += formatted.len();
+        render.text.push_str(&formatted);
+        render.lines_included += 1;
     }
 
-    if result.ends_with('\n') {
-        result.pop();
+    if render.text.ends_with('\n') {
+        render.text.pop();
     }
 
-    (result, lines_included, truncated, truncated_lines)
+    render
 }
 
 /// Normalize a path by resolving `.` and `..` components without touching the filesystem.
@@ -949,6 +1156,102 @@ mod tests {
         assert!(is_text_file(Path::new("test.json")));
         assert!(!is_text_file(Path::new("test.exe")));
         assert!(!is_text_file(Path::new("test.bin")));
+    }
+
+    #[test]
+    fn test_detect_text_encoding_bom_and_heuristic() {
+        assert_eq!(detect_text_encoding(b"plain utf-8"), TextEncoding::Utf8);
+        assert_eq!(
+            detect_text_encoding("\u{FEFF}bom utf-8".as_bytes()),
+            TextEncoding::Utf8
+        );
+        assert_eq!(
+            detect_text_encoding(&[0xFF, 0xFE, 0x61, 0x00]),
+            TextEncoding::Utf16Le
+        );
+        assert_eq!(
+            detect_text_encoding(&[0xFE, 0xFF, 0x00, 0x61]),
+            TextEncoding::Utf16Be
+        );
+
+        // BOM-less ASCII-heavy UTF-16: NUL bytes strictly on one parity and
+        // covering at least half of the sample.
+        assert_eq!(
+            detect_text_encoding(&[0x61, 0x00, 0x62, 0x00, 0x63, 0x00]),
+            TextEncoding::Utf16Le
+        );
+        assert_eq!(
+            detect_text_encoding(&[0x00, 0x61, 0x00, 0x62, 0x00, 0x63]),
+            TextEncoding::Utf16Be
+        );
+
+        // Odd length, mixed parities and a low NUL density stay in UTF-8.
+        assert_eq!(
+            detect_text_encoding(&[0x61, 0x00, 0x62]),
+            TextEncoding::Utf8
+        );
+        assert_eq!(
+            detect_text_encoding(&[0x61, 0x00, 0x62, 0x00, 0x00, 0x00]),
+            TextEncoding::Utf8
+        );
+        assert_eq!(
+            detect_text_encoding(&[0x00u8, 0x01, 0x02, 0xFF]),
+            TextEncoding::Utf8
+        );
+
+        // A UTF-16 sample whose decoded text is mostly control characters is
+        // rejected (RK3: a binary payload must not ride the heuristic in).
+        let mut controls = Vec::new();
+        for _ in 0..4 {
+            controls.extend_from_slice(&[0x07, 0x00]);
+        }
+        for _ in 0..2 {
+            controls.extend_from_slice(&[0x61, 0x00]);
+        }
+        assert_eq!(detect_text_encoding(&controls), TextEncoding::Utf8);
+    }
+
+    #[test]
+    fn test_decode_text_utf16_and_lossy() {
+        let (text, lossy) =
+            decode_text(&[0xFF, 0xFE, 0x68, 0x00, 0x69, 0x00], TextEncoding::Utf16Le);
+        assert_eq!(text, "hi");
+        assert!(!lossy);
+
+        let (text, lossy) =
+            decode_text(&[0xFE, 0xFF, 0x00, 0x68, 0x00, 0x69], TextEncoding::Utf16Be);
+        assert_eq!(text, "hi");
+        assert!(!lossy);
+
+        // An unpaired high surrogate is malformed: replacement + lossy flag.
+        let (text, lossy) = decode_text(&[0x00, 0xD8], TextEncoding::Utf16Le);
+        assert_eq!(text, "\u{FFFD}");
+        assert!(lossy);
+
+        // Invalid UTF-8 falls back to a lossy decode so the caller can decide.
+        let (text, lossy) = decode_text(&[0xD6, 0xD0], TextEncoding::Utf8);
+        assert!(lossy);
+        assert!(text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn test_is_probably_text_file_accepts_utf16() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = TempDir::new()?;
+
+        let bomless_le = temp_dir.path().join("bomless-le.dat");
+        fs::write(&bomless_le, [0x61, 0x00, 0x62, 0x00, 0x63, 0x00])?;
+        assert!(is_probably_text_file(&bomless_le));
+
+        let bom_be = temp_dir.path().join("bom-be.dat");
+        fs::write(&bom_be, [0xFE, 0xFF, 0x00, 0x61])?;
+        assert!(is_probably_text_file(&bom_be));
+
+        // A tiny binary sample must not ride the UTF-16 heuristic in.
+        let tiny_binary = temp_dir.path().join("tiny-binary.dat");
+        fs::write(&tiny_binary, [0x00u8, 0x01, 0x02, 0xFF])?;
+        assert!(!is_probably_text_file(&tiny_binary));
+
+        Ok(())
     }
 
     #[test]
@@ -1268,7 +1571,7 @@ mod tests {
         fs::write(&file_path, &content)?;
 
         // 1-based inclusive: lines 2..=4
-        let out = read_file_with_options(&file_path, 2, 4, 15000, true).await?;
+        let out = read_file_with_options(&file_path, 2, 4, 15000, true, 0).await?;
         assert_eq!(out.first_line_number, 2);
         assert_eq!(out.lines_included, 3);
         assert_eq!(out.total_lines, 10);
@@ -1288,7 +1591,7 @@ mod tests {
         let long_line = "x".repeat(3000);
         fs::write(&file_path, format!("short\n{}\nshort2\n", long_line))?;
 
-        let out = read_file_with_options(&file_path, 1, 10, 15000, true).await?;
+        let out = read_file_with_options(&file_path, 1, 10, 15000, true, 0).await?;
         assert_eq!(out.truncated_lines, vec![2]);
         assert!(out.text.contains("..."));
         assert!(out.text.lines().any(|l| l.contains("short2")));
@@ -1308,7 +1611,7 @@ mod tests {
 
         // A tight budget cuts the overlong line before it is rendered: it must
         // not be reported in truncated_lines (no content is shown for it).
-        let out = read_file_with_options(&file_path, 1, 10, 100, true).await?;
+        let out = read_file_with_options(&file_path, 1, 10, 100, true, 0).await?;
         assert!(out.truncated);
         assert_eq!(out.lines_included, 1);
         assert!(out.truncated_lines.is_empty());
@@ -1347,7 +1650,7 @@ mod tests {
         let file_path = temp_dir.path().join("nul.txt");
         fs::write(&file_path, b"abc\x00def")?;
 
-        let err = read_file_with_options(&file_path, 1, 10, 15000, true)
+        let err = read_file_with_options(&file_path, 1, 10, 15000, true, 0)
             .await
             .expect_err("NUL content must be rejected");
         assert!(

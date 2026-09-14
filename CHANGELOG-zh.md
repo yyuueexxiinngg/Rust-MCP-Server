@@ -5,6 +5,75 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本控制](https://semver.org/lang/zh-CN/)。
 
+## [0.6.0] - 2026-09-13
+
+> 以下每一条都对应已实施代码的终态。
+
+### 破坏性变更
+- **`FileStat` 工具删除（工具面 21 → 20）**：能力全部迁移到既有工具——存在性检查交给 `Glob`/`Read`，文件元数据交给 `Read`（状态行）/`Bash`，办公文档 `document_stats` 交给 `Office read_mode="info"`。迁移对照表见 `docs/user-guide-zh.md`。
+- **`ExecutePython` 超时改名与单位统一**：`timeout_ms`（毫秒，默认 5000）改为 `timeout`（**秒**，默认 30，收敛到 1–300）。`timeout_ms` 作为弃用别名保留一版；两者同时给出时 `timeout` 优先。
+- **Bash 同步超时不再杀进程**：同步命令触发 `timeout` 后会被转换为由 `Monitor` 跟踪的后台命令（超时前输出保留，`Monitor wait` 报告真实退出码）。`async_mode` 仍保持超时即终止的语义；新增 `disable_timeout=true`（仅 async）完全不施加超时。
+- **`Office` PPTX + `image_width` 现在报错**（D-14②）：该参数在 PPTX 上此前被静默忽略，现在返回 `'image_width' is only supported for file_type="docx"; use 'placement' for PPTX.`——该守门覆盖**复杂编辑族**（`insert`/`replace`/`delete`/`format`/`insert_table`/`insert_image`）；PPTX 的 `replace_text`/`add_slide`/`move_slide`/`delete_slide`/`set_notes` 路径仍忽略该参数（已文档化边界）。
+- **`Office` pie/doughnut/bubble 拒绝多系列**（D-15①）：生成器此前只写第一个系列并静默丢弃其余数据；现在多系列输入被明确拒绝，并指引改用 bar/line 或拆分图表。
+- **`Office` 参数按 operation 作用域**：传给不消费该参数的 operation 现在显式报错而非静默忽略——`read`/`create` 收到 `chart_data`、PPTX 插入路径收到 `image_options`、`paragraph_index`/`find_text`/`occurrence`/`match_case`/`whole_word` 出现在各自 read 模式之外，以及 `insert` 在无 `location="placeholder"` 时收到 `element_type`。
+- **`Office` read_mode 作用域强制**：`read_mode` 取值按族作用域（docx：text/with_images/images/outline/comments/info/paragraph/search；pptx：text/images/outline/info/layouts/search；xlsx/ipynb：text/info；pdf：text/images/info）；跨族取值现在返回 `Invalid read_mode …`，不再降级处理。
+
+### 新增功能
+- **PDF 数据面**：`read_mode="info"`（`format: "pdf_info"`）返回页数、PDF 版本、加密状态、8 个标准 Info 字段与最多 50 个自定义键（值 512 字符截断、溢出记 `custom_skipped`）；`password` 参数与五态加密报错（需口令／口令错误／不支持的 security handler／不支持的版本／加密字典畸形），口令绝不回显；`set_properties` 新增 PDF 分支（title/author/subject/keywords/creator/producer/creation_date/modification_date，日期接受 ISO-8601 或 PDF `D:…`）；新增四个页面操作——`pdf_rotate_page`、`pdf_insert_page`、`pdf_move_page`、`pdf_extract_pages`（单文件 `output_path` 或按页拆分 `output_dir`，绝不覆盖）——以及 `pdf_delete_page` 的多页形态（`page_indices`）。
+- **PDF 渲染引擎（PDFium）**：载荷以 `assets/pdfium/{x64,x86}/pdfium.dll.zst`（chromium/7881）内嵌进二进制；构建期把 PE 子系统版本改写为 6.1 并在嵌入前校验硬编码的改写后 SHA256 哨兵；`utils/pdfium.rs` 每次装入按全路径哈希复验（拒绝篡改与重解析点、按架构清扫缓存、一次性全局装载）。页面渲染回落 pdfium → pdftoppm（Poppler）→ 内嵌图片提取，图片 meta 记录 `method`/`fallback_reasons`/`image_dpi`。新增逃生舱 `--pdf-render-engine auto|pdfium|legacy`（另有 `MCP_PDF_RENDER_ENGINE` / `config.json`；不提供 WebUI 字段，与 `git_*`/`web_search_*` 先例一致）。
+- **PDF 文本面**：`pdf_insert_text` 接受 `position_x`/`position_y`（默认 72/700）、`font_size`（默认 12）、`color`（`"RRGGBB"`）与 `font_file`（限制在工作目录内、仅 TrueType/glyf、≤64 MiB）；非拉丁文本自动嵌入 CJK 字体**子集**（Type0/CIDFontType2/FontFile2/FontDescriptor/ToUnicode/W 全套对象图，Identity-H CID），多行按 1.2× 行距排版，缺字时响亮报错而不是写 `.notdef`。`pdf_replace_text` 增加 round-trip 预检，对不可编码字符串拒绝执行（列出违规字符，文件逐字节不变）。
+- **PDF 创建零外部程序**：markdown→PDF 改为纯 Rust（pdfrs，Medium 压缩 + 子集字体）——LibreOffice 路径与安装提示全部删除。启动期一次性设置 `PDFRS_UNICODE_FONT_PATH` 供 CJK 字体探测，也支持显式字体文件；markdown 图片目标经工作目录校验并设 8 MiB 图片门。
+- **Office 图表保真（F-O1）**：每个图表嵌入的工作簿改为按真实数据重建（不再写 ppt-rs 的静态参照件）；类别族 15 类型的系列引用按列重写、`c:pt@idx` 重新编号并为 21 类型补齐 `c:ptCount`；散点分离 y 列与名称列且保持 `c:xVal` 为数值索引；pie/doughnut/bubble 的引用逐字保留。新增图表参数：`legend`（right/left/top/bottom/none）、`data_labels`、`axis_titles{x,y}`、`series[].color`。
+- **Office `set_chart_data`**：以 `slide_index` + `shape_index` 寻址既有 PPTX 图表并替换其数据（`chart_data{categories, series[{name, values, color?}]}`）——要求图表类型与系列数/点数一致，pie/doughnut/bubble 强制单系列，并对"族规则不改写"的引用做重建工作簿布局前置校验；全部校验先于首次写入（被拒绝的调用不改动文件）。系列名替换该系列的标题/图例文本与工作簿表头，可选颜色写系列填充。
+- **Office 新增读取模式**：`comments`（DOCX 批注条目：作者/日期/锚定段落/范围文本，无批注返回 `count: 0`，锚点退化时附 `note`）、`info`（docx/pptx/xlsx/ipynb：文档属性 + `stats{document_type, pages, words, characters, images, sheets}`，不适用字段为 `null`）、`layouts`（PPTX 母版/布局/占位符清单 + `add_slide.layout` 可用名称集合）、`paragraph`（按 `paragraph_index` 读单个 DOCX 段落）、`search`（DOCX/PPTX 按 `find_text` + `occurrence`/`match_case`/`whole_word` 查找，输出 `position` 与 ±40 字符 `context`；超过 200 条命中截断并附说明）。
+- **Office DOCX/PPTX 编辑深度**：insert/replace/delete/format 的 `paragraph_index` 锚定（与 `read_mode=outline` 的 `[pN]` 同序，与 `find_text` 互斥）；DOCX 表格选项（带区底纹、布局、表宽、四边距、按行列的单元格格式，含合并单元格栅格寻址）；PPTX `insert_image`/`insert_table` 的 `placement{left,top,width,height}` 几何（显式给出列宽时 `ext@cx` = Σ 列宽）；PPTX 表格格式与单元格寻址；`TargetRef.row_index`/`col_index`。
+- **Office 插入时图片变换**：DOCX `insert_image` 的 `image_options{rotation, crop, grayscale}`——内存中 crop → rotate → grayscale 后重编码为 PNG，EMU 几何按变换后像素尺寸计算，源文件从不修改。
+- **Office PPTX 占位符填充**：`insert` + `location="placeholder"` 用 `element_type`（类型名、`idx=<n>` 或裸序号）填充既有 `p:ph`，保留模板 run 属性；选择器无法命中时列出可用占位符。
+- **Read UTF-16 与长行处理**：BOM 嗅探（UTF-8/UTF-16 LE/BE）与无 BOM 的 UTF-16 启发式，附 `[Encoding: …]` 行与有损转码警告；非 UTF-8 输入返回 iconv 指引而非乱码。新增 `column_offset` 续读页脚标记为被切断的行；文本模式状态行恒输出；单行超预算给出 `[Continue line N with column_offset=C]` 而不是回指同一行。
+- **Read `max_chars` 上限 500000**：超出上限的请求会收敛并在状态行说明。
+- **Glob `offset` 分页**：排序后 `skip(offset).take(max_entries)`，页脚输出 `[Next page: offset=N]`，目录变化时附漂移提示，JSON 形态含 `offset`/`next_offset`。
+- **Grep `glob` 与 `output_mode="count"`**：`glob` 取代 `file_pattern`（后者保留为弃用别名；两者同时给出且不同则报错），count 模式输出逐文件匹配计数与当前页口径的 `[Total: …]` 行。
+- **Bash 后台标签与免超时模式**：`description` 为后台任务打标签（异步启动响应与每次 Monitor 响应头部回显），`disable_timeout`（仅 async）不施加进程超时且免于空闲清理。
+- **ExecutePython 参数面与运行时语义**：`code` 与 `script_path`（`.py`、≤1 MiB、canonicalize、编码链 BOM → PEP 263 → 严格 UTF-8 → GB18030）二选一，另有 `args`、`stdin`、`timeout`、`working_dir`、`env`、`max_output_chars`；`sys.argv`、`sys.stdin`、`__name__ == "__main__"`、`sys.modules["__main__"]`、`sys.path[0]`、`__file__` 与 `SystemExit` → `exit_code` 均按真实脚本语义工作（返回 `mode`/`result`/`stdout`/`stderr`/`exit_code`/`execution_time_ms`）。
+- **ExecutePython 48 个冻结的第三方纯 Python 发行包**：经 `py_freeze!` 在编译期冻结（无需 pip、无需联网、无需 CPython），非 `.py` 数据文件走内嵌数据通道（二进制内表；certifi CA 包物化到进程私有临时路径，仅 Rust 侧 TLS 读取），并配套兼容 shim 套件（C1/C2/C3/C4/C5/C7/C9/C10——C8 未实现；`MCP_PYTHON_NO_SHIM=1` 只关兼容层、不放宽拦截面）保证标准库可用。**有意未 vendor**：`click`/`typer`——RustPython VM 在 Windows 上无法导入 `click`（`ctypes.pythonapi`/`_sys.dllhandle` 不可用），且保留它会连带让 `httpx` 在 fs 模式失败。
+- **MCP 端点 CORS 支持本地浏览器页面**：MCP 的 CORS 放行名单现在包含字面量 `null` 来源（浏览器对**不透明来源**——`file://` 页面、沙箱 iframe、`data:` 等——发送的来源），预检响应改为**显式列出**允许的请求头（`accept`、`authorization`、`content-type`、`mcp-protocol-version`、`mcp-session-id`）而非 `*`——通配 `*` 从不覆盖 `Authorization`，带 Bearer 令牌的页面此前无法通过预检。新增 `--allowed-origins`（`MCP_ALLOWED_ORIGINS` / `config.json "allowed_origins"`，无 WebUI 字段，沿用 `git_*` 先例）可追加**回环**来源（`http(s)://localhost|127.0.0.1|[::1]`，端口任意），使任意本地端口上的页面都能调用该端点；非回环项忽略并告警，且永不输出 `*`。
+- **Archive 新增 `max_compression_ratio` 逃生舱**：zip 压缩比门（默认 100×）可按调用覆盖（`0` = 不限比值），使合法的高压缩比归档可解压；单条大小与总量两道门保持生效，参数仅 extract 作用域。
+
+### 变更
+- **`read`（文本）输出契约**：状态行恒输出、单行超预算改为指向续读列、`max_chars` 上限 500000——解析旧页脚的脚本需重新适配。
+- **Bash 超时语义**（见破坏性变更）：由"超时即杀"改为"转换为后台命令"，超时提示文案随之移除。
+- **ExecutePython 沙箱收紧**：sandbox 模式下元数据谓词 `os.path.{exists,isfile,isdir,lexists,islink,isjunction}` 与 `pathlib.Path.{exists,is_dir,is_file}` 返回 `False`（此前绕过包装层与沙箱、可探测任意路径）；开启文件系统访问后它们以解释器工作目录为基准，越界返回 `False`，与 `open` 边界一致。`os.environ` 为单次调用覆盖层（Windows 下大小写不敏感），绝不触碰服务器进程；`os.chdir` 受解释器工作目录约束。预存在且未变：文件系统访问模式下 `os.open`/`pathlib.Path.open` 仍未包装（已文档化边界），两种模式下网络访问均不受限。
+- **ExecutePython 库可用性**：`anyio`、`aiofiles`、`loguru`、`dotenv` 仅在开启文件系统访问时可用（sandbox 无法满足其子进程/文件系统需求）；其余 **44 个发行包**两模式均可用（E2E 矩阵为 43 个条目——`bs4`+`soupsieve` 合并计一条）。`humanize` 回落英文（locale 数据不冻结），`pytz` 未纳入。
+- **Office 守门收紧**：见破坏性变更各条；此外 PPTX 上 `image_options` 维持指向 `placement` 的显式报错，`set_cell` 与 `format` 的单元格寻址分别按"原始 cell 序"与"栅格列 + 合并区域解析"两种口径。
+- **`Office` operation 数 22 → 27、顶层参数 43 → 58**（终值以代码实测），描述链（TOOLS / handler / WebUI usage / `script.js` i18n）对全部 20 个工具统一为同一份终态文案。
+- **工具面为 20**，预设随之更新：minimal 7、coding 18、data_analysis 14、system_admin 17、research 9、full_power 20。
+- **Git 引擎说明**：内置引擎进程级导出 `GIT_CONFIG_NOSYSTEM=1`，Bash/Python 子进程会继承（因此它们也看不到系统级 git 配置）。
+- **Windows 7 工具链升版**：YY-Thunks v1.2.1 → **v1.2.2**（纯增量：Cred*/NCrypt*/… 等桩函数）；VC-LTL5 v5.3.1 复核通过（源码快照指纹 + 入库 lib 字节比对 + 官方 `VC-LTL-Binary.7z` 包）；发布件重建并以 `YY.Depends.Analyzer.exe /Target:6.1.7600`（零条目）与 `objdump`（无 `api-ms-win-crt-*` / `VCRUNTIME140*`；子系统版本 6.0）复验。
+
+### 修复
+- **`pdf_insert_text` 写错对象**：此前把页码当对象 ID 传给 `add_page_contents`，文本落到无关对象（通常是 `/Pages` 节点）导致回读不到；现在解析正确的页对象 ID，并以序列化回读自检写入结果。
+- **PDF 字体登记破坏间接资源**：页面 `/Resources`（或其 `/Font`）为间接引用时，整体替换会让该页既有字体/图片失联；改为两阶段（只读探测 → 就地写入）+ 解引用 + 合并，并在页面缺省时物化继承值，任何情况下不再整体替换字典。
+- **PPTX 图表缺陷（X-1/X-2/X-9）**：嵌入工作簿恒为静态参照件（5,346 B 样例数据）、类别族系列公式行范围错位（两点数据写成 `$B$2:$B$4`）、`c:pt idx` 恒为 `0` 且缺 `c:ptCount`——21 类型现在都带真实工作簿、逐列引用、重编号点序号与 `ptCount`。
+- **`set_chart_data` 正确性**：pie/doughnut/bubble 单系列闸（工作簿写出器只写首个系列）、优先读 `c:ptCount@val` 而非数 `c:pt`（接受 OOXML 稀疏缓存）、既有引用与重建工作簿布局的一致性前置校验，以及填充空占位符段落时的 CT_TextParagraph 顺序（`a:pPr → a:r → a:endParaRPr`）。
+- **Poppler 回退路径此前恒失败**：`-r {dpi}` 被当作单个 argv 传入，输出文件匹配又假设四位补零——两者均已修复，并补真跑回归用例（150 dpi 下 417×208）。
+- **Monitor 命令 id 撞车**：`register` 可能在同一毫秒内覆盖既有 id；现在返回实际存储的 id（`-1`/`-2`/… 后缀）。
+- **Read `offset_chars` 续读列硬编码 2000**，且 banner 措辞易被读成 `offset_chars` 与 `column_offset` 可同用；现已改为精确值并绑定所属行。
+- **工作簿字节相等断言受挂钟影响而 flaky**（`rust_xlsxwriter` 把 `utc_now()` 写入 `docProps/core.xml`）；测试改为掩掉时间戳但仍拒绝真实差异。
+- **Python CA 物化信任既有文件**：缓存的 CA 包现在会读回并校验哈希（不符即告警、删除、重写）；`os.environ.update`/`|=`/kwargs 也统一走大小写不敏感归一化。
+- **PDF 创建不再依赖 LibreOffice**：外部转换器路径（及其安装提示）已删除；缺 CJK 字体或缺字时响亮报错并给出可执行指引，而不是产出损坏文档。
+- **实机全量测试修复批（2026-09-13）——Office XLSX / PDF**：`pdf_insert_image` 现在接受整数/实数/间接 `/MediaBox`（此前 `as_f32` 只认 Real，导致所有普通 PDF 插入图片都失败于 `object has wrong type; expected type Real but found type Integer`）；`pdf_move_page` 的参数门不再互斥（`page_index` + `to_index` 单页、`page_indices` + `to_index` 整块，非法组合给可读错误）；`pdf_merge` 改为「`path` 为基准文档、`merge_paths` 依序追加其后」（此前会静默丢弃 `path` 自身全部页），缺基准文件时响亮报错；`pdf_delete_page` 拒绝删除最后一页（不再产出 0 页 PDF）；`pdf_replace_text` 在页面字体无法编码替换文本时用补充字体改写（拉丁走 base-14 Helvetica、非拉丁嵌入系统 CJK 子集），两者都不可行才中止且文件零改动；`read_mode=text` 的 `page_index` 生效（只读该页，越界报错）；xlsx 面不再谎称支持 `format`/`insert` 等（错误点名 xlsx 支持面并指向 `set_cell`）；xlsx 创建的同名工作表在写盘前校验、写入改为临时文件 + 原子改名（被拒的创建零残留、路径可复用）；xlsx 创建同时给 `sheets` 与 `csv` 改为显式报错；read 类非文件路径错误归一为结构化 `success:false`。
+- **实机全量测试修复批（2026-09-13）——Office DOCX / PPTX**：DOCX `insert location="replace"` 真正替换锚点元素（此前载荷被丢弃、内容落到文末且仍报 `success:true`），锚点不存在时报错且文件零改动；`replace` 的 `find_text` 路径不再丢弃 markdown/blocks 载荷；`delete` 的 `element_type=paragraph|heading|image|any` 现在真删顶层元素（此前只清空文本），`heading` 误命中非标题段时响亮报错；`add_slide` 的 `title`/`content` 生效并写入布局占位符（此前静默丢弃），与 `source_slide_index` 同给报错；**行为变更**：PPTX `delete` 传 `element_type`/`table_index` 时只删该形状，**不再删掉整页**（删页请用 `delete_slide`）；markdown 的 `![alt](path)` 真正嵌入图片部件（此前替换成字面 `[Image: …]` 文本且无告警），失败图片按警告上报；含域代码（`{page}` 页脚、`toc`）的文档不再自锁（写入路径归一化 `<w:instrText>`，此前该文档之后任何编辑都被拒绝）；生成包不再写孤儿 `comments.xml` 与空 `word/media/` 目录项；**行为变更**：`replace_text` 的 `occurrence` 生效——缺省 `1` = 只替换首个匹配，`0` = 全部（此前无论取值都替换全部）；`format document` 的 `orientation=landscape` 真正交换页面轴（此前只写 `w:orient` 标记）；DOCX `read_mode=text` 按 `w:numFmt` 区分无序/有序列表（此前无序列表全部渲染成 `1.`）、并从 `document.xml.rels` 还原超链接 URL；markdown 建表补 `w:tblGrid` 列定义（此前 `python-docx` 把 3 列表读成 3×0）；markdown 的 `[text](url)` 写出真实 `w:hyperlink` 与外链关系，`>` 引用与 `blocks.quote` 统一为 `Quote` 样式；**行为变更**：`read_mode=info` 的 DOCX `words` 改为按文本内容统计（`docProps/app.xml` 属可选部件、生成器不写 `Words`，此前恒为 `null`；`pages` 仍为 `null`）；PPTX `stats.images` 只数 `ppt/media/` 条目（此前把 `ppt/slides/_rels/*` 也算作图片，单图 deck 报 11）；outline 对图片段与分页符段标注 `(image)`/`(page break)`（此前一律 `(empty)`）；PPTX 单元格格式给 `header_fill` 显式报错而非静默忽略；`read`/`info` 的文件不存在改走结构化 `success:false`。
+- **访问面复核**：`Office` 的 `template_path`/`image_path`/`merge_paths`/`image_options` 文件目标、PDF `font_file` 与 markdown 图片目标均限制在工作目录内并设尺寸门（字体 64 MiB、图片 8 MiB、PDF ZIP 内容 500 MB）。- **环境变量不再被自动回写的 `null` 配置键遮蔽**：合并 CLI/文件/环境变量时，序列化为 `null` 的配置键现在视为**未设置**，`MCP_ALLOWED_ORIGINS` 等可选设置的环境变量在存储值仍为 `null` 期间正常生效。
+- **实机全量测试修复批（2026-09-13）——Glob**：singular `pattern` 与 `exclude_patterns` 同时给出时不再丢弃 include 过滤（此前只要 exclude 非空，include 条件整体失效）；`use_regex=true` 对 singular 写法同样生效；`sort_by=size`/`modified` 的升降序与 `sort_order` 对齐；tree 模式 `[Summary]` 每个匹配条目只计一次（且不把被查询的根目录计入）；`modified_after`/`modified_before` 接受 `YYYY-MM-DD HH:MM:SS`，无法解析时明确报错而不再静默忽略过滤；前导 `**/` 视为 no-op（`**/*.txt` ≡ `*.txt`）。
+- **实机全量测试修复批（2026-09-13）——Grep**：`multiline=true` 真正支持跨行匹配（整文匹配，命中记在起始行）；被 `max_file_size` 跳过的文件在 footer 中可见；`output_mode=brief` 输出描述承诺的行号；分页改为「多看一条」前瞻，末页不再提示并不存在的下一页（`Found at least N … showing M`；遍历完成时 `total` 为精确值）。
+- **实机全量测试修复批（2026-09-13）——Read**：无 BOM UTF-16 启发式扩展到 **ASCII 为主、混排 CJK** 的样本（主导奇偶侧至少占半数码元、少数侧不超过其 ¼；纯 CJK 与 CJK 主序文件达不到该门槛，仍落在 UTF-8 桶、继续按 UTF-8 拒读并给 iconv 指引），同时保留二进制负例门；行内孤立 CR 显示为 `\r` 转义，不再泄漏裸 0x0D；`paths` 批量模式不再要求 `path`；编码错误文案删除无效的 `use mode="text"` 建议。
+- **实机全量测试修复批（2026-09-13）——Diff**：`ignore_whitespace` 归一化全部空白（行首/行尾/行内）；summary 计数改为互斥口径（Added/Removed 只计纯增/纯删，Modified 计成对修改，三者和 == Total changes）。
+- **实机全量测试修复批（2026-09-13）——Archive / 网络工具**：`Archive extract` 的 zip bomb 三门改为**预检前置**，被拒归档在目标目录零残留；单流归档 `list` 与 `extract` 产物命名统一（均去压缩后缀）；WebFetch `extract_mode=markdown` 保留 `<a href>` 链接目标（闭合标签名此前解析为空导致 `](url)` 丢失）；`WebSearch.num_results` 由 schema 固定 1–20，越界显式报错而非静默钳制。
+- **实机全量测试修复（2026-09-13）——Bash / Monitor / SystemInfo / ExecutePython**：危险命令黑名单由 20 扩到 **22** 条（新增 PowerShell `Remove-Item` 带 `-Recurse`/`-Force` 组合、`Format-Volume`/`Clear-Disk`/`Initialize-Disk`/`diskpart`），保持「可配置 + 两步确认」语义且不误伤 `Get-ChildItem -Recurse` / `Remove-Item file.txt`；非法 `shell` 名不再静默回退默认 shell（显式报错并列出本平台合法取值）；缺装 shell 的 spawn 错误点名可执行文件与 PATH 提示；`async_mode` 的 `timeout` 明确为**看门狗**（杀进程树但保留超时前输出，终态 `timed out (killed by the timeout watchdog)`，超时原因进入 Monitor 历史）；Monitor `stream` 对已结束命令**立即**返回终态与缓冲输出；`SystemInfo` 未知 `sections` 名显式报错（core 块恒返回已文档化）；`ExecutePython` 的 `requests` 开箱可用（解释器自有 CA 物化路径获得**只读**资产豁免，写仍限工作目录）。
+
+- **实机全量测试修复批（2026-09-14）——Office DOCX/PPTX + PDF**：全部 DOCX 产物都带一条悬空内部关系（`rId5 → commentsExtended.xml` 逃过了 D07 的部件剥离），包因此不是自洽 OPC，**没有任何**产物能被 python-docx 打开；写出口现在剔除「目标部件不存在」的全部关系（部件 ⇔ 关系 ⇔ `[Content_Types].xml` 保持一致），并以**产出的包**（而非打包前的批注登记表）判断文档是否真带批注，使批注部件「有则保留、无则清除」；**行为变更**：`create`/`add_slide` 传入所选布局渲染不了的 `title`/`content`（`blank` 两者都不渲染，`titleOnly`/`sectionHeader`/`centeredTitle` 不渲染要点）现在**响亮报错并点名布局**且零写入，不再 `success:true` 静默丢弃；PPTX `shape_index` 描述不再声称可替代 `replace` 的 `find_text`（它只收窄搜索范围，`replace` 仍需 `find_text`；重写整形状文本用 `replace_text`）；原子写失败的错误点名目标路径与可能原因（"文件可能正被其它程序打开或只读"），不再是裸 `拒绝访问。 (os error 5)`；`Office` read 面的全部参数守卫（`file_type`/`read_mode`、各 read_mode 的锚点参数、PDF 编辑专用参数）统一走结构化 `success:false` 载荷，不再返回按 `isError` 判定的裸文本。
+- **实机全量测试修复批（2026-09-14）——`pdf_replace_text` 补充字体**：页面**任一** run 使用补充字体时，回退路径都会以「the supplementary font is already the font of the matched run」整体中止（即使该 run 不含命中串）；该守卫现在只对**命中**的 run 生效。
+
 ## [0.5.0] - 2026-09-10
 
 ### 破坏性变更

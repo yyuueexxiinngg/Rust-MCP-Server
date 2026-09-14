@@ -3,7 +3,7 @@
 
 use rmcp::model::CallToolResult;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 use super::atomic_write::AtomicWriteFile;
@@ -179,6 +179,77 @@ fn decode_entry_name<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
     }
 }
 
+/// 条目名归一化：反斜杠转正斜杠，去掉前导 `/`。
+fn normalize_entry_name(decoded: &str) -> String {
+    decoded.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+/// 解压前置校验（ARCNET-01）：在写入任何文件之前全量预检条目头。
+///
+/// 任一门拒绝时目标目录保持零残留；主循环保留同样的检查作为纵深防御
+/// （损坏归档的数据级校验仍可能在写入途中失败）。
+fn preflight_entries<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    opts: &ExtractOptions,
+) -> Result<(), String> {
+    let guard = &opts.guard;
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..archive.len() {
+        // by_index_raw 只读条目元数据（对加密条目同样可用）。
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|e| format!("Failed to read archive entry {}: {}", i, e))?;
+        let decoded_name = decode_entry_name(&entry);
+        let name = normalize_entry_name(&decoded_name);
+        if name.starts_with('\\') || name.contains(':') {
+            return Err(
+                "Invalid path in archive: contains absolute Windows path or drive letter"
+                    .to_string(),
+            );
+        }
+        if name.split('/').any(|part| part == "..") {
+            return Err(
+                "Invalid path in archive: contains parent directory references".to_string(),
+            );
+        }
+        if !opts.matches_include(&name) {
+            continue;
+        }
+
+        let entry_size = entry.size();
+        let compressed_size = entry.compressed_size();
+        if entry_size > guard.max_entry {
+            return Err(format!(
+                "Entry '{}' exceeds maximum uncompressed size ({} > max {}). Possible ZIP bomb.",
+                name, entry_size, guard.max_entry
+            ));
+        }
+        if compressed_size == 0 {
+            if entry_size > 0 {
+                return Err(format!(
+                    "Entry '{}' has zero compressed size but non-zero uncompressed size. Possible ZIP bomb.",
+                    name
+                ));
+            }
+        } else if guard.max_ratio > 0 && entry_size / compressed_size > guard.max_ratio {
+            return Err(format!(
+                "Entry '{}' has suspicious compression ratio ({} > max {}). Possible ZIP bomb.",
+                name,
+                entry_size / compressed_size,
+                guard.max_ratio
+            ));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(entry_size);
+        if total_uncompressed > guard.max_total {
+            return Err(format!(
+                "Total uncompressed size exceeds maximum ({} > max {}). Possible ZIP bomb.",
+                total_uncompressed, guard.max_total
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn extract(
     archive_path: &Path,
     dest: &Path,
@@ -216,6 +287,9 @@ pub(super) fn extract(
         }
     }
 
+    // ARCNET-01: all header-level gates run before the first byte is written.
+    preflight_entries(&mut archive, opts)?;
+
     let mut total_uncompressed: u64 = 0;
     let mut extracted = Vec::new();
     let mut skipped_existing = 0usize;
@@ -235,8 +309,8 @@ pub(super) fn extract(
                 .map_err(|e| format!("Failed to read archive entry {}: {}", i, e))?,
         };
         let decoded_name = decode_entry_name(&entry);
-        let name = decoded_name.replace('\\', "/");
-        let name = name.trim_start_matches('/');
+        let name = normalize_entry_name(&decoded_name);
+        let name = name.as_str();
         if name.starts_with('\\') || name.contains(':') {
             return Err(
                 "Invalid path in archive: contains absolute Windows path or drive letter"
@@ -252,7 +326,8 @@ pub(super) fn extract(
             continue;
         }
 
-        // ZIP bomb checks
+        // ZIP bomb checks (already satisfied by the pre-flight scan; kept as
+        // defence in depth for archives that could change between the passes).
         let entry_size = entry.size();
         let compressed_size = entry.compressed_size();
         if entry_size > guard.max_entry {
@@ -261,17 +336,19 @@ pub(super) fn extract(
                 name, entry_size, guard.max_entry
             ));
         }
-        if let Some(ratio) = entry_size.checked_div(compressed_size) {
-            if ratio > guard.max_ratio {
+        if compressed_size == 0 {
+            if entry_size > 0 {
                 return Err(format!(
-                    "Entry '{}' has suspicious compression ratio ({} > max {}). Possible ZIP bomb.",
-                    name, ratio, guard.max_ratio
+                    "Entry '{}' has zero compressed size but non-zero uncompressed size. Possible ZIP bomb.",
+                    name
                 ));
             }
-        } else if entry_size > 0 {
+        } else if guard.max_ratio > 0 && entry_size / compressed_size > guard.max_ratio {
             return Err(format!(
-                "Entry '{}' has zero compressed size but non-zero uncompressed size. Possible ZIP bomb.",
-                name
+                "Entry '{}' has suspicious compression ratio ({} > max {}). Possible ZIP bomb.",
+                name,
+                entry_size / compressed_size,
+                guard.max_ratio
             ));
         }
         total_uncompressed = total_uncompressed.saturating_add(entry_size);

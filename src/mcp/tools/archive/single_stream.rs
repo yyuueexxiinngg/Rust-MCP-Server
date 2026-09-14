@@ -75,11 +75,10 @@ pub(super) fn list(
         std::fs::metadata(archive_path).map_err(|e| format!("Failed to open archive: {}", e))?;
     let size = count_decoded(format, archive_path, guard)?;
     let entry = StreamMeta {
-        name: archive_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("stream")
-            .to_string(),
+        // ARCNET-05: the single entry is named after the extracted output (the
+        // archive file name with its compression suffix stripped), so `list`
+        // and `extract` agree on the entry name.
+        name: output_name(archive_path),
         size,
         compressed_size: Some(meta.len()),
         last_modified: format_time(meta.modified().ok()),
@@ -236,6 +235,41 @@ mod tests {
         assert_eq!(output_name(Path::new("blob.bz2")), "blob");
         assert_eq!(output_name(Path::new("blob.zst")), "blob");
         assert_eq!(output_name(Path::new("plain")), "plain");
+    }
+
+    /// ARCNET-05: `list` must report the same entry name that `extract` writes
+    /// to disk (the archive name with the compression suffix stripped).
+    #[tokio::test]
+    async fn arcnet05_list_name_matches_extract_output_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let archive = work.join("payload.txt.gz");
+        std::fs::write(work.join("payload.txt"), b"stream payload").unwrap();
+        create(
+            ArchiveFormat::Gz,
+            &[work.join("payload.txt").to_string_lossy().to_string()],
+            &archive,
+            work,
+            6,
+            &CreateOptions::default(),
+        )
+        .unwrap();
+
+        let listed = list(ArchiveFormat::Gz, &archive, &Guard::default()).unwrap();
+        let text = listed.content[0].as_text().unwrap().text.clone();
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed[0]["name"], "payload.txt");
+
+        let dest = work.join("out");
+        extract(
+            ArchiveFormat::Gz,
+            &archive,
+            &dest,
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(dest.join("payload.txt").exists());
+        assert!(!dest.join("payload.txt.gz").exists());
     }
 
     #[test]
