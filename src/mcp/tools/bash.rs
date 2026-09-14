@@ -208,6 +208,11 @@ struct MonitoredCommand {
     child: tokio::process::Child,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
+    /// Bytes already read from the pipe before this lifecycle started (empty for
+    /// a freshly spawned `async_mode` child; non-empty when a sync run was
+    /// converted to the background after its timeout, F5-P2).
+    stdout_pre: Vec<u8>,
+    stderr_pre: Vec<u8>,
     pid: Option<u32>,
     tx: broadcast::Sender<OutputLine>,
     timeout: Option<u64>,
@@ -231,6 +236,8 @@ impl MonitoredCommand {
             child,
             stdout,
             stderr,
+            stdout_pre: Vec::new(),
+            stderr_pre: Vec::new(),
             pid,
             tx,
             timeout,
@@ -252,6 +259,8 @@ fn spawn_monitored_lifecycle(monitored: MonitoredCommand) {
         mut child,
         stdout,
         stderr,
+        stdout_pre,
+        stderr_pre,
         pid,
         tx,
         timeout,
@@ -261,6 +270,11 @@ fn spawn_monitored_lifecycle(monitored: MonitoredCommand) {
     tokio::spawn(async move {
         // Spawn streaming readers: bounded capture (spill-to-disk) plus
         // line-by-line emission for the live channel and history.
+        //
+        // A converted sync run already read a prefix of both pipes into memory;
+        // chaining it in front of the live reader reproduces the original byte
+        // stream exactly (line splitting and the snapshot see no seam), so the
+        // pre-timeout output is neither lost nor duplicated.
         let tx_stdout = tx.clone();
         let tx_stderr = tx.clone();
         let cid_stdout = command_id.clone();
@@ -270,18 +284,34 @@ fn spawn_monitored_lifecycle(monitored: MonitoredCommand) {
             let capture = StreamCapture::new(&cid_stdout, "stdout", capture_enabled);
             match stdout {
                 Some(reader) => {
+                    let reader = tokio::io::AsyncReadExt::chain(&stdout_pre[..], reader);
                     pump_stream(reader, StreamType::Stdout, tx_stdout, cid_stdout, capture).await
                 }
-                None => capture,
+                None => {
+                    if stdout_pre.is_empty() {
+                        capture
+                    } else {
+                        pump_stream(&stdout_pre[..], StreamType::Stdout, tx_stdout, cid_stdout, capture)
+                            .await
+                    }
+                }
             }
         });
         let stderr_task = tokio::spawn(async move {
             let capture = StreamCapture::new(&cid_stderr, "stderr", capture_enabled);
             match stderr {
                 Some(reader) => {
+                    let reader = tokio::io::AsyncReadExt::chain(&stderr_pre[..], reader);
                     pump_stream(reader, StreamType::Stderr, tx_stderr, cid_stderr, capture).await
                 }
-                None => capture,
+                None => {
+                    if stderr_pre.is_empty() {
+                        capture
+                    } else {
+                        pump_stream(&stderr_pre[..], StreamType::Stderr, tx_stderr, cid_stderr, capture)
+                            .await
+                    }
+                }
             }
         });
 
@@ -1081,9 +1111,12 @@ pub async fn execute_command(
         ));
     }
 
-    // Security check 2: check for dangerous commands
+    // Security check 2: check for dangerous commands, aware of the shell this
+    // call actually runs in — a bare cmdlet under `shell="powershell"` is a
+    // complete command even though the text never names the interpreter (H28).
     let config = state.config.read().await;
-    let dangerous_check = config.check_dangerous_command(command);
+    let dangerous_check =
+        config.check_dangerous_command_in_shell(command, &shell_exec, &shell_arg);
     drop(config);
 
     if let Some(dangerous_id) = dangerous_check {
@@ -1369,6 +1402,8 @@ pub async fn execute_command(
                 child: pending.child,
                 stdout: pending.stdout,
                 stderr: pending.stderr,
+                stdout_pre: pending.stdout_pre,
+                stderr_pre: pending.stderr_pre,
                 pid,
                 tx,
                 timeout: None,
@@ -1759,6 +1794,124 @@ mod tests {
         #[cfg(not(windows))]
         let expected_fail = "Exit code: 3\n\nSTDOUT:\nbefore_fail\n";
         assert_eq!(result_text(&result), expected_fail);
+    }
+
+    /// F5-P2 regression: a **sync** command whose output exceeds the
+    /// anonymous-pipe buffer (≈64 KB on Windows) must return normally — with the
+    /// truncated text plus the full-output snapshot — instead of being reported
+    /// as a 30 s timeout and converted to a background command.
+    ///
+    /// The payload file is 199 KB (the report reproduced this with 205 KB and
+    /// 82 KB); the command itself takes well under the 15 s timeout.
+    #[tokio::test]
+    async fn f5p2_sync_command_with_large_output_does_not_fake_a_timeout() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let payload: String = (0..5000)
+            .map(|i| format!("payload-line-{:05} padding padding\n", i))
+            .collect();
+        assert!(payload.len() > 64 * 1024, "fixture must exceed the pipe buffer");
+        std::fs::write(temp_dir.path().join("big.txt"), &payload).expect("payload file");
+
+        #[cfg(windows)]
+        let command = "type big.txt";
+        #[cfg(not(windows))]
+        let command = "cat big.txt";
+
+        let mut params = sync_params(command, 15);
+        params.max_output_chars = Some(1000);
+        let result = run_execute_command_params(&temp_dir, params)
+            .await
+            .expect("a large sync output must still return synchronously");
+        let text = result_text(&result);
+
+        assert!(
+            !text.contains("converted to a background command"),
+            "a finished command must not be reported as a timeout: {}",
+            &text[..text.len().min(400)]
+        );
+        assert!(text.contains("Exit code: 0"), "{}", &text[..text.len().min(400)]);
+        assert!(text.contains("[... Output truncated, total size"), "{}", &text[..text.len().min(400)]);
+        assert!(text.contains("[Full output saved]"), "{}", &text[..text.len().min(400)]);
+
+        // The snapshot must hold the complete untruncated output.
+        let path_line = text
+            .lines()
+            .find(|l| l.starts_with("output_path: "))
+            .expect("output_path line present");
+        let path = std::path::PathBuf::from(path_line.trim_start_matches("output_path: "));
+        let saved = std::fs::read_to_string(&path).expect("snapshot readable");
+        assert!(
+            saved.contains("payload-line-00000") && saved.contains("payload-line-04999"),
+            "snapshot holds the whole output (head and tail)"
+        );
+        assert_eq!(
+            saved.matches("payload-line-").count(),
+            5000,
+            "every payload line appears exactly once"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// F5-P2 plumbing: when a sync run *does* time out and is converted to a
+    /// background command, the bytes already read by the concurrent drain are
+    /// handed to the monitor lifecycle — the snapshot must hold the whole
+    /// pre-timeout output exactly once, with the tail that arrives afterwards.
+    #[tokio::test]
+    async fn f5p2_converted_run_preserves_pre_timeout_output_exactly() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let payload: String = (0..5000)
+            .map(|i| format!("payload-line-{:05} padding padding\n", i))
+            .collect();
+        std::fs::write(temp_dir.path().join("big.txt"), &payload).expect("payload file");
+
+        #[cfg(windows)]
+        let command = "echo HEAD_MARK & type big.txt & ping -n 4 127.0.0.1 > nul & echo TAIL_MARK";
+        #[cfg(not(windows))]
+        let command = "echo HEAD_MARK; cat big.txt; sleep 3; echo TAIL_MARK";
+
+        let result = run_execute_command_params(&temp_dir, sync_params(command, 1))
+            .await
+            .expect("converted run returns a start response");
+        let text = result_text(&result);
+        assert!(
+            text.contains("exceeded the 1s timeout and was converted to a background command"),
+            "got: {}",
+            &text[..text.len().min(400)]
+        );
+        let command_id = async_command_id(&text);
+        assert_eq!(wait_for_async_exit(&command_id).await, 0);
+
+        let wait = monitor(Parameters(MonitorParams {
+            command_id: command_id.clone(),
+            operation: Some("wait".to_string()),
+            timeout: Some(10),
+            signal: None,
+            max_lines: None,
+        }))
+        .await
+        .expect("monitor wait");
+        // The wait response prints only the last buffered lines, so the head is
+        // verified through the snapshot below.
+        assert!(
+            result_text(&wait).contains("Command completed with exit code: 0"),
+            "{}",
+            result_text(&wait)
+        );
+
+        let path = crate::utils::temp::OutputSnapshotStore::path_for_command(&command_id)
+            .expect("converted run produced a snapshot");
+        let saved = std::fs::read_to_string(&path).expect("snapshot readable");
+        assert!(saved.contains("HEAD_MARK"), "head of the pre-timeout output");
+        assert!(
+            saved.contains("TAIL_MARK"),
+            "output produced after the conversion is still captured"
+        );
+        assert_eq!(
+            saved.matches("payload-line-").count(),
+            5000,
+            "pre-timeout bytes are neither lost nor duplicated"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// S1 + S2: a sync timeout no longer kills the process — it is handed to
@@ -2307,6 +2460,72 @@ mod tests {
         // `rm -rf /` must still hit the blacklist two-step confirmation
         // (profile 1) after the injection-pattern chain removal.
         assert_requires_confirmation("rm -rf /", "Security Warning: Dangerous command").await;
+    }
+
+    /// H28 (F5-P1): `shell="powershell"` + a **bare** destructive cmdlet must hit
+    /// the blacklist two-step confirmation instead of executing directly, and the
+    /// confirmed second call (same parameters, same state) must still run it.
+    ///
+    /// The victim directory is a fresh empty temp directory, so the second call
+    /// only ever deletes test-owned data.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn h28_bare_cmdlet_under_powershell_shell_requires_confirmation() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let victim = temp_dir.path().join("danger-dir");
+        std::fs::create_dir(&victim).expect("victim dir");
+        let command = format!(
+            "Remove-Item -Recurse -Force '{}'",
+            victim.to_string_lossy().replace('\\', "/")
+        );
+
+        let make_params = || {
+            let mut params = sync_params(&command, 15);
+            params.shell = Some("powershell".to_string());
+            params
+        };
+
+        let mut config = AppConfig::create_test_config();
+        config.working_dir = temp_dir.path().to_path_buf();
+        let state = ServerState::new(config.clone());
+        let handler = crate::mcp::handler::McpHandler::new(state.clone(), &config);
+        let (server_transport, _client_transport) = tokio::io::duplex(4096);
+        let running = rmcp::service::serve_directly(handler, server_transport, None);
+        let peer = running.peer().clone();
+
+        // First call: intercepted, nothing executed.
+        let first = execute_command(
+            Parameters(make_params()),
+            temp_dir.path(),
+            state.clone(),
+            RequestContext::new(rmcp::model::NumberOrString::Number(1), peer.clone()),
+        )
+        .await
+        .expect_err("a bare destructive cmdlet must not execute without confirmation");
+        assert!(first.contains("Security Warning"), "{first}");
+        assert!(
+            first.contains("PowerShell Remove-Item"),
+            "the profile name must be reported: {first}"
+        );
+        assert!(
+            victim.exists(),
+            "the first call must not delete anything: {first}"
+        );
+
+        // Second call with the same parameters: the pending confirmation matches.
+        let second = execute_command(
+            Parameters(make_params()),
+            temp_dir.path(),
+            state,
+            RequestContext::new(rmcp::model::NumberOrString::Number(2), peer),
+        )
+        .await
+        .expect("the confirmed call executes");
+        assert!(
+            !victim.exists(),
+            "the confirmed call runs the cmdlet: {}",
+            result_text(&second)
+        );
     }
 
     /// fix2 P3-4: the confirmation hint must use the public tool name `Bash`,

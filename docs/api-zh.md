@@ -52,7 +52,7 @@ Authorization: Bearer <token>
     },
     {
       "name": "Archive",
-      "description": "创建、解压、列出或追加归档。格式：zip（deflate/zstd/bzip2/none 压缩 + AES-256 创建/解压）、7z（LZMA2 创建 + AES-256；extract/list；不支持 append）、tar、tar.gz/tgz、tar.zst、tar.xz、tar.bz2，以及单文件 gz/xz/bz2/zst 流。extract 支持 include 筛选与 overwrite=false；list 支持 list_limit；create 支持 exclude 与大小预算；操作超时 600s（timeout_secs，0 = 不限）。7z 头加密为尽力而为：小档案可能保留明文头（无密码可读条目名/大小；内容仍为 AES-256 加密）。不支持：RAR、ISO、CAB、分卷归档、tar 系加密。限制在工作目录内。",
+      "description": "创建、解压、列出或追加归档。格式：zip（deflate/zstd/bzip2/none 压缩 + AES-256 创建/解压）、7z（LZMA2 创建 + AES-256；extract/list；不支持 append）、tar、tar.gz/tgz、tar.zst、tar.xz、tar.bz2，以及单文件 gz/xz/bz2/zst 流（append 适用于 zip 与 tar 家族；单文件流与 7z 不支持）。extract 支持 include 筛选与 overwrite=false；list 支持 list_limit；create 支持 exclude 与大小预算；操作超时 600s（timeout_secs，0 = 不限）。7z 头加密为尽力而为：小档案可能保留明文头（无密码可读条目名/大小；内容仍为 AES-256 加密）。不支持：RAR、ISO、CAB、分卷归档、tar 系加密。限制在工作目录内。",
       "enabled": false,
       "call_count": 0,
       "is_calling": false,
@@ -670,11 +670,11 @@ MCP 服务通过 streamable HTTP（stateless + JSON 响应，无 `Mcp-Session-Id
       },
       {
         "name": "Git",
-        "description": "运行 git 命令（status、diff、log、show、branch、tag、blame、init、add、commit、config、checkout、merge、reset、stash、remote、clone、fetch、pull、push），无论是否安装系统 git：engine=auto（默认）装有系统 git 时走系统 git、否则回落内置 libgit2 引擎；engine=libgit2 / engine=system 强制单一引擎。读操作支持 rev/path 过滤、max_count、format/stat/cached 与 blame 行区间；system 引擎映射同一套结构化参数（rev、cached、format、stat、context_lines、max_chars、all），rev 或路径无法解析一律显式报错。写操作需显式开启（--git-allow-write / MCP_GIT_ALLOW_WRITE / config.json 的 \"git_allow_write\"）且一律走内置引擎：init、add（paths/all）、commit（message、all、author_name/author_email；可续作进行中的 merge，写入双亲）、branch 与 tag 的建删（name/create/delete/force/start_point）、config（get/set 仓库级 user.name 与 user.email；core.autocrlf 可读）、checkout（target、create、start_point、force）、merge（rev；sub_action start|continue|abort；冲突保留 MERGE_HEAD，用 commit 或 merge continue 收尾）、reset（rev、mode soft|mixed|hard）、stash（sub_action list|push|pop|apply|show|drop；冲突的 pop 保留 stash 条目待后续 drop）。网络操作同样需显式开启（--git-allow-network / MCP_GIT_ALLOW_NETWORK / \"git_allow_network\"），且只接受 https 远端或本地路径（fetch/pull/push 的本地端点必须在工作目录内；clone 源可为任意本地路径）：clone（url/dest/branch）、fetch、pull（remote/branch/ff_only）、push（remote/refspecs/force）、remote（list/add）。每个 https URL 先过 SSRF 校验，设置了 git_allowed_hosts 时再按主机白名单；auth{username,password} 凭据绝不回显。读路径不受限；写路径必须在工作目录内。",
+        "description": "运行 git 命令（status、diff、log、show、branch、tag、blame、init、add、commit、config、checkout、merge、reset、stash、remote、clone、fetch、pull、push），无论是否安装系统 git：engine=auto（默认）装有系统 git 时走系统 git、否则回落内置 libgit2 引擎；engine=libgit2 / engine=system 强制单一引擎。读操作支持 rev/path 过滤、max_count、format/stat/cached 与 blame 行区间；system 引擎映射同一套结构化参数（rev、cached、format、stat、context_lines、max_chars、all），rev 或路径无法解析一律显式报错。写操作需显式开启（--git-allow-write / MCP_GIT_ALLOW_WRITE / config.json 的 \"git_allow_write\"）且一律走内置引擎：init、add（paths/all）、commit（message、all、author_name/author_email；可续作进行中的 merge，写入双亲）、branch 与 tag 的建删（name/create/delete/force/start_point）、config（get/set 仓库级 user.name 与 user.email；core.autocrlf 可读）、checkout（target、create、start_point、force）、merge（rev；sub_action start|continue|abort；冲突保留 MERGE_HEAD，用 commit 或 merge continue 收尾）、reset（rev、mode soft|mixed|hard）、stash（sub_action list|push|pop|apply|show|drop；冲突的 pop 保留 stash 条目待后续 drop）。网络操作同样需显式开启（--git-allow-network / MCP_GIT_ALLOW_NETWORK / \"git_allow_network\"），且只接受 https 远端或本地路径（fetch/pull/push 的本地端点必须在工作目录内；clone 源可为任意本地路径）：clone（url/dest/branch）、fetch、pull（remote/branch/ff_only）、push（remote/refspecs/force）、remote（add；list 属读操作，放行）。每个 https URL 先过 SSRF 校验，设置了 git_allowed_hosts 时再按主机白名单；auth{username,password} 凭据绝不回显。读路径不受限；写路径必须在工作目录内。",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "action": {"type": "string", "description": "status、diff、log、show、branch、tag、blame（读）| init、add、commit、config、checkout、merge、reset、stash（写）| remote、clone、fetch、pull、push（网络）"},
+            "action": {"type": "string", "description": "status、diff、log、show、branch、tag、blame（读；remote 列出亦属读）| init、add、commit、config、checkout、merge、reset、stash（写）| remote add、clone、fetch、pull、push（网络）"},
             "engine": {"type": "string", "description": "读操作引擎：auto（默认）、libgit2 或 system；写与网络操作一律走内置 libgit2 引擎"},
             "repo_path": {"type": "string", "description": "仓库路径（默认：工作目录）"},
             "path": {"type": "string", "description": "路径过滤（diff/log/show）"},

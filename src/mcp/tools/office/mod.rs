@@ -77,7 +77,7 @@ pub struct OfficeParams {
 
     // ---- read family ----
     #[schemars(
-        description = "Read mode: text (default, extract text) | outline (docx/pptx only: structure listing with paragraph/table/shape indices, layout and notes) | images (docx/pptx/pdf only) | with_images (docx only) | comments (docx only: comment entries with author/date/anchor paragraph) | info (docx/pptx/xlsx/ipynb: document properties + stats; pdf: PDF document metadata) | layouts (pptx only: master/layout/placeholder inventory) | paragraph (docx only: the paragraph at paragraph_index, with style/heading facts; find_text is not used by this mode and fails loudly) | search (docx/pptx: find_text + occurrence with match_case/whole_word, reporting position and context)."
+        description = "Read mode: text (default, extract text) | outline (docx/pptx only: structure listing with paragraph/table/shape indices, layout and notes) | images (docx/pptx/pdf only; a PDF renders **every** page — there is no single-page image mode, `page_index` is rejected here) | with_images (docx only) | comments (docx only: comment entries with author/date/anchor paragraph) | info (docx/pptx/xlsx/ipynb: document properties + stats; pdf: PDF document metadata) | layouts (pptx only: master/layout/placeholder inventory) | paragraph (docx only: the paragraph at paragraph_index, with style/heading facts; find_text is not used by this mode and fails loudly) | search (docx/pptx: find_text + occurrence with match_case/whole_word, reporting position and context)."
     )]
     pub read_mode: Option<String>,
     #[schemars(description = "XLS/XLSX: specific sheet name to read.")]
@@ -163,7 +163,7 @@ pub struct OfficeParams {
     )]
     pub shape_index: Option<usize>,
     #[schemars(
-        description = "PDF: page index (0-based). read_mode=text reads just that page; pdf_rotate_page targets it, pdf_insert_page inserts at it (0..=page count) and pdf_delete_page deletes it."
+        description = "PDF: page index (0-based). read_mode=text reads just that page (an out-of-range value fails loudly); read_mode=images does not accept it — that mode renders every page; pdf_rotate_page targets it, pdf_insert_page inserts at it (0..=page count) and pdf_delete_page deletes it."
     )]    pub page_index: Option<usize>,
     #[schemars(description = "Table index (0-based) for set_cell/delete/format cell addressing.")]
     pub table_index: Option<usize>,
@@ -490,9 +490,13 @@ pub struct DocProperties {
     pub subject: Option<String>,
     #[schemars(description = "Keywords, comma separated (cp:keywords).")]
     pub keywords: Option<String>,
-    #[schemars(description = "Comments (dc:description).")]
+    #[schemars(
+        description = "Comments (dc:description). docx/pptx only: the PDF Info dictionary has no comments field (a PDF call passing it is rejected)."
+    )]
     pub comments: Option<String>,
-    #[schemars(description = "Category (docProps/app.xml extended properties).")]
+    #[schemars(
+        description = "Category (docProps/app.xml extended properties). docx/pptx only: the PDF Info dictionary has no category field (a PDF call passing it is rejected)."
+    )]
     pub category: Option<String>,
     #[schemars(description = "PDF only: Info dictionary /Creator (docx/pptx reject this field).")]
     pub creator: Option<String>,

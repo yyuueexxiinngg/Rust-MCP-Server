@@ -651,10 +651,14 @@ fn create_docx_from_markdown(
 ) -> Result<Vec<String>, String> {
     use docx_rs::*;
 
-    let (children, warnings) =
-        docx_content::markdown_to_children_with_images(markdown, working_dir)?;
     let mut docx = Docx::new();
     docx_content::ensure_docx_styles(&mut docx, &[]);
+    let (children, warnings) = {
+        // F3-02: markdown lists become real `w:numPr` lists; the sink registers
+        // their definitions on the document being built.
+        let mut numbering = docx_content::markdown_list_numbering(&mut docx);
+        docx_content::markdown_to_children_with_images(markdown, working_dir, &mut numbering)?
+    };
     for child in children {
         match child {
             DocumentChild::Paragraph(p) => {
@@ -1953,6 +1957,116 @@ mod tests {
         assert!(!markdown.contains("1. BulletA"), "{markdown}");
         assert!(markdown.contains("1. OrderedA"), "{markdown}");
         assert!(markdown.contains("2. OrderedB"), "{markdown}");
+    }
+
+    /// F3-02: markdown lists become real Word lists (`w:numPr` + `w:ilvl`)
+    /// instead of the literal `• `/`1. ` text this path used to write, and the
+    /// nesting depth survives (the parser used to measure the indent of the
+    /// *trimmed* line, so every level ended up at `left=720`).
+    #[tokio::test]
+    async fn test_f3_02_markdown_lists_use_real_numbering_and_nesting() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("md_lists.docx");
+        let mut p = params("create", Some("docx"), &file_path);
+        p.markdown = Some(
+            concat!(
+                "# Markdown Lists\n\n",
+                "- 一级无序 L1BulletA\n",
+                "  - 二级无序 L2BulletA\n",
+                "    - 三级无序 L3BulletA\n",
+                "- 一级无序 L1BulletB\n\n",
+                "1. 一级有序 L1OrderedA\n",
+                "   1. 二级有序 L2OrderedA\n",
+                "   1. 二级有序 L2OrderedB\n",
+                "2. 一级有序 L1OrderedB\n",
+            )
+            .to_string(),
+        );
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let numbering = read_zip_entry(&file_path, "word/numbering.xml");
+        assert!(
+            numbering.contains(r#"<w:numFmt w:val="bullet" />"#),
+            "{numbering}"
+        );
+        assert!(
+            numbering.contains(r#"<w:numFmt w:val="decimal" />"#),
+            "{numbering}"
+        );
+
+        let document = read_zip_entry(&file_path, "word/document.xml");
+        // The shared bullet instance (100) and the ordered list's own instance
+        // (102 over the decimal abstract definition 101) — the same ids the
+        // blocks face allocates.
+        assert!(
+            document.contains(r#"<w:numId w:val="100" />"#),
+            "{document}"
+        );
+        assert!(
+            document.contains(r#"<w:numId w:val="102" />"#),
+            "{document}"
+        );
+        // Three nesting levels reach `w:ilvl` 0..2.
+        for level in 0..=2 {
+            assert!(
+                document.contains(&format!(r#"<w:ilvl w:val="{level}" />"#)),
+                "{document}"
+            );
+        }
+        // No literal marker text survives in the runs.
+        assert!(!document.contains('\u{2022}'), "{document}");
+        assert!(!document.contains("1. 一级有序"), "{document}");
+
+        let data = std::fs::read(&file_path).unwrap();
+        let markdown =
+            crate::utils::office_extract::extract_docx_markdown(&data).expect("read back");
+        assert!(markdown.contains("- 一级无序 L1BulletA"), "{markdown}");
+        assert!(markdown.contains("\n    - 二级无序 L2BulletA"), "{markdown}");
+        assert!(
+            markdown.contains("\n        - 三级无序 L3BulletA"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("1. 一级有序 L1OrderedA"), "{markdown}");
+        assert!(markdown.contains("\n    1. 二级有序 L2OrderedA"), "{markdown}");
+        assert!(markdown.contains("2. 一级有序 L1OrderedB"), "{markdown}");
+    }
+
+    /// F3-02/P2-3: consecutive ordered lists keep separate counters — the
+    /// second list restarts at 1 instead of continuing the first.
+    #[tokio::test]
+    async fn test_f3_02_markdown_ordered_lists_restart_at_one() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("md_ordered_twice.docx");
+        let mut p = params("create", Some("docx"), &file_path);
+        p.markdown = Some("1. first one\n2. second one\n\n1. fresh list\n".to_string());
+        let v = run_create(p, temp_dir.path()).await;
+        assert_eq!(v["success"], true, "{v}");
+
+        let numbering = read_zip_entry(&file_path, "word/numbering.xml");
+        assert!(
+            numbering.contains(r#"<w:numFmt w:val="decimal" />"#),
+            "{numbering}"
+        );
+
+        // Each list owns a `w:num` instance: the second list's paragraphs carry
+        // a different `numId` than the first list's.
+        let document = read_zip_entry(&file_path, "word/document.xml");
+        let num_ids: Vec<&str> = document
+            .split(r#"<w:numId w:val=""#)
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(num_ids.len(), 3, "{document}");
+        assert_ne!(num_ids[0], num_ids[2], "{document}");
+
+        let data = std::fs::read(&file_path).unwrap();
+        let markdown =
+            crate::utils::office_extract::extract_docx_markdown(&data).expect("read back");
+        assert!(markdown.contains("1. first one"), "{markdown}");
+        assert!(markdown.contains("2. second one"), "{markdown}");
+        assert!(markdown.contains("1. fresh list"), "{markdown}");
+        assert!(!markdown.contains("3. fresh list"), "{markdown}");
     }
 
     #[tokio::test]

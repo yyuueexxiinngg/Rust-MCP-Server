@@ -1401,8 +1401,16 @@ pub fn extract_pptx_text(data: &[u8]) -> Result<String, String> {
     result
 }
 
+/// Renders a workbook as markdown tables, one section per sheet (the XLSX
+/// `read_mode=text` face).
+///
+/// D1: a cell's `|` is escaped and its newlines become `<br>` (see
+/// [`cell_to_markdown`]), and every table carries the GFM delimiter row — an
+/// unescaped `|` gave the reader more columns than the sheet has, a newline
+/// split the row, and the missing delimiter row meant strict readers did not
+/// see a table at all.
 pub fn extract_xlsx_text(data: &[u8], sheet_name: Option<&str>) -> Result<String, String> {
-    use calamine::{open_workbook_auto_from_rs, Data, Reader};
+    use calamine::{open_workbook_auto_from_rs, Reader};
     use std::fmt::Write;
 
     let cursor = Cursor::new(data);
@@ -1434,29 +1442,57 @@ pub fn extract_xlsx_text(data: &[u8], sheet_name: Option<&str>) -> Result<String
         text.push_str(&format!("## {}\n\n", name));
 
         let rows_data = range.rows();
+        // D1: the delimiter row GFM requires right after the header. Without it
+        // the block is not a table for a strict reader, and the row count the
+        // reader sees disagreed with the sheet.
+        let mut header_written = false;
         for row in rows_data {
-            let cells: Vec<String> = row
-                .iter()
-                .map(|cell| match cell {
-                    Data::Empty => String::new(),
-                    Data::String(s) => s.clone(),
-                    Data::Float(f) => f.to_string(),
-                    Data::Int(i) => i.to_string(),
-                    Data::Bool(b) => b.to_string(),
-                    Data::Error(e) => e.to_string(),
-                    Data::DateTime(dt) => dt.to_string(),
-                    Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
-                })
-                .collect();
+            let cells: Vec<String> = row.iter().map(cell_to_markdown).collect();
 
             if cells.iter().any(|c| !c.is_empty()) {
                 writeln!(text, "| {} |", cells.join(" | ")).ok();
+                if !header_written {
+                    let delimiter = vec!["---"; cells.len()].join(" | ");
+                    writeln!(text, "| {delimiter} |").ok();
+                    header_written = true;
+                }
             }
         }
         text.push('\n');
     }
 
     Ok(text.trim().to_string())
+}
+
+/// One markdown table cell of the XLSX text rendering: the cell's value with
+/// the escaping a GFM table needs (D1) — `|` becomes `\|` and a newline inside
+/// the cell becomes `<br>`, so neither breaks the row.
+fn cell_to_markdown(cell: &calamine::Data) -> String {
+    use calamine::Data;
+
+    let value = match cell {
+        Data::Empty => String::new(),
+        Data::String(s) => s.clone(),
+        Data::Float(f) => f.to_string(),
+        Data::Int(i) => i.to_string(),
+        Data::Bool(b) => b.to_string(),
+        Data::Error(e) => e.to_string(),
+        Data::DateTime(dt) => dt.to_string(),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
+    };
+    if !value.contains(['|', '\n', '\r']) {
+        return value;
+    }
+    let mut escaped = String::with_capacity(value.len() + 4);
+    for ch in value.chars() {
+        match ch {
+            '|' => escaped.push_str("\\|"),
+            '\n' => escaped.push_str("<br>"),
+            '\r' => {}
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 // ============================================================================
@@ -2748,5 +2784,51 @@ mod tests {
     fn test_extract_office_properties_rejects_non_package() {
         let err = extract_office_properties(b"not an OOXML package").unwrap_err();
         assert!(err.contains("Office package read error"), "{err}");
+    }
+
+    /// F4-D1: the XLSX text face escapes `|` and newlines inside a cell and
+    /// writes the GFM delimiter row, so a cell holding `has|pipe` no longer
+    /// shifts the columns and a multi-line cell no longer splits its row.
+    #[test]
+    fn test_f4_d1_xlsx_text_escapes_pipes_and_writes_the_delimiter_row() {
+        let mut workbook = rust_xlsxwriter::Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.set_name("Tricky").expect("sheet name");
+        for (row, values) in [
+            ["Col1", "Col2", "Col3"],
+            ["plain", "has|pipe", "end"],
+            ["multi\nline", "ok", "x"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (column, value) in values.iter().enumerate() {
+                sheet
+                    .write(row as u32, column as u16, *value)
+                    .expect("write cell");
+            }
+        }
+        let data = workbook.save_to_buffer().expect("workbook bytes");
+
+        let text = extract_xlsx_text(&data, None).expect("xlsx text");
+        assert!(text.contains("## Tricky"), "{text}");
+        assert!(text.contains("| Col1 | Col2 | Col3 |"), "{text}");
+        assert!(text.contains("| --- | --- | --- |"), "{text}");
+        assert!(text.contains(r"| plain | has\|pipe | end |"), "{text}");
+        assert!(text.contains("| multi<br>line | ok | x |"), "{text}");
+
+        // Every table line is a three-column row: the escaped pipe is part of
+        // its cell, not a column separator.
+        let columns = |line: &str| {
+            line.trim_matches(['|', ' '])
+                .split(" | ")
+                .filter(|cell| !cell.is_empty())
+                .count()
+        };
+        let table_lines: Vec<&str> = text.lines().filter(|line| line.starts_with("| ")).collect();
+        assert_eq!(table_lines.len(), 4, "{text}");
+        for line in table_lines {
+            assert_eq!(columns(line), 3, "{line}");
+        }
     }
 }

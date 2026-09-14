@@ -11,11 +11,13 @@
 //! reference — docx-rs does not write `word/theme/*` back (R-22), so theme
 //! references would silently break.
 //!
-//! List blocks use real numbering (`w:numPr` + `w:abstractNum`/`w:num`), not
-//! the character-prefix approach of the markdown converter (D-3).
+//! List blocks use real numbering (`w:numPr` + `w:abstractNum`/`w:num`); the
+//! markdown converter shares those definitions through
+//! [`markdown_list_numbering`] (F3-02 — it used to write literal `• ` text).
 
 use crate::tool_err;
 use crate::utils::file_utils::ensure_path_within_working_dir;
+use crate::utils::markdown_to_docx::MarkdownListKind;
 use docx_rs::*;
 use rmcp::schemars::JsonSchema;
 use serde::Deserialize;
@@ -302,16 +304,31 @@ pub(crate) const BASE_STYLE_IDS: &[&str] = &[
     "Hyperlink",
 ];
 
-/// `numId`s of the list definitions: one shared bullet id and one independent
-/// ordered-list instance per ordered list **with items** (P2-3 — a shared
-/// ordered id would make consecutive ordered lists continue their counters
-/// instead of restarting at 1).
+/// The `numId`s of the list definitions: one shared bullet id and one
+/// independent ordered-list instance per ordered list **with items** (P2-3 — a
+/// shared ordered id would make consecutive ordered lists continue their
+/// counters instead of restarting at 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ListNumberingIds {
     /// `numId` of the shared bullet definition.
     pub bullet: usize,
     /// `numId` per ordered list block with items, in block order.
     pub ordered: Vec<usize>,
+}
+
+/// The list-definition sink of the markdown face (F3-02): the definitions are
+/// registered on `docx` as the converter asks for them — one reusable bullet
+/// definition and one fresh `w:num` instance per ordered list — so a markdown
+/// list is a real Word list whose counters restart per list.
+///
+/// The returned closure borrows the document; drop it before adding children.
+pub(crate) fn markdown_list_numbering(
+    docx: &mut Docx,
+) -> impl FnMut(MarkdownListKind) -> usize + '_ {
+    move |kind| match kind {
+        MarkdownListKind::Bullet => ensure_numbering(docx, "bullet"),
+        MarkdownListKind::Ordered => ensure_ordered_instance(docx),
+    }
 }
 
 // ============================================================================
@@ -1562,8 +1579,9 @@ pub(crate) fn table_row_mut(table: &mut Table, index: usize) -> Result<&mut Tabl
 /// alone left every produced package with a dangling internal relationship that
 /// strict OPC readers reject (python-docx could not open a single file).
 ///
-/// The produced package is then asked to re-emit the `xml:space="preserve"` of
-/// its field codes (D5, [`preserve_instr_text_space`]).
+/// The produced package is then asked to mark its default styles (F3-01,
+/// [`ensure_default_styles`]) and to re-emit the `xml:space="preserve"` of its
+/// field codes (D5, [`preserve_instr_text_space`]).
 pub(crate) fn pack_docx_bytes(docx: docx_rs::Docx) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     docx.build()
@@ -1583,7 +1601,8 @@ pub(crate) fn pack_docx_bytes(docx: docx_rs::Docx) -> Result<Vec<u8>, String> {
             &["word/media/"],
         )?
     };
-    preserve_instr_text_space(&stripped)
+    let styled = ensure_default_styles(&stripped)?;
+    preserve_instr_text_space(&styled)
 }
 
 /// True when a packaged `word/comments.xml` carries at least one `<w:comment>`
@@ -1640,6 +1659,14 @@ fn preserve_instr_text_space(data: &[u8]) -> Result<Vec<u8>, String> {
     if patched.is_empty() {
         return Ok(data.to_vec());
     }
+    replace_zip_entries(data, &patched)
+}
+
+/// Repacks a ZIP package with the named entries replaced (every other entry is
+/// copied byte for byte, entry order and directory entries are preserved).
+fn replace_zip_entries(data: &[u8], replacements: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data.to_vec()))
+        .map_err(|e| tool_err!("open DOCX package", e))?;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options: zip::write::FileOptions<'_, ()> =
         zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -1651,7 +1678,7 @@ fn preserve_instr_text_space(data: &[u8]) -> Result<Vec<u8>, String> {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut entry, &mut bytes)
             .map_err(|e| tool_err!(format!("read DOCX part '{}'", name), e))?;
-        if let Some((_, replacement)) = patched.iter().find(|(part, _)| part == &name) {
+        if let Some((_, replacement)) = replacements.iter().find(|(part, _)| part == &name) {
             bytes = replacement.clone();
         }
         writer
@@ -1664,6 +1691,179 @@ fn preserve_instr_text_space(data: &[u8]) -> Result<Vec<u8>, String> {
         .finish()
         .map_err(|e| tool_err!("finish DOCX package", e))?;
     Ok(cursor.into_inner())
+}
+
+/// Marks the default style of every family in a produced package (F3-01).
+///
+/// `docx-rs 0.4` writes `<w:style w:type="paragraph" w:styleId="Normal">`
+/// without the `w:default` marker and emits no default for the character,
+/// table and numbering families (`styles.rs:66-88` of the crate). Readers that
+/// resolve a style through that marker — python-docx's `paragraph.style` and
+/// `run.style` did — answered `None` for every produced document, and
+/// `.style.name` raised `AttributeError`; the acceptance run found it in
+/// **93 of 93** archived DOCX artifacts, so the loss is as old as the write
+/// path. The model has no field for the attribute, hence the pass runs on the
+/// produced package; a part that already declares its defaults (an edited Word
+/// document) is returned byte-identical.
+fn ensure_default_styles(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data.to_vec()))
+        .map_err(|e| tool_err!("open DOCX package", e))?;
+    let mut styles = String::new();
+    match archive.by_name("word/styles.xml") {
+        Ok(mut part) => {
+            // A part that is not readable UTF-8 XML is left untouched.
+            if std::io::Read::read_to_string(&mut part, &mut styles).is_err() {
+                return Ok(data.to_vec());
+            }
+        }
+        Err(_) => return Ok(data.to_vec()),
+    }
+    let Some(patched) = add_default_style_markers(&styles) else {
+        return Ok(data.to_vec());
+    };
+    replace_zip_entries(
+        data,
+        &[("word/styles.xml".to_string(), patched.into_bytes())],
+    )
+}
+
+/// Default definition appended for a style family the part does not cover.
+///
+/// The ids and names are Word's own (`DefaultParagraphFont`, `TableNormal`,
+/// `NoList`) — the ones OPC readers look up by name.
+const DEFAULT_STYLE_FAMILIES: [(&str, &str); 4] = [
+    (
+        "paragraph",
+        r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal" /></w:style>"#,
+    ),
+    (
+        "character",
+        r#"<w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph Font" /></w:style>"#,
+    ),
+    (
+        "table",
+        r#"<w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table" /></w:style>"#,
+    ),
+    (
+        "numbering",
+        r#"<w:style w:type="numbering" w:default="1" w:styleId="NoList"><w:name w:val="No List" /></w:style>"#,
+    ),
+];
+
+/// Rewrites a `word/styles.xml` part so every style family carries a default;
+/// `None` when the part already does (and nothing else needs patching).
+///
+/// A marker-less `Normal` (the writer's own shape) gets the marker on its
+/// existing definition instead of a second paragraph default, because OPC
+/// style resolution takes the **last** default of a family.
+fn add_default_style_markers(xml: &str) -> Option<String> {
+    let close = xml.rfind("</w:styles>")?;
+    let mut declared: Vec<String> = Vec::new();
+    // Byte range of the start tag of a marker-less `Normal`.
+    let mut normal: Option<(usize, usize)> = None;
+    let mut cursor = 0usize;
+    while let Some(offset) = xml[cursor..].find("<w:style ") {
+        let start = cursor + offset;
+        let end = start + start_tag_end(&xml[start..])?;
+        let attrs = tag_attributes(&xml[start..end]);
+        let attr = |name: &str| {
+            attrs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        if matches!(attr("default"), Some("1") | Some("true")) {
+            if let Some(style_type) = attr("type") {
+                declared.push(style_type.to_string());
+            }
+        } else if attr("type") == Some("paragraph") && attr("styleId") == Some("Normal") {
+            normal = Some((start, end - 1)); // `end - 1` is the closing `>`
+        }
+        cursor = end;
+    }
+
+    let appended: Vec<&str> = DEFAULT_STYLE_FAMILIES
+        .iter()
+        .filter(|(family, _)| {
+            let declared_already = declared.iter().any(|declared| declared == family);
+            // The paragraph family is patched onto the existing `Normal`
+            // instead of being appended as a second default.
+            let patched_in_place = *family == "paragraph" && normal.is_some();
+            !declared_already && !patched_in_place
+        })
+        .map(|(_, definition)| *definition)
+        .collect();
+    let Some((normal_start, normal_gt)) = normal else {
+        if appended.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(xml.len() + 512);
+        out.push_str(&xml[..close]);
+        for definition in appended {
+            out.push_str(definition);
+        }
+        out.push_str(&xml[close..]);
+        return Some(out);
+    };
+
+    let mut out = String::with_capacity(xml.len() + 512);
+    out.push_str(&xml[..normal_start]);
+    out.push_str(&xml[normal_start..normal_gt]);
+    out.push_str(" w:default=\"1\"");
+    out.push_str(&xml[normal_gt..close]);
+    for definition in appended {
+        out.push_str(definition);
+    }
+    out.push_str(&xml[close..]);
+    Some(out)
+}
+
+/// The `name="value"` attributes of one start tag, namespace prefix stripped
+/// (`w:styleId` → `styleId`); the element name itself is not an attribute.
+fn tag_attributes(tag: &str) -> Vec<(String, String)> {
+    // The closing `>` (and a self-closing `/`) would otherwise stay on the last
+    // attribute's value.
+    let inner = tag
+        .trim_start_matches('<')
+        .trim_end_matches(['>', '/'])
+        .trim();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in inner.chars() {
+        match quote {
+            Some(open) => {
+                current.push(ch);
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+        .into_iter()
+        .filter_map(|token| {
+            let (name, value) = token.split_once('=')?;
+            let name = name.rsplit(':').next().unwrap_or(name);
+            Some((
+                name.to_string(),
+                value.trim_matches(['"', '\'']).to_string(),
+            ))
+        })
+        .collect()
 }
 
 /// Adds `xml:space="preserve"` to every `<w:instrText>` element whose text
@@ -2034,9 +2234,14 @@ const IMAGE_TOKEN_END: char = '\u{E001}';
 /// (missing file, unsupported format, or a path outside the working directory);
 /// a failing image never disappears silently and never blocks the rest of the
 /// document (D05).
+///
+/// `numbering` allocates the list definitions the document needs (F3-02): the
+/// caller registers them on the same `Docx` the children are added to, so the
+/// `numId`s the converter writes always resolve.
 pub(crate) fn markdown_to_children_with_images(
     markdown: &str,
     working_dir: &Path,
+    numbering: &mut dyn FnMut(MarkdownListKind) -> usize,
 ) -> Result<(Vec<DocumentChild>, Vec<String>), String> {
     let mut rewritten = String::with_capacity(markdown.len());
     let mut pictures: Vec<Option<Pic>> = Vec::new();
@@ -2090,7 +2295,7 @@ pub(crate) fn markdown_to_children_with_images(
     }
 
     let mut children =
-        crate::utils::markdown_to_docx::markdown_to_docx_children_full(&rewritten);
+        crate::utils::markdown_to_docx::markdown_to_docx_children_numbered(&rewritten, numbering);
     for child in &mut children {
         expand_image_tokens_in_child(child, &pictures);
     }
@@ -3847,5 +4052,67 @@ mod tests {
             document.contains("<w:instrText>PAGE</w:instrText>"),
             "{document}"
         );
+    }
+
+    // ---- F3-01: default style markers ----
+
+    /// Every produced package declares one default per style family, and the
+    /// paragraph default is the writer's own `Normal` (marked in place).
+    #[test]
+    fn test_f3_01_packed_styles_declare_every_default_family() {
+        let data = pack_docx_bytes(
+            Docx::new().add_paragraph(Paragraph::new().add_run(Run::new().add_text("Body"))),
+        )
+        .expect("pack");
+        let styles = zip_entry(&data, "word/styles.xml").expect("styles.xml");
+        for expected in [
+            r#"<w:style w:type="paragraph" w:styleId="Normal" w:default="1">"#,
+            r#"<w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont">"#,
+            r#"<w:style w:type="table" w:default="1" w:styleId="TableNormal">"#,
+            r#"<w:style w:type="numbering" w:default="1" w:styleId="NoList">"#,
+        ] {
+            assert!(
+                styles.contains(expected),
+                "styles.xml lacks {expected}: {styles}"
+            );
+        }
+        // Exactly one default per family: style resolution takes the last
+        // default of a family, so a duplicate would be a silent override.
+        assert_eq!(styles.matches(r#"w:default="1""#).count(), 4, "{styles}");
+    }
+
+    /// A marker-less `Normal` is patched in place (no second paragraph
+    /// default), a declared family is not duplicated, and the pass is
+    /// idempotent — the rest of the part survives verbatim.
+    #[test]
+    fn test_f3_01_markerless_normal_is_patched_without_duplicates() {
+        let part = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="x"><w:docDefaults /><w:latentStyles />"#,
+            r#"<w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal" /></w:style>"#,
+            r#"<w:style w:type="character" w:default="true" w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph Font" /></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let patched = add_default_style_markers(part).expect("the part lacks two default families");
+        assert!(
+            patched.contains(r#"<w:style w:type="paragraph" w:styleId="Normal" w:default="1">"#),
+            "{patched}"
+        );
+        assert_eq!(
+            patched.matches(r#"w:type="character""#).count(),
+            1,
+            "{patched}"
+        );
+        assert_eq!(patched.matches(r#"w:styleId="Normal""#).count(), 1, "{patched}");
+        assert!(patched.contains(r#"w:styleId="TableNormal""#), "{patched}");
+        assert!(patched.contains(r#"w:styleId="NoList""#), "{patched}");
+        // The additions land before the closing tag, after every existing
+        // style (the schema requires docDefaults/latentStyles to come first).
+        let appended_at = patched.find(r#"w:styleId="TableNormal""#).unwrap();
+        assert!(appended_at < patched.find("</w:styles>").unwrap(), "{patched}");
+        assert!(patched.contains("<w:latentStyles />"), "{patched}");
+        // `w:default="true"` counts as a declared default, and a second pass
+        // has nothing left to add.
+        assert_eq!(add_default_style_markers(&patched), None);
     }
 }

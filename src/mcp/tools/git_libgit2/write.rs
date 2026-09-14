@@ -1213,6 +1213,17 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// 读工作树文件并把行尾归一为 LF。
+    ///
+    /// 内置引擎与 git CLI 读同一条配置链（0.6.0 修复）：机器级 `core.autocrlf=true`（Git for Windows 常见默认）下，
+    /// checkout / reset --hard / stash pop 会像 `git` 一样把 CRLF 写进工作树。内容断言归一后比较，
+    /// 而不把宿主的行尾策略钉死在断言里。
+    fn read_worktree_normalized(path: &Path) -> String {
+        std::fs::read_to_string(path)
+            .expect("worktree file readable")
+            .replace("\r\n", "\n")
+    }
+
     /// 用 libgit2 自建仓库（不依赖系统 git）。
     fn init_repo(path: &Path) -> git2::Repository {
         let repo = git2::Repository::init(path).expect("init repository");
@@ -1854,7 +1865,7 @@ mod tests {
         assert!(err.contains("force=true"), "{}", err);
         // 未被覆盖：本地修改仍在，HEAD 未移动
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+            read_worktree_normalized(&temp.path().join("a.txt")),
             "local change\n"
         );
         assert_eq!(repo.head().unwrap().peel_to_commit().unwrap().id(), base);
@@ -1866,7 +1877,7 @@ mod tests {
         .unwrap();
         assert!(out.contains("Switched to"), "{}", out);
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+            read_worktree_normalized(&temp.path().join("a.txt")),
             "two\n"
         );
     }
@@ -2063,7 +2074,7 @@ mod tests {
         assert!(out.contains("Merge aborted"), "{}", out);
         assert!(!repo.path().join("MERGE_HEAD").exists());
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+            read_worktree_normalized(&temp.path().join("a.txt")),
             "resolved\n"
         );
     }
@@ -2106,7 +2117,7 @@ mod tests {
         assert!(out.contains("Reset (mixed)"), "{}", out);
         assert_eq!(repo.head().unwrap().peel_to_commit().unwrap().id(), first);
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+            read_worktree_normalized(&temp.path().join("a.txt")),
             "two\n"
         );
 
@@ -2127,7 +2138,7 @@ mod tests {
         .unwrap();
         assert!(out.contains("Reset (hard)"), "{}", out);
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+            read_worktree_normalized(&temp.path().join("a.txt")),
             "one\n"
         );
 
@@ -2157,7 +2168,7 @@ mod tests {
             out
         );
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+            read_worktree_normalized(&temp.path().join("a.txt")),
             "one\n"
         );
 
@@ -2172,7 +2183,7 @@ mod tests {
         .unwrap();
         assert!(out.contains("Applied stash@{0}"), "{}", out);
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+            read_worktree_normalized(&temp.path().join("a.txt")),
             "modified\n"
         );
         let listed = run_write(temp.path(), "stash", |_| {}).unwrap();
@@ -2325,31 +2336,73 @@ mod tests {
         );
     }
 
-    // ------------------------------------- 批 4：配置隔离核验（GIT_CONFIG_*） ---
+    // ------------------------------------- 配置视图核验（GIT_CONFIG_*） ---
 
-    #[test]
-    fn test_isolate_system_config_sets_default_and_respects_override() {
-        std::env::remove_var("GIT_CONFIG_NOSYSTEM");
-        crate::mcp::tools::git_libgit2::isolate_system_config();
-        assert_eq!(
-            std::env::var("GIT_CONFIG_NOSYSTEM").ok().as_deref(),
-            Some("1")
-        );
-
-        // 用户显式设置的值不被覆盖
-        std::env::set_var("GIT_CONFIG_NOSYSTEM", "0");
-        crate::mcp::tools::git_libgit2::isolate_system_config();
-        assert_eq!(
-            std::env::var("GIT_CONFIG_NOSYSTEM").ok().as_deref(),
-            Some("0")
-        );
-        std::env::remove_var("GIT_CONFIG_NOSYSTEM");
+    /// Restores the `GIT_CONFIG_*` process variables when the guard drops (also
+    /// on panic), so a failing test cannot leak a synthetic config chain into
+    /// the tests that follow.
+    struct GitConfigEnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
 
-    /// 配置隔离核验：系统级配置文件在引擎路径不可见（NOSYSTEM=1），
-    /// 在显式 NOSYSTEM=0 时可见（正对照，证明该变量确实控制可见性）。
+    impl GitConfigEnvGuard {
+        fn new() -> Self {
+            Self { saved: Vec::new() }
+        }
+
+        fn set(&mut self, key: &'static str, value: &std::path::Path) {
+            self.saved.push((key, std::env::var_os(key)));
+            std::env::set_var(key, value);
+        }
+
+        fn unset(&mut self, key: &'static str) {
+            self.saved.push((key, std::env::var_os(key)));
+            std::env::remove_var(key);
+        }
+    }
+
+    impl Drop for GitConfigEnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// F6-P2-1 回归：引擎不再改动进程环境。修复前 `execute` 会把
+    /// `GIT_CONFIG_NOSYSTEM=1` 注入**进程环境**（此后 `Bash`/`Python` 子进程都会
+    /// 继承，连带丢掉机器级 `core.autocrlf`）。本用例锁定"引擎调用不改环境变量"。
     #[test]
-    fn test_system_config_is_excluded_from_engine() {
+    fn test_engine_does_not_mutate_process_git_config_env() {
+        let temp = TempDir::new().unwrap();
+        let repo_dir = temp.path().join("repo");
+        let _ = init_repo(&repo_dir);
+        let mut guard = GitConfigEnvGuard::new();
+        guard.unset("GIT_CONFIG_NOSYSTEM");
+
+        let params = GitOpsParams {
+            repo_path: Some(repo_dir.to_string_lossy().to_string()),
+            action: "tag".to_string(),
+            ..Default::default()
+        };
+        crate::mcp::tools::git_libgit2::execute("tag", &params, &repo_dir).unwrap();
+
+        assert_eq!(
+            std::env::var_os("GIT_CONFIG_NOSYSTEM"),
+            None,
+            "the engine must not inject a process-wide GIT_CONFIG_NOSYSTEM"
+        );
+    }
+
+    /// F6-P2-1：内置引擎与 git CLI 使用**同一配置链**（系统级 + 用户级 +
+    /// 仓库级）。这里用一个临时"系统级"配置文件作正对照：修复前
+    /// `GIT_CONFIG_NOSYSTEM=1` 让引擎看不到它，现在必须能看到——
+    /// 这正是机器级 `core.autocrlf`（Git for Windows 默认）不再被静默忽略的原因。
+    #[test]
+    fn test_engine_reads_the_same_config_chain_as_git() {
         let temp = TempDir::new().unwrap();
         let repo_dir = temp.path().join("repo");
         let repo = init_repo(&repo_dir);
@@ -2360,30 +2413,15 @@ mod tests {
         }
         let system_config = temp.path().join("system.gitconfig");
         std::fs::write(&system_config, "[user]\n\tname = SystemUser\n").unwrap();
-        // 空用户级配置：隔离全局身份，使正对照只可能读到系统值
+        // 空用户级配置：隔离真实用户身份，使结果只可能来自"系统级"配置文件。
         let global_config = temp.path().join("global.gitconfig");
         std::fs::write(&global_config, "").unwrap();
 
-        std::env::set_var("GIT_CONFIG_GLOBAL", &global_config);
-        std::env::set_var("GIT_CONFIG_SYSTEM", &system_config);
+        let mut guard = GitConfigEnvGuard::new();
+        guard.set("GIT_CONFIG_GLOBAL", &global_config);
+        guard.set("GIT_CONFIG_SYSTEM", &system_config);
+        guard.unset("GIT_CONFIG_NOSYSTEM");
 
-        // 正对照：FROM_ENV 打开 + NOSYSTEM=0 → 系统值可见
-        std::env::set_var("GIT_CONFIG_NOSYSTEM", "0");
-        {
-            let probe = crate::mcp::tools::git_libgit2::discover_repo(&repo_dir).unwrap();
-            assert_eq!(
-                probe
-                    .config()
-                    .unwrap()
-                    .get_string("user.name")
-                    .ok()
-                    .as_deref(),
-                Some("SystemUser")
-            );
-        }
-
-        // 引擎路径：isolate 置 NOSYSTEM=1 → 系统值不可见
-        std::env::remove_var("GIT_CONFIG_NOSYSTEM");
         let params = GitOpsParams {
             repo_path: Some(repo_dir.to_string_lossy().to_string()),
             action: "config".to_string(),
@@ -2391,12 +2429,10 @@ mod tests {
             ..Default::default()
         };
         let out = crate::mcp::tools::git_libgit2::execute("config", &params, &repo_dir).unwrap();
-        assert!(!out.contains("SystemUser"), "{}", out);
-        // 全局配置被置空后，user.name 只能来自系统级（已排除）——应当是未设置
-        assert!(out.contains("user.name"), "{}", out);
-
-        std::env::remove_var("GIT_CONFIG_SYSTEM");
-        std::env::remove_var("GIT_CONFIG_GLOBAL");
-        std::env::remove_var("GIT_CONFIG_NOSYSTEM");
+        assert!(
+            out.contains("SystemUser"),
+            "the built-in engine must read the same config chain as git: {}",
+            out
+        );
     }
 }

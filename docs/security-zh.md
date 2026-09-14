@@ -111,8 +111,8 @@ fn validate_path(path: &Path, working_dir: &Path) -> bool {
 | 18 | powercfg | `powercfg /` | Windows | 电源设置 |
 | 19 | bcdedit | `bcdedit /` | Windows | 启动配置 |
 | 20 | wevtutil | `wevtutil cl` | Windows | 事件日志清除 |
-| 21 | PowerShell Remove-Item | `powershell … Remove-Item` + `-Recurse`/`-Force` | Windows | 递归/强制删除（与 `rm -rf` 等价） |
-| 22 | PowerShell 磁盘破坏 | `powershell … Format-Volume`/`Clear-Disk`/`Initialize-Disk`/`diskpart` | Windows | 卷/磁盘销毁 |
+| 21 | PowerShell Remove-Item | `powershell … Remove-Item` + `-Recurse`/`-Force`（含 `shell="powershell"` 下的裸 cmdlet） | Windows | 递归/强制删除（与 `rm -rf` 等价） |
+| 22 | PowerShell 磁盘破坏 | `powershell … Format-Volume`/`Clear-Disk`/`Initialize-Disk`/`diskpart`（含裸 cmdlet） | Windows | 卷/磁盘销毁 |
 
 **允许特定命令：**
 ```bash
@@ -140,7 +140,7 @@ echo $(whoami)
 
 **仍触发两步确认：**
 
-1. 危险命令黑名单 22 模式——命令起始位匹配黑名单前缀（如 `rm -rf /`、`eval $(whoami)`）或命中纯子串模式（如 fork 炸弹）
+1. 危险命令黑名单 22 模式——命令起始位匹配黑名单前缀（如 `rm -rf /`、`eval $(whoami)`）或命中纯子串模式（如 fork 炸弹）；检测**感知本次调用的生效 shell**：`shell="powershell"`/`"pwsh"`（或 `shell_path` 指向 PowerShell、`shell_arg=-Command`）时，21/22 两族同时匹配**裸 cmdlet**（`Remove-Item -Recurse -Force <dir>`）与包裹形式（`powershell -Command "…"`）；非 PowerShell shell（cmd/sh/bash）仍按命令文本匹配，不受影响
 2. 脚本执行启发链——解释器/脚本文件包装（`sh evil.sh`、`cmd /C evil.bat`、`source file`、`. file`、反引号开头命令）与规避形态（裸 TAB、宽 Unicode 空白、`$IFS`）
 
 **已知边界（如实声明）：** 黑名单大多按命令**起始前缀**锚定匹配（少数纯子串模式如 fork 炸弹不受起始位置限制）。命令串中**非首位**的危险原语——如 `echo ok; rm -rf /`、`cat a | rm -rf /`、`echo $(rm -rf /)`——不会被黑名单拦截，注入确认兜底也已随检测链移除；该暴露为用户批准的设计取舍。缓解恒存：所有命令经 [AUDIT] 审计日志留痕；Bash 默认禁用（minimal 预设不启用、默认 `--disable-tools` 含 Bash）；WebUI 可随时启停工具；`--allow-dangerous-commands` 开启属管理员显式动作。
@@ -326,7 +326,7 @@ MCP 端点（`/mcp`）采用同样的显式列表，且永不输出 `*`：WebUI 
 
 **凭据：** `auth {username, password}`（password = token/PAT）仅用于 https 远端——绝不回显于结果或错误、绝不写入 `config.json`，也不调用任何 credential helper。URL userinfo 在所有结果与错误（含自动生成的合并提交消息）中脱敏为 `scheme://[REDACTED]@host`。建议使用最小权限 PAT：MCP 请求体由客户端记录，服务端无法控制。
 
-**行为差异：** libgit2 不执行客户端 hooks、外部 diff/merge driver 与 LFS smudge/clean filter，因此引擎不会执行任何由仓库配置指定的命令（clone 一个 LFS 仓库得到指针文件）。内置引擎设置 `GIT_CONFIG_NOSYSTEM=1`，不读系统级 git 配置；该变量为进程级，此后经 `Bash` 启动的子进程会继承它，同样看不到系统级 git 配置。`merge`/`pull` 冲突保留 `MERGE_HEAD`，直到 `commit` 或 `merge sub_action=continue`（或 `sub_action=abort`）收尾；`stash pop` 冲突保留该 stash 条目。
+**行为差异：** libgit2 不执行客户端 hooks、外部 diff/merge driver 与 LFS smudge/clean filter，因此引擎不会执行任何由仓库配置指定的命令（clone 一个 LFS 仓库得到指针文件）。**配置视图（0.6.0 修复）：** 内置引擎与 system 引擎、以及用户自己的 `git` 读取同一条配置链（系统级 + 用户级 + 仓库级 gitconfig，含 `core.autocrlf`）——修复前内置引擎注入进程级 `GIT_CONFIG_NOSYSTEM=1`、system 引擎对子进程置空 `GIT_CONFIG_GLOBAL/SYSTEM`，会让机器级行尾策略被静默忽略（`diff` 按原始 CRLF 计数，与用户 `git diff` 不一致，见 F6-P2-1）；两者均不再改动进程环境，也不再屏蔽用户级/系统级配置。`merge`/`pull` 冲突保留 `MERGE_HEAD`，直到 `commit` 或 `merge sub_action=continue`（或 `sub_action=abort`）收尾；`stash pop` 冲突保留该 stash 条目。
 
 ### 15. PDF 处理
 

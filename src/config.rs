@@ -847,41 +847,78 @@ impl AppConfig {
     /// - Commands embedded in scripts passed to interpreters
     /// - Shell wrappers around a prefixed command (e.g. `cmd /c powershell …`)
     ///
+    /// This variant has no shell context; callers that know the effective shell
+    /// must use [`Self::check_dangerous_command_in_shell`] so that a bare
+    /// PowerShell cmdlet reached through `shell="powershell"` is checked too.
+    ///
     /// Returns Some(command_id) if dangerous command found and not allowed
     pub fn check_dangerous_command(&self, command: &str) -> Option<u8> {
+        self.check_dangerous_command_in_shell(command, "", "")
+    }
+
+    /// Check command for dangerous patterns, aware of the shell it runs in.
+    ///
+    /// `shell_exec`/`shell_arg` are the resolved shell invocation of the call
+    /// (pass empty strings when the caller has no shell context). Under an
+    /// effective PowerShell shell a **bare cmdlet** is a complete command even
+    /// though the text never names the interpreter, so the PowerShell-anchored
+    /// profiles (21/22) are additionally matched against the text viewed as
+    /// `powershell <command>`. The historical prefix form
+    /// (`powershell -Command "Remove-Item …"`) keeps matching unchanged, and a
+    /// non-PowerShell shell (cmd/sh/bash) is unaffected.
+    ///
+    /// Returns Some(command_id) if dangerous command found and not allowed
+    pub fn check_dangerous_command_in_shell(
+        &self,
+        command: &str,
+        shell_exec: &str,
+        shell_arg: &str,
+    ) -> Option<u8> {
         let cmd_lower = command.to_lowercase();
         let cmd_trimmed = cmd_lower.trim();
+        // Second view of the same command for the PowerShell-anchored profiles:
+        // the resolved shell is the interpreter the prefix constant would
+        // otherwise have to see in the text itself (H28).
+        let powershell_view = is_powershell_invocation(shell_exec, shell_arg)
+            .then(|| format!("powershell {}", cmd_trimmed));
+        let views = [cmd_trimmed, powershell_view.as_deref().unwrap_or("")];
 
         for &(id, prefixes, substrings, all_required) in DANGEROUS_COMMAND_PROFILES {
             if self.is_dangerous_command_allowed(id) {
                 continue;
             }
 
-            let matched = if prefixes.is_empty() {
-                // Pure substring match (e.g. fork bomb)
-                let hit = |s: &str| cmd_trimmed.contains(s);
-                if all_required {
-                    substrings.iter().all(|&s| hit(s))
-                } else {
-                    substrings.iter().any(|&s| hit(s))
-                }
-            } else {
-                // Must match a prefix first
-                prefixes.iter().any(|&prefix| {
-                    if !cmd_trimmed.starts_with(prefix) {
-                        return false;
-                    }
-                    if substrings.is_empty() {
-                        return true;
-                    }
-                    let hit = |s: &str| cmd_trimmed.contains(s);
-                    if all_required {
-                        substrings.iter().all(|&s| hit(s))
+            let matched = views
+                .iter()
+                .filter(|view| !view.is_empty())
+                .any(|view| {
+                    let text = *view;
+                    if prefixes.is_empty() {
+                        // Pure substring match (e.g. fork bomb)
+                        let hit = |s: &str| text.contains(s);
+                        if all_required {
+                            substrings.iter().all(|&s| hit(s))
+                        } else {
+                            substrings.iter().any(|&s| hit(s))
+                        }
                     } else {
-                        substrings.iter().any(|&s| hit(s))
+                        // Must match a prefix first
+                        prefixes.iter().any(|&prefix| {
+                            if !text.starts_with(prefix) {
+                                return false;
+                            }
+                            if substrings.is_empty() {
+                                return true;
+                            }
+                            let hit = |s: &str| text.contains(s);
+                            if all_required {
+                                substrings.iter().all(|&s| hit(s))
+                            } else {
+                                substrings.iter().any(|&s| hit(s))
+                            }
+                        })
                     }
-                })
-            };
+                });
 
             if matched {
                 return Some(id);
@@ -890,6 +927,25 @@ impl AppConfig {
 
         None
     }
+}
+
+/// Whether a resolved shell invocation runs PowerShell.
+///
+/// `shell="powershell"`/`"pwsh"`, a `shell_path` whose file stem is
+/// `powershell`/`pwsh`/`pwh`, and (on Windows) an explicit `-Command` argument
+/// all resolve to a PowerShell interpreter — the same rule `resolve_shell` uses
+/// in `mcp/tools/bash.rs`. An empty `shell_exec` means "no shell context".
+fn is_powershell_invocation(shell_exec: &str, shell_arg: &str) -> bool {
+    if shell_exec.is_empty() {
+        return false;
+    }
+    let stem = std::path::Path::new(shell_exec)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(stem.as_str(), "powershell" | "pwsh" | "pwh")
+        || (cfg!(windows) && shell_arg.eq_ignore_ascii_case("-command"))
 }
 
 #[cfg(test)]
@@ -1202,6 +1258,149 @@ mod tests {
         assert_eq!(
             config.check_dangerous_command(r#"powershell -Command "diskpart /s wipe.txt""#),
             Some(22)
+        );
+    }
+
+    /// H28 (F5-P1): with an effective PowerShell shell a **bare** cmdlet is a
+    /// complete command, so the PowerShell-anchored profiles (21/22) must fire
+    /// on the command text alone — the historical prefix form only recognized
+    /// the interpreter when the caller spelled it out in the command string,
+    /// which let `shell="powershell"` + `Remove-Item -Recurse -Force` through.
+    #[test]
+    fn h28_bare_cmdlet_under_powershell_shell_intercepted() {
+        let config = AppConfig::default();
+        // (shell_exec, shell_arg, command, expected id)
+        let cases: &[(&str, &str, &str, Option<u8>)] = &[
+            // `shell="powershell"` / `shell="pwsh"` resolve to these executables.
+            (
+                "powershell.exe",
+                "-Command",
+                "Remove-Item -Recurse -Force 'C:/tmp/x'",
+                Some(21),
+            ),
+            ("pwsh.exe", "-Command", "remove-item -force .\\d", Some(21)),
+            // Bare disk-destruction cmdlets (profile 22).
+            (
+                "powershell.exe",
+                "-Command",
+                "Format-Volume -DriveLetter D",
+                Some(22),
+            ),
+            ("pwsh.exe", "-Command", "Clear-Disk -Number 1", Some(22)),
+            // A custom `shell_path` is recognized by file stem.
+            (
+                r"C:\Tools\pwsh.exe",
+                "-Command",
+                "Remove-Item -Recurse C:/tmp/y",
+                Some(21),
+            ),
+            // Anti-false-positive set: read-only recursion, copies and plain
+            // single-file deletes stay unflagged.
+            ("powershell.exe", "-Command", "Get-ChildItem -Recurse", None),
+            ("powershell.exe", "-Command", "Remove-Item file.txt", None),
+            ("powershell.exe", "-Command", "Copy-Item -Recurse a b", None),
+            ("powershell.exe", "-Command", "Get-Volume", None),
+            // A non-PowerShell shell keeps the text-only semantics (cmd and sh
+            // do not run cmdlets).
+            ("cmd", "/C", "Remove-Item -Recurse -Force x", None),
+            ("cmd", "/C", "Format-Volume -DriveLetter D", None),
+            ("sh", "-c", "Remove-Item -Recurse -Force x", None),
+            // No shell context (the text-only entry point): unchanged.
+            ("", "", "Remove-Item -Recurse -Force x", None),
+        ];
+        for (shell_exec, shell_arg, command, expected) in cases {
+            assert_eq!(
+                config.check_dangerous_command_in_shell(command, shell_exec, shell_arg),
+                *expected,
+                "shell_exec={} shell_arg={} command={}",
+                shell_exec,
+                shell_arg,
+                command
+            );
+        }
+    }
+
+    /// H28 ④: the historical wrapped form (`powershell -Command "…"`) keeps
+    /// matching by text alone *and* through the shell-aware entry point — the new
+    /// detection is additive, not a replacement.
+    #[test]
+    fn h28_wrapped_powershell_prefix_path_not_regressed() {
+        let config = AppConfig::default();
+        assert_eq!(
+            config.check_dangerous_command(r#"powershell -Command "Remove-Item -Recurse -Force x""#),
+            Some(21)
+        );
+        assert_eq!(
+            config.check_dangerous_command_in_shell(
+                r#"powershell -Command "Remove-Item -Recurse -Force x""#,
+                "powershell.exe",
+                "-Command"
+            ),
+            Some(21)
+        );
+        assert_eq!(
+            config.check_dangerous_command(r#"pwsh -Command "Format-Volume""#),
+            Some(22)
+        );
+        assert_eq!(
+            config.check_dangerous_command_in_shell(
+                "Format-Volume",
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                "-Command"
+            ),
+            Some(22)
+        );
+    }
+
+    /// H28: the shell-aware detection honors `allow_dangerous_commands` exactly
+    /// like the text-only check (one toggle covers profiles 21/22), and the
+    /// untouched profiles still fire under a PowerShell shell.
+    #[test]
+    fn h28_shell_aware_detection_is_allow_listable() {
+        let config = AppConfig {
+            allow_dangerous_commands: vec![21, 22],
+            ..Default::default()
+        };
+        assert_eq!(
+            config.check_dangerous_command_in_shell(
+                "Remove-Item -Recurse -Force x",
+                "powershell.exe",
+                "-Command"
+            ),
+            None
+        );
+        assert_eq!(
+            config.check_dangerous_command_in_shell("Format-Volume", "pwsh.exe", "-Command"),
+            None
+        );
+        assert_eq!(
+            config.check_dangerous_command_in_shell("rm -rf /home", "powershell.exe", "-Command"),
+            Some(1)
+        );
+    }
+
+    /// H28 (Windows): an explicit `-Command` argument marks a PowerShell shell
+    /// even when the executable stem is not a recognized PowerShell name; `/C`
+    /// is the cmd family and must not switch the interpretation.
+    #[cfg(windows)]
+    #[test]
+    fn h28_explicit_command_argument_marks_powershell_shell() {
+        let config = AppConfig::default();
+        assert_eq!(
+            config.check_dangerous_command_in_shell(
+                "Initialize-Disk -Number 2",
+                r"C:\Tools\myps.exe",
+                "-Command"
+            ),
+            Some(22)
+        );
+        assert_eq!(
+            config.check_dangerous_command_in_shell(
+                "Initialize-Disk -Number 2",
+                r"C:\Tools\myps.exe",
+                "/C"
+            ),
+            None
         );
     }
 

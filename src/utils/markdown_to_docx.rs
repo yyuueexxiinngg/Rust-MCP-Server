@@ -3,13 +3,64 @@
 //! Provides pure-Rust markdown parsing for DOCX generation.
 //! Supports: headings (ATX and setext), inline formatting, lists, tables,
 //! code blocks, blockquotes, horizontal rules, task lists, and LaTeX blocks.
+//!
+//! Lists become real `w:numPr` paragraphs carrying their `w:ilvl` when the
+//! caller supplies numbering definitions
+//! ([`markdown_to_docx_children_numbered`], F3-02).
 
 pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentChild> {
+    markdown_to_docx_children(markdown, None)
+}
+
+/// Which numbering definition a markdown list item needs (F3-02).
+///
+/// The caller owns the definitions — the DOCX writer registers them on the
+/// document — so the converter asks for the `numId` instead of inventing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkdownListKind {
+    /// Unordered (and task) list items; one shared definition per document.
+    Bullet,
+    /// Ordered list items; one fresh definition per list, so every list
+    /// restarts at 1 instead of continuing the counter of the previous one.
+    Ordered,
+}
+
+/// Converts markdown to DOCX children with real list numbering (F3-02).
+///
+/// `numbering` is asked for a `numId` whenever an item needs one: [`Bullet`]
+/// for every unordered/task item (the caller reuses one shared definition) and
+/// [`Ordered`] once per ordered list. Bullet and ordered items are written as
+/// `w:numPr` paragraphs whose `w:ilvl` carries the nesting depth, exactly like
+/// the `blocks` face; without a numbering source (see
+/// [`markdown_to_docx_children_full`]) the converter falls back to literal
+/// `• `/`1. ` text, which is what it always wrote.
+///
+/// [`Bullet`]: MarkdownListKind::Bullet
+/// [`Ordered`]: MarkdownListKind::Ordered
+pub fn markdown_to_docx_children_numbered(
+    markdown: &str,
+    numbering: &mut dyn FnMut(MarkdownListKind) -> usize,
+) -> Vec<docx_rs::DocumentChild> {
+    markdown_to_docx_children(markdown, Some(numbering))
+}
+
+fn markdown_to_docx_children(
+    markdown: &str,
+    mut numbering: Option<&mut dyn FnMut(MarkdownListKind) -> usize>,
+) -> Vec<docx_rs::DocumentChild> {
     use docx_rs::*;
 
     let mut children: Vec<DocumentChild> = Vec::new();
     let lines: Vec<&str> = markdown.lines().collect();
     let mut i = 0;
+    // List state (F3-02): the nesting stack and the ordered-list run are shared
+    // by the unordered/ordered/task branches so an item's level and its
+    // numbering instance follow the markdown nesting.
+    let mut lists = ListState::default();
+    // Index of the line of the last emitted list item: only directly following
+    // list lines belong to the same list, a blank or other block in between
+    // starts a new one.
+    let mut last_list_line: Option<usize> = None;
 
     while i < lines.len() {
         let line = lines[i];
@@ -198,53 +249,59 @@ pub fn markdown_to_docx_children_full(markdown: &str) -> Vec<docx_rs::DocumentCh
             continue;
         }
 
-        if let Some((indent, text)) = parse_unordered_list_md(trimmed) {
-            let bullets = ["\u{2022} ", "\u{25E6} ", "\u{25AA} "];
-            let bullet = bullets[indent.min(2) % 3];
-            let mut para = Paragraph::new().add_run(Run::new().add_text(bullet));
+        // F3-02: the list parsers measure the indentation of the *raw* line —
+        // passing `trimmed` made every item a top-level one and produced the
+        // all-`left=720` paragraphs of the acceptance run.
+        if let Some((indent, text)) = parse_unordered_list_md(line) {
+            let level = lists.level(indent, last_list_line == i.checked_sub(1));
+            lists.note_unordered_item(level);
+            let mut para = match numbering.as_deref_mut() {
+                Some(sink) => {
+                    let num_id = sink(MarkdownListKind::Bullet);
+                    Paragraph::new().numbering(NumberingId::new(num_id), IndentLevel::new(level))
+                }
+                None => literal_list_paragraph(BULLET_CHARS[level % BULLET_CHARS.len()], level),
+            };
             para = append_inline_markdown(para, text, |r| r);
-            let left = 720 + (indent as i32) * 360;
-            para = para.indent(
-                Some(left),
-                Some(SpecialIndentType::Hanging(360)),
-                None,
-                None,
-            );
             children.push(DocumentChild::Paragraph(Box::new(para)));
+            last_list_line = Some(i);
             i += 1;
             continue;
         }
 
-        if let Some((indent, text)) = parse_ordered_list_md(trimmed) {
+        if let Some((indent, text)) = parse_ordered_list_md(line) {
+            let level = lists.level(indent, last_list_line == i.checked_sub(1));
             let dot_pos = text.find('.').unwrap_or(0);
             let number = &text[..dot_pos];
             let rest = text[dot_pos + 1..].trim();
-            let mut para = Paragraph::new().add_run(Run::new().add_text(format!("{}. ", number)));
+            let mut para = match numbering.as_deref_mut() {
+                Some(sink) => {
+                    let num_id = lists.ordered_numbering_id(level, sink);
+                    Paragraph::new().numbering(NumberingId::new(num_id), IndentLevel::new(level))
+                }
+                None => literal_list_paragraph(&format!("{}. ", number), level),
+            };
             para = append_inline_markdown(para, rest, |r| r);
-            let left = 720 + (indent as i32) * 360;
-            para = para.indent(
-                Some(left),
-                Some(SpecialIndentType::Hanging(360)),
-                None,
-                None,
-            );
             children.push(DocumentChild::Paragraph(Box::new(para)));
+            last_list_line = Some(i);
             i += 1;
             continue;
         }
 
-        if let Some((nest, checked, text)) = parse_task_list_md(trimmed) {
+        if let Some((nest, checked, text)) = parse_task_list_md(line) {
+            let level = lists.level(nest, last_list_line == i.checked_sub(1));
+            lists.note_unordered_item(level);
             let checkbox = if checked { "\u{2611} " } else { "\u{2610} " };
             let mut para = Paragraph::new().add_run(Run::new().add_text(checkbox));
             para = append_inline_markdown(para, text, |r| r);
-            let indent = 720 + nest as i32 * 360;
             para = para.indent(
-                Some(indent),
+                Some(720 + level as i32 * 360),
                 Some(SpecialIndentType::Hanging(360)),
                 None,
                 None,
             );
             children.push(DocumentChild::Paragraph(Box::new(para)));
+            last_list_line = Some(i);
             i += 1;
             continue;
         }
@@ -570,6 +627,90 @@ fn parse_task_list_md(trimmed: &str) -> Option<(usize, bool, &str)> {
         remainder.strip_prefix("* [X] ").map(|t| (true, t))
     };
     after_bullet.map(|(checked, t)| (indent / 2, checked, t))
+}
+
+/// The bullet characters of the literal fallback, by nesting level.
+const BULLET_CHARS: [&str; 3] = ["\u{2022} ", "\u{25E6} ", "\u{25AA} "];
+
+/// A paragraph of the literal fallback: the marker text plus the nesting
+/// indent, used when no list numbering definitions are available.
+fn literal_list_paragraph(marker: &str, level: usize) -> docx_rs::Paragraph {
+    docx_rs::Paragraph::new()
+        .add_run(docx_rs::Run::new().add_text(marker))
+        .indent(
+            Some(720 + level as i32 * 360),
+            Some(docx_rs::SpecialIndentType::Hanging(360)),
+            None,
+            None,
+        )
+}
+
+/// Nesting state of the markdown list items (F3-02).
+#[derive(Default)]
+struct ListState {
+    /// Indentation of every open nesting level, outermost first.
+    indents: Vec<usize>,
+    /// `numId` and level of the ordered list currently being emitted.
+    ordered: Option<(usize, usize)>,
+}
+
+impl ListState {
+    /// The level of the next item at `indent`. `continues` says whether the
+    /// previous line was a list item too: a sibling or ancestor after a blank
+    /// line (or any other block) closes the open levels, while an item indented
+    /// deeper continues the list it is nested in — so two- and four-space
+    /// nesting both map onto one level per depth.
+    fn level(&mut self, indent: usize, continues: bool) -> usize {
+        let deeper = self.indents.last().is_some_and(|&last| indent > last);
+        if !continues && !deeper {
+            self.indents.clear();
+            self.ordered = None;
+        }
+        while let Some(&last) = self.indents.last() {
+            if indent > last {
+                break;
+            }
+            if indent == last {
+                return self.indents.len() - 1;
+            }
+            self.indents.pop();
+        }
+        self.indents.push(indent);
+        (self.indents.len() - 1).min(8)
+    }
+
+    /// An unordered item at `level`: one at or above the level of the current
+    /// ordered list ends that list — a different list type at the same depth is
+    /// a sibling list, and keeping the `numId` would continue its counter.
+    /// An item nested deeper stays part of it.
+    fn note_unordered_item(&mut self, level: usize) {
+        if self
+            .ordered
+            .is_some_and(|(_, ordered_level)| level <= ordered_level)
+        {
+            self.ordered = None;
+        }
+    }
+
+    /// The `numId` of the ordered list this item belongs to; a fresh instance is
+    /// requested only when the item opens a list.
+    fn ordered_numbering_id(
+        &mut self,
+        level: usize,
+        sink: &mut dyn FnMut(MarkdownListKind) -> usize,
+    ) -> usize {
+        match self.ordered {
+            Some((num_id, _)) => {
+                self.ordered = Some((num_id, level));
+                num_id
+            }
+            None => {
+                let num_id = sink(MarkdownListKind::Ordered);
+                self.ordered = Some((num_id, level));
+                num_id
+            }
+        }
+    }
 }
 
 const MAX_INLINE_DEPTH: usize = 50;

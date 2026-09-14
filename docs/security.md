@@ -86,7 +86,7 @@ fn validate_path(path: &Path, working_dir: &Path) -> bool {
 
 ### 2. Dangerous Command Blacklist
 
-The `Bash` tool blocks 20 dangerous command patterns by default.
+The `Bash` tool blocks 22 dangerous command patterns by default.
 
 **Blocked Commands:**
 
@@ -112,6 +112,8 @@ The `Bash` tool blocks 20 dangerous command patterns by default.
 | 18 | powercfg | `powercfg /` | Windows | Power settings |
 | 19 | bcdedit | `bcdedit /` | Windows | Boot config |
 | 20 | wevtutil | `wevtutil cl` | Windows | Event log clearing |
+| 21 | PowerShell Remove-Item | `powershell … Remove-Item` + `-Recurse`/`-Force` (including a bare cmdlet under `shell="powershell"`) | Windows | Recursive/forced delete (equivalent to `rm -rf`) |
+| 22 | PowerShell disk destruction | `powershell … Format-Volume`/`Clear-Disk`/`Initialize-Disk`/`diskpart` (including bare cmdlets) | Windows | Volume/disk erasure |
 
 **Allow Specific Commands:**
 ```bash
@@ -139,7 +141,7 @@ echo $(whoami)
 
 **Still require two-step confirmation:**
 
-1. Dangerous command blacklist (22 patterns): command starts with a blacklist prefix (e.g. `rm -rf /`, `eval $(whoami)`) or matches a pure-substring pattern (e.g. fork bomb)
+1. Dangerous command blacklist (22 patterns): command starts with a blacklist prefix (e.g. `rm -rf /`, `eval $(whoami)`) or matches a pure-substring pattern (e.g. fork bomb). The check is **aware of the shell the call actually uses**: with `shell="powershell"`/`"pwsh"` (or a `shell_path` pointing at PowerShell, or `shell_arg=-Command`) profiles 21/22 match both a **bare cmdlet** (`Remove-Item -Recurse -Force <dir>`) and the wrapped form (`powershell -Command "…"`); a non-PowerShell shell (cmd/sh/bash) keeps the pure text-based matching and is unaffected
 2. Script execution heuristic chain: interpreter/script-file wrappers (`sh evil.sh`, `cmd /C evil.bat`, `source file`, `. file`, commands starting with backticks) and evasion forms (bare tabs, wide Unicode whitespace, `$IFS`)
 
 **Known boundary (stated as-is):** The blacklist is mostly anchored by matching the command's **leading prefix** (a few pure-substring patterns, such as the fork bomb, are not position-limited). A dangerous primitive appearing **not in first position** in a command string — e.g. `echo ok; rm -rf /`, `cat a | rm -rf /`, `echo $(rm -rf /)` — is not caught by the blacklist, and the injection-confirmation fallback has been removed along with the detection chain; this exposure is an accepted design trade-off approved by the user. Mitigations remain: every command is recorded in the [AUDIT] audit log; Bash is disabled by default (not enabled by the minimal preset, and included in the default `--disable-tools`); tools can be toggled from the WebUI at any time; enabling `--allow-dangerous-commands` is an explicit administrator action.
@@ -325,7 +327,7 @@ The MCP endpoint (`/mcp`) uses the same explicit-list approach and never emits `
 
 **Credentials:** `auth {username, password}` (password = token/PAT) is used for https remotes only — it is never echoed in results or errors, never persisted to `config.json`, and no credential helper is invoked. URL userinfo is redacted to `scheme://[REDACTED]@host` in every result and error, including automatically generated merge-commit messages. Prefer a least-privilege PAT: the MCP request body is logged by the client, which the server cannot control.
 
-**Behaviour differences:** libgit2 does not execute client-side hooks, external diff/merge drivers, or LFS smudge/clean filters, so no repository-configured command is run by the engine (a clipped LFS repository yields pointer files). The engine sets `GIT_CONFIG_NOSYSTEM=1`, so system-level git config is not read; the variable is process-wide and is inherited by child processes started later through `Bash`, which therefore also lose system-level git config visibility. `merge`/`pull` conflicts keep `MERGE_HEAD` until `commit` or `merge sub_action=continue` (or `sub_action=abort`); a conflicted `stash pop` keeps the stash entry.
+**Behaviour differences:** libgit2 does not execute client-side hooks, external diff/merge drivers, or LFS smudge/clean filters, so no repository-configured command is run by the engine (a clipped LFS repository yields pointer files). **Config view (0.6.0 fix):** the built-in engine, the system engine and the user's own `git` read the same config chain (system + global + repository gitconfig, including `core.autocrlf`) — previously the built-in engine injected a process-wide `GIT_CONFIG_NOSYSTEM=1` and the system engine blanked `GIT_CONFIG_GLOBAL/SYSTEM` for its child, which silently dropped the machine-level line-ending policy (`diff` counted raw CRLF and disagreed with the user's `git diff`, F6-P2-1); neither engine touches the process environment or hides user/system configuration any more. `merge`/`pull` conflicts keep `MERGE_HEAD` until `commit` or `merge sub_action=continue` (or `sub_action=abort`); a conflicted `stash pop` keeps the stash entry.
 
 ### 15. PDF Processing
 

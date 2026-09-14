@@ -288,11 +288,11 @@ pub fn clone(params: &GitOpsParams, working_dir: &Path) -> Result<String, String
 }
 
 /// clone 内部的检出走 libgit2 默认配置视图（`git_clone` 创建的仓库 use_env=false，
-/// 会读取系统级 gitconfig——Git for Windows 常见 `core.autocrlf=true`），而本引擎的
-/// 后续操作使用 `GIT_CONFIG_NOSYSTEM=1` 的视图：两者不一致会让刚克隆出的工作树在
-/// 引擎视图下「未修改却 dirty」（如 CRLF 检出 vs LF 索引），后续 pull/checkout 会
-/// 因「本地修改会被覆盖」而拒绝。这里用引擎视图检查一次，脏则按引擎视图重新检出
-/// （全新克隆无用户改动，force 检出不丢数据；干净时零额外 IO）。
+/// 读取系统级/用户级/仓库级 gitconfig——Git for Windows 常见 `core.autocrlf=true`），
+/// 引擎后续操作同样读取该配置链。这里仍按引擎视图检查一次工作树与索引是否一致：
+/// 任何检出策略差异（或用户在 clone 后立刻改动工作树）都会让工作树在引擎视图下
+/// 「未修改却 dirty」，后续 pull/checkout 会因「本地修改会被覆盖」而拒绝。脏则按
+/// 引擎视图重新检出（全新克隆无用户改动，force 检出不丢数据；干净时零额外 IO）。
 fn normalize_worktree_after_clone(dest: &Path) -> Result<(), String> {
     let repo = super::open_repository(dest).map_err(|e| fail("open cloned repository", &e))?;
     let Ok(head) = repo.head() else {

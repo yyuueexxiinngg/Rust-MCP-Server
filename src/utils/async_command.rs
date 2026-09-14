@@ -298,12 +298,18 @@ pub struct CommandRunner;
 ///
 /// A1 semantics: the process keeps running and its pipes stay open so the
 /// caller can register it for Monitor tracking without losing the output
-/// produced before the timeout.
+/// produced before the timeout — `stdout_pre`/`stderr_pre` carry the bytes the
+/// concurrent drain already read (F5-P2), and the remaining pipes deliver the
+/// rest.
 pub struct PendingChild {
     pub child: tokio::process::Child,
     pub pid: Option<u32>,
     pub stdout: Option<tokio::process::ChildStdout>,
     pub stderr: Option<tokio::process::ChildStderr>,
+    /// Bytes read from stdout before the timeout elapsed.
+    pub stdout_pre: Vec<u8>,
+    /// Bytes read from stderr before the timeout elapsed.
+    pub stderr_pre: Vec<u8>,
 }
 
 /// Outcome of a sync wait.
@@ -316,20 +322,62 @@ pub enum SyncWait {
     TimedOut(Box<PendingChild>),
 }
 
+/// One drain step of a sync run.
+enum DrainStep {
+    /// EOF, a read error or an already-closed pipe: the handle is finished.
+    Done,
+    /// Bytes were appended to the stream buffer.
+    Data,
+}
+
+/// Read one chunk from `handle` into `buf`.
+///
+/// A missing handle reports [`DrainStep::Done`]. Read errors end the stream
+/// silently, matching the historical `read_to_end` behavior (the caller still
+/// gets the exit code and everything read so far).
+async fn drain_once<R>(handle: &mut Option<R>, buf: &mut Vec<u8>) -> DrainStep
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let Some(reader) = handle.as_mut() else {
+        return DrainStep::Done;
+    };
+    let mut chunk = [0u8; 8192];
+    match reader.read(&mut chunk).await {
+        Ok(0) | Err(_) => DrainStep::Done,
+        Ok(n) => {
+            buf.extend_from_slice(&chunk[..n]);
+            DrainStep::Data
+        }
+    }
+}
+
 impl CommandRunner {
     /// Run a `tokio::process::Command` with a timeout, capturing stdout/stderr.
+    ///
+    /// Both pipes are drained **concurrently with the wait** (F5-P2): a child
+    /// whose output exceeds the anonymous-pipe buffer (≈64 KB on Windows)
+    /// blocks on its write end and never exits while nobody reads, which made a
+    /// 0.2 s command with a 205 KB output look like a 30 s timeout and get
+    /// converted to a background command. The deadline covers the whole drain,
+    /// so a pipe held open by a detached grandchild can no longer stall the call
+    /// past its timeout.
     ///
     /// Unlike the historical kill-on-timeout helper, a timeout here is
     /// **non-destructive**: the still-running child (and its pipe handles) is
     /// returned as [`SyncWait::TimedOut`] so the caller can hand it to the
     /// Monitor machinery (A1: sync timeout converts to a background command).
-    /// `Err` is reserved for spawn/stdin failures.
+    /// Everything read before the timeout travels with it in
+    /// [`PendingChild::stdout_pre`]/`stderr_pre`, so no byte is lost and none is
+    /// read twice. `Err` is reserved for spawn/stdin failures.
     pub async fn run_with_timeout(
         cmd: &mut tokio::process::Command,
         timeout_secs: u64,
         stdin_content: Option<&str>,
     ) -> Result<SyncWait, String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         if stdin_content.is_some() {
             cmd.stdin(std::process::Stdio::piped());
@@ -355,47 +403,77 @@ impl CommandRunner {
         }
 
         let pid = child.id();
-        let stdout_handle = child.stdout.take();
-        let stderr_handle = child.stderr.take();
+        let mut stdout_handle = child.stdout.take();
+        let mut stderr_handle = child.stderr.take();
+        let mut stdout_pre: Vec<u8> = Vec::new();
+        let mut stderr_pre: Vec<u8> = Vec::new();
+        let mut status: Option<std::process::ExitStatus> = None;
 
-        let status = match tokio::time::timeout(
-            tokio::time::Duration::from_secs(timeout_secs),
-            child.wait(),
-        )
-        .await
-        {
-            Ok(result) => result.map_err(|e| format!("Failed to execute command: {}", e))?,
-            Err(_) => {
-                // Timeout: hand the live child back instead of killing it.
-                return Ok(SyncWait::TimedOut(Box::new(PendingChild {
-                    child,
-                    pid,
-                    stdout: stdout_handle,
-                    stderr: stderr_handle,
-                })));
-            }
-        };
+        let deadline = tokio::time::sleep(tokio::time::Duration::from_secs(timeout_secs));
+        tokio::pin!(deadline);
 
-        let read_stdout = async {
-            let mut buf = Vec::new();
-            if let Some(mut reader) = stdout_handle {
-                let _ = reader.read_to_end(&mut buf).await;
+        // `read` and `Child::wait` are both documented cancel-safe, so an
+        // abandoned branch never loses a byte or an exit status.
+        enum Step {
+            Timeout,
+            StdoutDone,
+            StderrDone,
+            Exited(std::process::ExitStatus),
+            Progress,
+        }
+
+        loop {
+            if status.is_some() && stdout_handle.is_none() && stderr_handle.is_none() {
+                break;
             }
-            buf
-        };
-        let read_stderr = async {
-            let mut buf = Vec::new();
-            if let Some(mut reader) = stderr_handle {
-                let _ = reader.read_to_end(&mut buf).await;
+
+            // Only plain values leave this block: the handles and the child stay
+            // borrowed inside it, so the timeout branch below can still move
+            // them into `PendingChild`.
+            let step = {
+                tokio::select! {
+                    biased;
+                    _ = &mut deadline => Step::Timeout,
+                    drained = drain_once(&mut stdout_handle, &mut stdout_pre),
+                        if stdout_handle.is_some() => match drained {
+                            DrainStep::Done => Step::StdoutDone,
+                            DrainStep::Data => Step::Progress,
+                        },
+                    drained = drain_once(&mut stderr_handle, &mut stderr_pre),
+                        if stderr_handle.is_some() => match drained {
+                            DrainStep::Done => Step::StderrDone,
+                            DrainStep::Data => Step::Progress,
+                        },
+                    waited = child.wait(), if status.is_none() => match waited {
+                        Ok(exit_status) => Step::Exited(exit_status),
+                        Err(e) => return Err(format!("Failed to execute command: {}", e)),
+                    },
+                }
+            };
+
+            match step {
+                Step::Timeout => {
+                    // Timeout: hand the live child back instead of killing it.
+                    return Ok(SyncWait::TimedOut(Box::new(PendingChild {
+                        child,
+                        pid,
+                        stdout: stdout_handle,
+                        stderr: stderr_handle,
+                        stdout_pre,
+                        stderr_pre,
+                    })));
+                }
+                Step::StdoutDone => stdout_handle = None,
+                Step::StderrDone => stderr_handle = None,
+                Step::Exited(exit_status) => status = Some(exit_status),
+                Step::Progress => {}
             }
-            buf
-        };
-        let (stdout, stderr) = tokio::join!(read_stdout, read_stderr);
+        }
 
         Ok(SyncWait::Finished(CommandOutput {
-            stdout,
-            stderr,
-            exit_code: status.code(),
+            stdout: stdout_pre,
+            stderr: stderr_pre,
+            exit_code: status.and_then(|status| status.code()),
         }))
     }
 

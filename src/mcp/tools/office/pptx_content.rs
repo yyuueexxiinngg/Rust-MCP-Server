@@ -3200,6 +3200,7 @@ fn renumber_points(cache: &mut XmlElement, count: usize) {
 /// `c:numCache` gets its `c:ptCount`. `c:cat` and the inline `c:tx` stay.
 fn rewrite_category_family(root: &mut XmlElement, plan: &ChartPlan) -> Result<(), String> {
     verify_chart_series_count(root, plan)?;
+    write_series_category_caches(root, plan);
     let count = plan.value_count();
     for (index, series) in chart_series_mut(root).into_iter().enumerate() {
         let column = column_name(2 + index);
@@ -3216,6 +3217,58 @@ fn rewrite_category_family(root: &mut XmlElement, plan: &ChartPlan) -> Result<()
         set_pt_count(cache, count);
     }
     Ok(())
+}
+
+/// Adds the per-series category cache the generator does not write (F3-03).
+///
+/// `ppt-rs 0.2` writes the labels only into the category axis
+/// (`c:catAx/c:strRef/c:strCache`) and the embedded workbook
+/// (`generator/charts/xml.rs` `generate_series_data` has no `c:cat`, only the
+/// pie/doughnut generators inline one), so a produced chart had no `c:ser/c:cat`
+/// at all while every PowerPoint-authored chart has one. The cache points at
+/// the workbook column the family writes its labels into (`A2:A{count+1}`) and
+/// carries the same point count, so the part matches PowerPoint's shape and
+/// [`write_category_caches`] has a per-series target to rewrite.
+///
+/// Insert-only-if-missing: a part that already carries the cache (a
+/// PowerPoint-authored deck) is left untouched, which keeps the pass
+/// idempotent.
+fn write_series_category_caches(root: &mut XmlElement, plan: &ChartPlan) {
+    let count = plan.value_count();
+    let formula = format!("Sheet1!$A$2:$A${}", count + 1);
+    for series in chart_series_mut(root) {
+        if child_of(series, "cat").is_some() {
+            continue;
+        }
+        let mut cat = XmlElement::new("c:cat");
+        let mut str_ref = XmlElement::new("c:strRef");
+        let mut formula_node = XmlElement::new("c:f");
+        formula_node.text = formula.clone();
+        str_ref.add_child(formula_node);
+        let mut cache = XmlElement::new("c:strCache");
+        set_pt_count(&mut cache, count);
+        for (index, category) in plan.categories.iter().enumerate() {
+            let mut point = XmlElement::new("c:pt");
+            point.set_attr("idx", &index.to_string());
+            let mut text = XmlElement::new("c:v");
+            text.text = category.clone();
+            point.add_child(text);
+            cache.add_child(point);
+        }
+        str_ref.add_child(cache);
+        cat.add_child(str_ref);
+        // Schema position (CT_*Ser): `c:cat` follows `c:dLbls`/`c:errBars`/
+        // `c:trendline` and precedes `c:val`. The generator nests the series
+        // name in `<c:title>`, which is not part of the sequence table, so the
+        // cache is inserted before `c:val` directly instead of ranking the
+        // unknown element (that would move the other passes' inserts).
+        let position = series
+            .children
+            .iter()
+            .position(|child| child.local_name == "val")
+            .unwrap_or(series.children.len());
+        series.children.insert(position, cat);
+    }
 }
 
 /// Scatter family (§3.2): `c:xVal` keeps the generator's numeric A column;
@@ -5114,9 +5167,10 @@ mod tests {
     #[test]
     fn test_postprocess_chart_xml_diff_is_limited_to_allowed_fields() {
         // §6.2 重点回归点 ②: for the default parameters the category family
-        // may only differ in the `c:f` texts, the `c:pt@idx` values and the
-        // added `c:ptCount`; for scatter the same holds (only the y/name
-        // columns legitimately change).
+        // may only differ in the `c:f` texts, the `c:pt@idx` values, the added
+        // `c:ptCount` and the `c:cat` cache F3-03 adds to series that lack one;
+        // for scatter the same holds (only the y/name columns legitimately
+        // change).
         let tmp = temp_dir();
         for (json, chart_type) in [
             (
@@ -5157,7 +5211,11 @@ mod tests {
     /// rewrite masked: `c:f` texts, `c:pt@idx` and `c:ptCount` elements.
     fn canonical_masking_rewritten_fields(xml: &str) -> String {
         fn mask(node: &mut XmlElement) {
-            node.children.retain(|child| child.local_name != "ptCount");
+            // `c:cat` is the cache F3-03 adds to series that lack one; it is
+            // dropped on both sides so the comparison still catches every
+            // rewrite of a field that already existed.
+            node.children
+                .retain(|child| child.local_name != "ptCount" && child.local_name != "cat");
             if node.local_name == "f" {
                 node.text = "#".to_string();
             }
@@ -5503,6 +5561,50 @@ mod tests {
                 assert_eq!(content, expected, "{context}: {name} differs");
             }
         }
+    }
+
+    /// F3-03: the category family's series carry the labels in their own
+    /// `c:cat` cache (the generator writes them only on the axis and in the
+    /// workbook), pointing at the workbook column the family fills.
+    #[test]
+    fn test_f3_03_category_family_series_get_a_category_cache() {
+        let tmp = temp_dir();
+        let json = r#"[{"type":"chart","chart_type":"bar","categories":["甲","乙","丙"],
+                       "series":[{"name":"s1","values":[1.0,2.0,3.0]},{"name":"s2","values":[4.0,5.0,6.0]}]}]"#;
+        let (_, plan) = apply_elements(SlideContent::new("T"), Some(&elements(json)), 0, tmp.path())
+            .expect("mapping");
+        let plan = plan.expect("chart plan");
+        let raw = chart_part_xml(
+            ChartType::Bar,
+            &["甲", "乙", "丙"],
+            &[("s1", &[1.0, 2.0, 3.0]), ("s2", &[4.0, 5.0, 6.0])],
+        );
+        assert_eq!(raw.matches("<c:cat>").count(), 0, "{raw}");
+
+        let updated = postprocess_chart_xml(&raw, &plan.charts[0]).expect("chart pass");
+        // one cache per series, before that series' `c:val`
+        assert_eq!(updated.matches("<c:cat>").count(), 2, "{updated}");
+        let cat_caches: Vec<&str> = updated
+            .split("<c:cat>")
+            .skip(1)
+            .map(|rest| rest.split("</c:cat>").next().unwrap_or_default())
+            .collect();
+        for cache in &cat_caches {
+            assert!(cache.contains("<c:f>Sheet1!$A$2:$A$4</c:f>"), "{cache}");
+            for label in ["甲", "乙", "丙"] {
+                assert!(cache.contains(&format!("<c:v>{label}</c:v>")), "{cache}");
+            }
+            assert!(cache.contains(r#"<c:ptCount val="3""#), "{cache}");
+        }
+        // schema order: `c:cat` sits between `c:dLbls` and `c:val`
+        let first = updated.find("<c:cat>").unwrap();
+        assert!(updated.find("<c:dLbls>").unwrap() < first, "{updated}");
+        assert!(first < updated.find("<c:val>").unwrap(), "{updated}");
+
+        // insert-only-if-missing: a second pass adds nothing
+        let twice = postprocess_chart_xml(&updated, &plan.charts[0]).expect("second pass");
+        assert_eq!(twice.matches("<c:cat>").count(), 2, "{twice}");
+        assert_eq!(canonical_xml(&updated), canonical_xml(&twice), "{twice}");
     }
 
     #[test]

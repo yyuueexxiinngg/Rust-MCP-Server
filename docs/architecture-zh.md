@@ -112,7 +112,7 @@ WebUI 提供了一个现代化的控制面板来管理 MCP 服务器。
 #### 查询与数据类（1 个工具）
 | 工具名 | 描述 | 危险操作 | 工作目录限制 |
 |--------|------|----------|-------------|
-| `Git` | 运行 git 命令（status、diff、log、show、branch、tag、blame、init、add、commit、config、checkout、merge、reset、stash、remote、clone、fetch、pull、push），无论是否安装系统 git：`engine=auto`（默认）装有系统 git 时走系统 git、否则回落内置 libgit2 引擎；`engine=libgit2`/`engine=system` 强制单一引擎。读操作支持 path/rev 过滤、max_count、format/stat/cached 与 blame 行区间；写与网络操作需显式开启（`git_allow_write`/`git_allow_network`，默认均 false），且一律走内置引擎。网络远端仅 https 或本地路径（过 SSRF 校验；可选 `git_allowed_hosts` 白名单）；读路径不受限，写路径必须在工作目录内。引擎进程级导出 `GIT_CONFIG_NOSYSTEM=1`（Bash/Python 子进程会继承）。 | 是 | 读否 / 写·网络是 |
+| `Git` | 运行 git 命令（status、diff、log、show、branch、tag、blame、init、add、commit、config、checkout、merge、reset、stash、remote、clone、fetch、pull、push），无论是否安装系统 git：`engine=auto`（默认）装有系统 git 时走系统 git、否则回落内置 libgit2 引擎；`engine=libgit2`/`engine=system` 强制单一引擎。读操作支持 path/rev 过滤、max_count、format/stat/cached 与 blame 行区间；写与网络操作需显式开启（`git_allow_write`/`git_allow_network`，默认均 false），且一律走内置引擎。网络远端仅 https 或本地路径（过 SSRF 校验；可选 `git_allowed_hosts` 白名单）；读路径不受限，写路径必须在工作目录内。两引擎与 git CLI 读取同一配置链（系统级/用户级/仓库级 gitconfig，含 `core.autocrlf`）。 | 是 | 读否 / 写·网络是 |
 
 #### 系统工具类（3 个工具）
 | 工具名 | 描述 | 危险操作 | 工作目录限制 |

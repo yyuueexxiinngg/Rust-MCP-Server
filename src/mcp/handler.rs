@@ -297,7 +297,7 @@ impl McpHandler {
 
     #[tool(
         name = "Git",
-        description = "Run git commands (status, diff, log, show, branch, tag, blame, init, add, commit, config, checkout, merge, reset, stash, remote, clone, fetch, pull, push) with or without a system git install: engine=auto (default) uses system git when available and falls back to the built-in libgit2 engine; engine=libgit2 or engine=system forces one engine. Reads use rev/path filters, max_count, format/stat/cached and blame line ranges; the system engine maps the same structured parameters (rev, cached, format, stat, context_lines, max_chars, all), and an unresolvable rev or path is an explicit error. Writes are opt-in (--git-allow-write / MCP_GIT_ALLOW_WRITE / config.json \"git_allow_write\") and always run on the built-in engine: init, add (paths/all), commit (message, all, author_name/author_email; completes an in-progress merge with both parents), branch and tag create/delete (name/create/delete/force/start_point), config (get/set repository-level user.name and user.email; core.autocrlf readable), checkout (target, create, start_point, force), merge (rev; sub_action start|continue|abort; a conflict keeps MERGE_HEAD and is finished by commit or merge continue), reset (rev, mode soft|mixed|hard), stash (sub_action list|push|pop|apply|show|drop; a conflicted pop keeps the stash entry for a later drop). Network actions are opt-in too (--git-allow-network / MCP_GIT_ALLOW_NETWORK / \"git_allow_network\") and accept only https remotes or local paths (fetch/pull/push local endpoints must be inside the working directory; clone sources may be any local path): clone (url/dest/branch), fetch, pull (remote/branch/ff_only), push (remote/refspecs/force), remote (list/add). Every https URL passes the SSRF check and, when git_allowed_hosts is set, the host allow-list; auth{username,password} credentials are never echoed. Read paths are unrestricted; write paths must stay inside the working directory."
+        description = "Run git commands (status, diff, log, show, branch, tag, blame, init, add, commit, config, checkout, merge, reset, stash, remote, clone, fetch, pull, push) with or without a system git install: engine=auto (default) uses system git when available and falls back to the built-in libgit2 engine; engine=libgit2 or engine=system forces one engine. Reads use rev/path filters, max_count, format/stat/cached and blame line ranges; the system engine maps the same structured parameters (rev, cached, format, stat, context_lines, max_chars, all), and an unresolvable rev or path is an explicit error. Writes are opt-in (--git-allow-write / MCP_GIT_ALLOW_WRITE / config.json \"git_allow_write\") and always run on the built-in engine: init, add (paths/all), commit (message, all, author_name/author_email; completes an in-progress merge with both parents), branch and tag create/delete (name/create/delete/force/start_point), config (get/set repository-level user.name and user.email; core.autocrlf readable), checkout (target, create, start_point, force), merge (rev; sub_action start|continue|abort; a conflict keeps MERGE_HEAD and is finished by commit or merge continue), reset (rev, mode soft|mixed|hard), stash (sub_action list|push|pop|apply|show|drop; a conflicted pop keeps the stash entry for a later drop). Network actions are opt-in too (--git-allow-network / MCP_GIT_ALLOW_NETWORK / \"git_allow_network\") and accept only https remotes or local paths (fetch/pull/push local endpoints must be inside the working directory; clone sources may be any local path): clone (url/dest/branch), fetch, pull (remote/branch/ff_only), push (remote/refspecs/force), remote (add; listing remotes is a read action and stays enabled). Every https URL passes the SSRF check and, when git_allowed_hosts is set, the host allow-list; auth{username,password} credentials are never echoed. Read paths are unrestricted; write paths must stay inside the working directory."
     )]
     async fn git_ops(
         &self,
@@ -354,7 +354,7 @@ impl McpHandler {
 
     #[tool(
         name = "Archive",
-        description = "Create, extract, list, or append archives. Formats: zip (deflate/zstd/bzip2/none compression + AES-256 create/extract), 7z (LZMA2 create + AES-256; extract/list; no append), tar, tar.gz/tgz, tar.zst, tar.xz, tar.bz2, and single-file gz/xz/bz2/zst streams. Extract supports include filtering and overwrite=false; list supports list_limit; create supports exclude patterns and a size budget; operations time out after 600s (timeout_secs, 0 = no timeout). 7z header encryption is best-effort: small archives may keep a plaintext header (entry names/sizes readable without a password; contents stay AES-256 encrypted). Not supported: RAR, ISO, CAB, multi-volume archives, tar-family encryption. Restricted to working directory."
+        description = "Create, extract, list, or append archives. Formats: zip (deflate/zstd/bzip2/none compression + AES-256 create/extract), 7z (LZMA2 create + AES-256; extract/list; no append), tar, tar.gz/tgz, tar.zst, tar.xz, tar.bz2, and single-file gz/xz/bz2/zst streams (append works for zip and the tar family; single-file streams are rejected). Extract supports include filtering and overwrite=false; list supports list_limit; create supports exclude patterns and a size budget; operations time out after 600s (timeout_secs, 0 = no timeout). 7z header encryption is best-effort: small archives may keep a plaintext header (entry names/sizes readable without a password; contents stay AES-256 encrypted). Not supported: RAR, ISO, CAB, multi-volume archives, tar-family encryption. Restricted to working directory."
     )]
     async fn archive(
         &self,
@@ -690,6 +690,14 @@ impl ServerHandler for McpHandler {
         // Preserve alphabetical ordering (matching original tool_router.list_all() behavior)
         tools.sort_by(|a, b| a.name.cmp(&b.name));
 
+        // A5: drop the non-standard JSON-Schema `format` annotations schemars
+        // emits for Rust integer/float primitives. They assert nothing (the type
+        // and the numeric bounds do), but strict client validators warn about
+        // every unknown format (`unknown format … ignored`).
+        for tool in &mut tools {
+            strip_tool_schema_formats(tool);
+        }
+
         info!(
             "Listing {} enabled tools ({} total)",
             tools.len(),
@@ -746,6 +754,41 @@ impl ServerHandler for McpHandler {
     }
 }
 
+/// Remove every `format` key from a JSON Schema value, recursively.
+///
+/// `schemars` maps Rust integer/float primitives onto non-standard JSON-Schema
+/// formats (`uint`, `double`, `int32`, `uint8`, …). A `format` is an annotation
+/// without assertion semantics — the `type` plus the numeric bounds carry the
+/// contract — but strict client validators report `unknown format … ignored` for
+/// each one, so `tools/list` publishes the schema without them. Types, bounds,
+/// enums, defaults, descriptions and `required` lists are untouched.
+fn strip_schema_formats(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("format");
+            for child in map.values_mut() {
+                strip_schema_formats(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strip_schema_formats(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply [`strip_schema_formats`] to the `inputSchema` of a tool about to be
+/// listed.
+fn strip_tool_schema_formats(tool: &mut Tool) {
+    let mut schema = serde_json::Value::Object((*tool.input_schema).clone());
+    strip_schema_formats(&mut schema);
+    if let serde_json::Value::Object(map) = schema {
+        tool.input_schema = Arc::new(map);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,6 +829,96 @@ mod tests {
         let state = ServerState::new(config.clone());
         let handler = McpHandler::new(state, &config);
         assert!(handler.base_instructions.contains("WebUI"));
+    }
+
+    /// Recursively count occurrences of `key` in a JSON value (A5 helper).
+    fn count_key(value: &serde_json::Value, key: &str) -> usize {
+        match value {
+            serde_json::Value::Object(map) => {
+                usize::from(map.contains_key(key))
+                    + map.values().map(|child| count_key(child, key)).sum::<usize>()
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().map(|child| count_key(child, key)).sum()
+            }
+            _ => 0,
+        }
+    }
+
+    /// A5: the `tools/list` schemas must not carry the non-standard `format`
+    /// annotations schemars derives for Rust integer/float primitives
+    /// (`uint`/`double`/`int32`/…) — strict client validators warn on each one —
+    /// while every other schema property stays byte-identical, and the listed
+    /// tool count is unchanged.
+    #[tokio::test]
+    async fn a5_listed_tool_schemas_drop_format_annotations_only() {
+        let config = create_test_config();
+        let state = ServerState::new(config.clone());
+        // Register every tool as enabled (the production startup path).
+        state.init_tools(crate::mcp::tools::get_all_tools()).await;
+        let handler = McpHandler::new(state, &config);
+
+        // Raw proc-macro schemas (pre-strip), keyed by tool name.
+        let raw: std::collections::HashMap<String, serde_json::Value> = handler
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| {
+                (
+                    tool.name.to_string(),
+                    serde_json::Value::Object((*tool.input_schema).clone()),
+                )
+            })
+            .collect();
+
+        // A `RequestContext` needs a peer; `list_tools` ignores the context, so
+        // a throwaway service provides one.
+        let (server_transport, _client_transport) = tokio::io::duplex(4096);
+        let running = rmcp::service::serve_directly(
+            McpHandler::new(ServerState::new(config.clone()), &config),
+            server_transport,
+            None,
+        );
+        let context = RequestContext::new(
+            rmcp::model::NumberOrString::Number(1),
+            running.peer().clone(),
+        );
+
+        let listed = handler.list_tools(None, context).await.expect("tool listing");
+
+        // ③ the full tool set is listed, unchanged in number.
+        assert_eq!(listed.tools.len(), 20, "the listed tool count is unchanged");
+        assert_eq!(listed.tools.len(), crate::mcp::tools::TOOLS.len());
+
+        let mut stripped = 0usize;
+        for tool in &listed.tools {
+            let schema = serde_json::Value::Object((*tool.input_schema).clone());
+            // ① no `format` key anywhere in the published schema.
+            assert_eq!(
+                count_key(&schema, "format"),
+                0,
+                "tool {} still advertises a format: {}",
+                tool.name,
+                schema
+            );
+            // ② everything else is identical: the raw schema with its formats
+            // stripped must equal the published one exactly.
+            let raw_schema = raw
+                .get(tool.name.as_ref())
+                .unwrap_or_else(|| panic!("tool {} has no router schema", tool.name));
+            let mut expected = raw_schema.clone();
+            strip_schema_formats(&mut expected);
+            assert_eq!(
+                schema, expected,
+                "tool {}: only format keys may differ",
+                tool.name
+            );
+            stripped += count_key(raw_schema, "format");
+        }
+        assert!(
+            stripped > 0,
+            "the fixture is meaningless if no format annotation existed"
+        );
     }
 
     /// Registration chain lock: every TOOLS entry (single source of truth for

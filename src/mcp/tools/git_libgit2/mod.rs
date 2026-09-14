@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 /// 只读/写/网络 action 入口；由 `git_ops` 在 `spawn_blocking` 内调用（git2 为阻塞库）。
 pub fn execute(action: &str, params: &GitOpsParams, working_dir: &Path) -> Result<String, String> {
     reject_cli_options(params)?;
-    isolate_system_config();
     match classify_git_action(action, params)? {
         GitActionClass::Write => {
             if action == "init" {
@@ -52,24 +51,17 @@ pub fn execute(action: &str, params: &GitOpsParams, working_dir: &Path) -> Resul
     }
 }
 
-/// 把系统级 git 配置排除在内置引擎之外：`GIT_CONFIG_NOSYSTEM=1` 由 libgit2 在
-/// 每次构建仓库配置链时读取（libgit2 `repository.c` 的 `config_path_system`），
-/// 但**仅在仓库以 `FROM_ENV` 打开时生效**（见 [`open_repository`]）。
-/// 用户级（global）配置有意保留：无系统 git 时它是 `user.name`/`user.email`
-/// 的唯一来源之一（另一个是 `config` action）。已显式设置该环境变量的用户不受影响。
-fn isolate_system_config() {
-    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
-        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-    }
-}
-
 /// 打开（自 `path` 向上发现）仓库：显式路径 + `FROM_ENV`（跨文件系统搜索与
 /// `Repository::discover` 的既有语义一致）。
 ///
-/// `FROM_ENV` 是 libgit2 读取 `GIT_CONFIG_NOSYSTEM` / `GIT_CONFIG_GLOBAL` /
-/// `GIT_CONFIG_SYSTEM` 的前提（`config_path_*` 仅在 `repo->use_env` 时查询这些
-/// 环境变量），也是 git 的既有语义；显式路径与空 ceiling 列表使 `GIT_DIR`
-/// 不参与发现，`GIT_WORK_TREE` 若被设置则由写路径的仓库根校验兜底。
+/// `FROM_ENV` 让 libgit2 与 git CLI 处于同一配置视图：系统级、用户级与仓库级
+/// gitconfig 依序读取，用户显式设置的 `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_SYSTEM`
+/// / `GIT_CONFIG_NOSYSTEM` 同样生效（`config_path_*` 仅在 `repo->use_env` 时查询
+/// 这些环境变量）。0.6.0 修复前这里额外把 `GIT_CONFIG_NOSYSTEM=1` 注入**进程
+/// 环境**，使内置引擎丢掉机器级 `core.autocrlf`（Git for Windows 常见默认），
+/// `diff` 与用户 `git diff` 的行尾归一化口径不一致（F6-P2-1）。显式路径与空
+/// ceiling 列表使 `GIT_DIR` 不参与发现，`GIT_WORK_TREE` 若被设置则由写路径的
+/// 仓库根校验兜底。
 fn open_repository(path: &Path) -> Result<git2::Repository, git2::Error> {
     git2::Repository::open_ext(
         path,

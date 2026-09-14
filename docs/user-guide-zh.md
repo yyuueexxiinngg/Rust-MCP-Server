@@ -599,10 +599,10 @@ AI 短期内存便签本。便签仅保存在内存中，30 分钟无操作后�
 - `system`：强制 git CLI；其不能执行的 action 返回 `Action '<x>' is not supported by the system engine…`，不再是「Invalid git action」。
 - 写与网络操作一律走内置引擎（显式 `engine="system"` 配写/网络操作时返回明确错误，绝不静默回落）；`options` 透传（附加 git CLI 参数）需要 `engine="system"`，否则返回迁移指引。
 
-**两引擎参数对齐（0.6.0）：** `engine=auto`（默认）在装有系统 git 时走 git CLI，但**结构化参数在两引擎语义一致**：`rev`（log/show/diff 的版本过滤，非法 rev 明确报错而非静默回落 HEAD）、`cached`（`git diff --cached`）、`format`（status porcelain / log oneline|medium）、`stat`、`context_lines`、`max_chars`、`branch all`。`diff` 默认（无 `rev`/`cached`）为 **HEAD↔工作区**（含已暂存改动），与内置引擎和本文档一致；内置引擎的提交时间戳按提交自身时区渲染（如 `+0800`）。
+**两引擎参数对齐（0.6.0）：** `engine=auto`（默认）在装有系统 git 时走 git CLI，但**结构化参数在两引擎语义一致**：`rev`（log/show/diff 的版本过滤，非法 rev 明确报错而非静默回落 HEAD）、`cached`（`git diff --cached`）、`format`（status porcelain / log oneline|medium）、`stat`、`context_lines`、`max_chars`、`branch all`。`diff` 默认（无 `rev`/`cached`）为 **HEAD↔工作区**（含已暂存改动），与内置引擎和本文档一致；内置引擎的提交时间戳按提交自身时区渲染（如 `+0800`）。**配置视图一致（0.6.0 修复）**：两引擎与用户自己的 `git` 读取同一条配置链（系统级 + 用户级 + 仓库级 gitconfig），因此 `core.autocrlf` 等行尾策略在两侧与 `git diff` 完全一致（修复前内置引擎注入进程级 `GIT_CONFIG_NOSYSTEM=1`、system 引擎对子进程置空 `GIT_CONFIG_GLOBAL/SYSTEM`，会让 CRLF 工作树在 `diff` 里按原始行尾计数）。
 
 **操作全集（20 个）：**
-- 读：`status`（`format`：`default` 或 `porcelain`——porcelain 输出 `XY<space>PATH` 行，清洁仓库输出 `## clean`；default 形式附分支/上游 ahead-behind 与已暂存/未暂存/未跟踪分组）、`diff`（`rev` 默认 HEAD↔工作区、`cached` 暂存区 vs HEAD、`stat`、`context_lines` 默认 3 / 上限 20、`path`、`max_chars`）、`log`（`rev`、`max_count` 默认 50 / 上限 1000、`format` oneline|medium、`path`；`max_chars` 同样截断其输出）、`show`（`rev`、`stat`、`max_chars`）、`blame`（`file_path` 必需、`rev`、`start_line`/`end_line`）、`branch` 列表（`all` 默认 true，含远程跟踪分支）、`tag` 列表、`remote` 列表。
+- 读：`status`（`format`：`default` 或 `porcelain`——porcelain 输出 `XY<space>PATH` 行，清洁仓库两引擎均输出 `## clean`；default 形式附分支/上游 ahead-behind 与已暂存/未暂存/未跟踪分组）、`diff`（`rev` 默认 HEAD↔工作区、`cached` 暂存区 vs HEAD、`stat`、`context_lines` 默认 3 / 上限 20、`path`、`max_chars`）、`log`（`rev`、`max_count` 默认 50 / 上限 1000、`format` oneline|medium、`path`；`max_chars` 同样截断其输出）、`show`（`rev`、`stat`、`max_chars`）、`blame`（`file_path` 必需、`rev`、`start_line`/`end_line`）、`branch` 列表（`all` 默认 true，含远程跟踪分支）、`tag` 列表、`remote` 列表。
 - 写（需开启）：`init`（`initial_branch`）、`add`（`paths` 和/或 `all`）、`commit`（`message` 必需、`all`、`author_name`/`author_email`）、`branch` 建/删（`name`、`create`、`delete`、`force`、`start_point`）、`tag` 建/删（`name`、`delete`；给 `message` 即附注标签）、`config`（get/set；可写 `user.name`/`user.email`，可读 `core.autocrlf`；仓库级）、`checkout`（`target`、`create`、`start_point`、`force`）、`merge`（`rev`、`sub_action` start|continue|abort、`no_ff`）、`reset`（`rev`、`mode` soft|mixed|hard）、`stash`（`sub_action` list|push|pop|apply|show|drop、`message`、`index`）。
 - 网络（需开启）：`clone`（`url`、`dest`、`branch`）、`fetch`（`remote`）、`pull`（`remote`、`branch`、`ff_only`）、`push`（`remote`、`refspecs`、`force`）、`remote` add（`name`、`url`）。
 
@@ -626,10 +626,10 @@ AI 短期内存便签本。便签仅保存在内存中，30 分钟无操作后�
 - 写/网络调用另有最小卡死护栏：最多允许 3 个已超时却仍在运行的操作；更多写/网络调用最多等 10 s 待其结束，超时即拒绝并给出指引。
 
 **与 git CLI 的行为差异（如实声明）：**
-- libgit2 不执行客户端 hooks、外部 diff/merge driver 与 LFS smudge/clean filter（clone 一个 LFS 仓库得到的是指针文件）；没有 Git-for-Windows 的 `core.autocrlf` 默认值，未配置时行尾按原样提交。
+- libgit2 不执行客户端 hooks、外部 diff/merge driver 与 LFS smudge/clean filter（clone 一个 LFS 仓库得到的是指针文件）；行尾策略取自与 git CLI 相同的配置链（系统级/用户级/仓库级 gitconfig，含 Git-for-Windows 常见的系统级 `core.autocrlf=true`），未配置时行尾按原样提交/比较。
 - 身份取自仓库/全局配置或 `author_*` 参数；无系统 git 的机器上用 `config`（`user.name`/`user.email`）持久化。
-- 内置引擎设置 `GIT_CONFIG_NOSYSTEM=1`，不读系统级 git 配置。该变量为进程级：此后经 `Bash` 工具启动的子进程会继承它，同样看不到系统级 git 配置。
-- 空仓库：对没有任何提交的仓库执行 `diff cached=true` 返回 `Repository has no commits yet; create the first commit first.`（CLI 会展示 index vs 空树）；`status` 报告 "no commits yet"。
+- 两引擎都不改动进程环境，也不屏蔽用户级/系统级 git 配置：内置引擎与 system 引擎和用户自己的 `git` 使用同一条配置链（0.6.0 修复；修复前内置引擎注入进程级 `GIT_CONFIG_NOSYSTEM=1`，Bash/Python 子进程会继承并连带丢失机器级行尾策略，system 引擎则对子进程置空 `GIT_CONFIG_GLOBAL/SYSTEM`，导致 `diff` 与 `git diff` 的插入/删除计数不一致）。
+- 空仓库（引擎差异如实声明）：对没有任何提交的仓库执行 `diff cached=true`，内置引擎返回 `Repository has no commits yet; create the first commit first.`，system 引擎按 CLI 语义展示 index vs 空树（无暂存时无输出）；`status` 报告 "no commits yet"。
 - `stash` 固定作用于 `stash@{0}`；`index=true` 仅对 `pop`/`apply` 有效（恢复索引），对 `push` 返回拒绝。`pop` 冲突时保留该条目——解决并暂存后用 `drop` 删除。
 - `merge` 冲突保留 MERGE_HEAD：用 `commit`（双亲为 HEAD 与 MERGE_HEAD）或 `merge sub_action=continue` 收尾，用 `sub_action=abort` 回滚；无合并进行中调用 continue/abort 返回明确错误。`pull` 冲突同规则。
 
@@ -766,7 +766,7 @@ AI 短期内存便签本。便签仅保存在内存中，30 分钟无操作后�
 **参数：**
 - `command_id` (string): Bash 以 `async=true` 执行时返回的命令 ID（必填）。同步超时转换而来的后台命令同样以此跟踪
 - 命令以 `description` 启动时，每次 `wait`/`stream`/`signal` 响应头部都会回显 `description: …`
-- `operation` (string, 可选): `"stream"`、`"wait"`（默认）或 `"signal"`。**`stream` 对已结束的命令立即返回**（缓冲输出 + 终态行 `[completed] Command already completed with …`），不再阻塞到调用 timeout
+- `operation` (string, 可选): `"stream"`、`"wait"`（默认）或 `"signal"`。**`stream` 对已结束的命令立即返回**（缓冲输出 + 终态行 `[completed] Command already completed with …`），不再阻塞到调用 timeout；对**运行中**的命令则在 `timeout`（stream 默认 30 s）内持续跟随新输出，超时后返回已缓冲内容并附 `[timeout] Monitor timed out after N lines`（跟随语义，非缺陷）
 - `timeout` (number, 可选): 超时秒数（wait 默认 60，stream 默认 30）
 - `signal` (string, 可选): `signal` 操作发送的信号：`"terminate"`（默认；SIGTERM）、`"kill"`（SIGKILL）、`"interrupt"`（SIGINT）。Windows 上三值均强制终止进程树（`taskkill /T /F`）；未知值返回错误
 - `max_lines` (number, 可选): stream 模式最多返回的输出行数（默认 100）
@@ -778,6 +778,8 @@ AI 短期内存便签本。便签仅保存在内存中，30 分钟无操作后�
 
 > **完整输出**：当异步命令输出超过 `max_output_chars` 时，`wait`/`stream` 响应会在命令退出后附 `[Full output saved]` 块（含 `output_path`、`next_step` 与 `cleanup` 提醒）；运行中尚未落盘时不附。
 
+> **命令状态保留期**：命令状态在**最后一次活动后 300 s**由后台周期任务（每 60 s 一次）清理——保留期内 `wait`/`stream`/`signal` 正常；过期后 `wait` 返回 `Command '<id>' has been cleaned up`、`stream`/`signal` 返回 `Command not found: <id>`。全量输出快照另有 30 分钟 TTL（见上）。运行中的命令（含同步超时转换而来的后台命令）不会被清理。
+
 ### Office 工具
 
 #### Office
@@ -786,7 +788,7 @@ AI 短期内存便签本。便签仅保存在内存中，30 分钟无操作后�
 **路径策略：** `read` 不受工作目录限制；`create`/`create_from_template` 与全部编辑操作限制在工作目录内（`template_path`、`image_path`、`merge_paths` 与 `blocks`/`elements` 内图片路径的每一项同样受限）。
 
 **operation 全集（27 个）：**
-- `read`：提取文本、图片或结构化信息。`read_mode` 按族作用域——docx：`text`（默认）| `with_images` | `images` | `outline` | `comments` | `info` | `paragraph` | `search`；pptx：`text` | `images` | `outline` | `info` | `layouts` | `search`；xlsx/ipynb：`text` | `info`；pdf：`text` | `images` | `info`；doc/ppt/xls 保留旧的 `text`/`images`/`with_images`。`sheet_name` 指定 XLS/XLSX 工作表；`image_dpi`（默认 150）与 `image_format`（png/jpg）控制 PDF/PPTX 页面渲染；`password` 解锁加密 PDF；`page_index` 在 `read_mode="text"` 时只返回该页文本（越界响亮报错，其它 read_mode/族收到它会显式报错）。图片交付在 meta 中记录 `delivered_format`，渲染的 PDF 页另记录 `method`（`pdfium`/`poppler`/`embedded_images`）、`fallback_reasons` 与 `image_dpi`；`converted_from` 与 `hint` 仅属 Read 媒体模式。8 MB 门仅作用于渲染页（PDF/PPTX）与经过格式转换路径的图片。
+- `read`：提取文本、图片或结构化信息。`read_mode` 按族作用域——docx：`text`（默认）| `with_images` | `images` | `outline` | `comments` | `info` | `paragraph` | `search`；pptx：`text` | `images` | `outline` | `info` | `layouts` | `search`；xlsx/ipynb：`text` | `info`；pdf：`text` | `images` | `info`；doc/ppt/xls 保留旧的 `text`/`images`/`with_images`。`sheet_name` 指定 XLS/XLSX 工作表；`image_dpi`（默认 150）与 `image_format`（png/jpg）控制 PDF/PPTX 页面渲染；`password` 解锁加密 PDF；`page_index` 在 `read_mode="text"` 时只返回该页文本（越界响亮报错，其它 read_mode/族收到它会显式报错）；**`read_mode="images"` 没有单页形态**——多页 PDF 逐页渲染并**全部**回传图像块（该模式拒绝 `page_index`），图像 token/带宽随页数增长。图片交付在 meta 中记录 `delivered_format`，渲染的 PDF 页另记录 `method`（`pdfium`/`poppler`/`embedded_images`）、`fallback_reasons` 与 `image_dpi`；`converted_from` 与 `hint` 仅属 Read 媒体模式。8 MB 门仅作用于渲染页（PDF/PPTX）与经过格式转换路径的图片。
   - `outline`（DOCX）输出标题树（`#`/`##`… + 段落索引 `[pN]` + 样式名）、全段落清单、表清单（`[tN]` 行列数与首行）、图片计数、段落总数与目录域探测；`[pN]`/`[tN]` 可直接用于 `format_options.target_ref.paragraph_index` 与 `set_cell` 的 `table_index`。
   - `outline`（PPTX）逐页输出布局名、形状清单（`shape[N]`，与 `shape_index` 同一寻址顺序）、表格与备注摘要；段落/标题/幻灯片/每页形状清单按 200 条截断并附提示。
   - `comments`（DOCX）列出批注条目（`id`/`author`/`date`/锚定段落/范围文本，范围文本 512 字符截断）——无批注返回 `count: 0`；锚点不是顶层段落时给出 `paragraph_index: null` 与说明。范围配对为**尽力而为**：按嵌套配对（合法 OOXML 前提下成立），未闭合的范围会持续并入后续段落文本（受 512 字符上限约束）。
@@ -993,7 +995,7 @@ Authorization: Bearer my-secret-token
 
 ### 危险命令黑名单
 
-`Bash` 工具默认阻止 20 种危险命令模式：
+`Bash` 工具默认阻止 22 种危险命令模式：
 
 | ID | 命令 | 描述 |
 |----|------|------|
@@ -1017,6 +1019,8 @@ Authorization: Bearer my-secret-token
 | 18 | powercfg | 电源配置（Windows） |
 | 19 | bcdedit | 启动配置（Windows） |
 | 20 | wevtutil | 事件日志（Windows） |
+| 21 | Remove-Item | PowerShell 递归/强制删除（`-Recurse`/`-Force`，与 `rm -rf` 等价） |
+| 22 | Format-Volume / Clear-Disk / Initialize-Disk / diskpart | PowerShell 卷/磁盘销毁 |
 
 **允许特定命令：**
 ```bash
@@ -1034,9 +1038,9 @@ Authorization: Bearer my-secret-token
 
 ### 命令审查模型
 
-Bash 命令审查基于两条启发式防线——**危险命令黑名单（20 模式）**与**脚本执行启发链**——命中时由两步确认兜底。命令注入模式检测链已按用户批准的决策移除：shell 运算符（`|`、`&&`、`||`、`;`）、命令替换（一般位置的 `$()`、非首位的反引号）与重定向（`<`、`>`）不再触发确认，包含它们的命令普遍直接执行（如 `cat a | grep b`、`echo a && echo b`、`echo $(whoami)`）。
+Bash 命令审查基于两条启发式防线——**危险命令黑名单（22 模式）**与**脚本执行启发链**——命中时由两步确认兜底。命令注入模式检测链已按用户批准的决策移除：shell 运算符（`|`、`&&`、`||`、`;`）、命令替换（一般位置的 `$()`、非首位的反引号）与重定向（`<`、`>`）不再触发确认，包含它们的命令普遍直接执行（如 `cat a | grep b`、`echo a && echo b`、`echo $(whoami)`）。
 
-**仍触发两步确认：** ① 黑名单 20 模式命中——命令以黑名单前缀起始（如 `rm -rf /`、`eval $(whoami)`）；② 脚本执行启发链——解释器/脚本文件包装（`sh evil.sh`、`cmd /C evil.bat`、`source file`、`. file`、反引号开头的命令）与规避形态（裸 TAB、宽 Unicode 空白、`$IFS`）。
+**仍触发两步确认：** ① 黑名单 22 模式命中——命令以黑名单前缀起始（如 `rm -rf /`、`eval $(whoami)`），且检测**感知本次调用的生效 shell**：`shell="powershell"`/`"pwsh"`（或 `shell_path` 指向 PowerShell、`shell_arg=-Command`）时 21/22 两族连**裸 cmdlet**（`Remove-Item -Recurse -Force <dir>`、`Format-Volume`）一起拦截，同名文本在 cmd/sh 下仍只按命令文本匹配、不受影响；② 脚本执行启发链——解释器/脚本文件包装（`sh evil.sh`、`cmd /C evil.bat`、`source file`、`. file`、反引号开头的命令）与规避形态（裸 TAB、宽 Unicode 空白、`$IFS`）。
 
 **已知边界（如实声明）：** 黑名单大多按命令**起始前缀**锚定匹配（少数纯子串模式如 fork 炸弹不受位置限制）。命令串中**非首位**的危险原语——如 `echo ok; rm -rf /`、`cat a | rm -rf /`、`echo $(rm -rf /)`——不会被黑名单拦截，注入确认兜底也已随检测链移除；该暴露为用户批准的设计取舍。缓解恒存：所有命令经 [AUDIT] 审计日志留痕；Bash 默认禁用（minimal 预设不启用、默认 `--disable-tools` 含 Bash）；WebUI 可随时启停工具；`--allow-dangerous-commands` 开启属管理员显式动作。
 

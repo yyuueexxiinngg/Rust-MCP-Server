@@ -765,17 +765,21 @@ fn system_structured_args(action: &str, params: &GitOpsParams) -> Result<Vec<Str
 }
 
 /// Base `git` command for the system engine: no pager, repository as the working
-/// directory, global/system config disabled (no hooks or untrusted configuration
-/// from attacker-controlled repositories).
+/// directory, and the **machine's own configuration chain** left in place, so the
+/// CLI sees exactly what the user's `git` sees.
+///
+/// The former `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM=nul` isolation silently
+/// dropped machine-level settings — most visibly `core.autocrlf=true` from the
+/// Git for Windows system gitconfig — which made `diff` disagree with both the
+/// built-in engine and the user's `git diff` on CRLF worktrees (F6-P2-1). The
+/// repository-local config (`.git/config`) was always read by this subprocess, so
+/// the isolation never covered repository-controlled settings anyway.
 fn git_base_command(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("--no-pager");
     cmd.current_dir(repo);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    let null_device = if cfg!(windows) { "nul" } else { "/dev/null" };
-    cmd.env("GIT_CONFIG_GLOBAL", null_device);
-    cmd.env("GIT_CONFIG_SYSTEM", null_device);
     cmd
 }
 
@@ -1068,6 +1072,19 @@ pub async fn git_ops(
         }
     }
 
+    // P3-1: the documented porcelain contract prints `## clean` for a repository
+    // with no changes; the CLI prints nothing there (`--porcelain` without
+    // `--branch`), which made the two engines disagree on the clean-repo form.
+    if action == "status" && response.trim().is_empty() {
+        let porcelain = params
+            .format
+            .as_deref()
+            .is_some_and(|format| format.eq_ignore_ascii_case("porcelain"));
+        if porcelain {
+            response.push_str("## clean\n");
+        }
+    }
+
     // D-03: honour `max_chars` with the same contract as the built-in engine.
     let response = git_libgit2::apply_max_chars(response, params.max_chars);
 
@@ -1248,6 +1265,197 @@ mod tests {
             result.is_ok(),
             "Empty path after strip_prefix should be handled as current directory"
         );
+    }
+
+    /// Pull the `N insertions` / `M deletions` pair out of a `--stat` summary.
+    ///
+    /// Handles both wordings: the git CLI (`3 insertions(+)`) and the built-in
+    /// engine (`3 insertion(s)(+)`). A missing count means zero (git omits it).
+    fn stat_counts(text: &str) -> (u64, u64) {
+        fn number_before(text: &str, needle: &str) -> u64 {
+            let Some(idx) = text.find(needle) else {
+                return 0;
+            };
+            text[..idx]
+                .split(|c: char| !c.is_ascii_digit())
+                .rfind(|part| !part.is_empty())
+                .and_then(|part| part.parse().ok())
+                .unwrap_or(0)
+        }
+        assert!(text.contains("changed"), "not a diffstat: {text}");
+        (
+            number_before(text, "insertion"),
+            number_before(text, "deletion"),
+        )
+    }
+
+    /// F6-P2-1 regression: all three views of one repository must agree —
+    /// `engine=libgit2`, `engine=system` (and `engine=auto`, which routes to the
+    /// CLI when git is installed) and the machine's own `git diff`.
+    ///
+    /// Fixture: a CRLF worktree over an LF blob with one changed line, committed
+    /// while the file still had LF endings. With the machine's `core.autocrlf`
+    /// visible the diff is 1 insertion / 1 deletion; with it hidden (the old
+    /// `GIT_CONFIG_NOSYSTEM=1` process variable plus `GIT_CONFIG_SYSTEM=nul` for
+    /// the CLI) every line counts as changed (3/3). The fixture therefore
+    /// distinguishes the two regimes without hard-coding which one the host uses.
+    #[tokio::test]
+    async fn f6p21_engines_agree_with_local_git_on_crlf_worktree() {
+        let temp = TempDir::new().unwrap();
+        let repo_path = temp.path();
+        init_git_repo(repo_path);
+        std::fs::write(repo_path.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        for args in [
+            vec!["add", "f.txt"],
+            vec!["commit", "-m", "init", "--no-verify"],
+        ] {
+            let out = StdCommand::new("git")
+                .args(&args)
+                .current_dir(repo_path)
+                .output()
+                .expect("git command runs");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        // CRLF worktree (as a `core.autocrlf=true` checkout produces), one line
+        // really changed.
+        std::fs::write(repo_path.join("f.txt"), "one\r\ntwo\r\nCHANGED\r\n").unwrap();
+
+        // The machine's own git, with the machine's own configuration.
+        let local = StdCommand::new("git")
+            .args(["diff", "HEAD", "--stat"])
+            .current_dir(repo_path)
+            .output()
+            .expect("local git diff runs");
+        assert!(local.status.success());
+        let local_counts = stat_counts(&String::from_utf8_lossy(&local.stdout));
+
+        let repo_path_str = repo_path.to_string_lossy().to_string();
+        for engine in ["libgit2", "system", "auto"] {
+            let params = GitOpsParams {
+                repo_path: Some(repo_path_str.clone()),
+                action: "diff".to_string(),
+                engine: Some(engine.to_string()),
+                rev: Some("HEAD".to_string()),
+                stat: Some(true),
+                ..Default::default()
+            };
+            let result = git_ops(Parameters(params), repo_path, GitGates::default())
+                .await
+                .unwrap_or_else(|e| panic!("engine={} diff failed: {}", engine, e));
+            let text = result.content[0]
+                .as_text()
+                .map(|t| t.text.clone())
+                .unwrap_or_default();
+            assert_eq!(
+                stat_counts(&text),
+                local_counts,
+                "engine={} must match `git diff HEAD --stat`: {}",
+                engine,
+                text
+            );
+        }
+
+        // Guard the fixture: the host's line-ending policy must be observable in
+        // the local diff (1/1 when `core.autocrlf` normalizes, 3/3 when it does
+        // not), otherwise the engine comparison above proves nothing.
+        let effective = StdCommand::new("git")
+            .args(["config", "--get", "core.autocrlf"])
+            .current_dir(repo_path)
+            .output()
+            .expect("local git config runs");
+        let autocrlf = String::from_utf8_lossy(&effective.stdout)
+            .trim()
+            .to_ascii_lowercase();
+        let expected = if autocrlf == "true" || autocrlf == "input" {
+            (1, 1)
+        } else {
+            (3, 3)
+        };
+        assert_eq!(
+            local_counts, expected,
+            "the host's line-ending policy (core.autocrlf='{}') must be visible to its git",
+            autocrlf
+        );
+    }
+
+    /// F6-P3-1 (①): `status format=porcelain` on a **clean** repository must read
+    /// `## clean` on every engine — the CLI prints nothing there, so the system
+    /// path used to answer with an empty string while the built-in engine
+    /// printed the documented marker.
+    #[tokio::test]
+    async fn f6p31_status_porcelain_clean_repo_agrees_across_engines() {
+        let temp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("user.name", "Test User").unwrap();
+            config.set_str("user.email", "test@example.com").unwrap();
+        }
+        std::fs::write(temp.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Test User", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
+            .unwrap();
+        drop(tree);
+
+        let repo_path = temp.path().to_string_lossy().to_string();
+        for engine in ["libgit2", "system", "auto"] {
+            let params = GitOpsParams {
+                repo_path: Some(repo_path.clone()),
+                action: "status".to_string(),
+                engine: Some(engine.to_string()),
+                format: Some("porcelain".to_string()),
+                ..Default::default()
+            };
+            let result = git_ops(Parameters(params), temp.path(), GitGates::default())
+                .await
+                .unwrap_or_else(|e| panic!("engine={} status failed: {}", engine, e));
+            let text = result.content[0]
+                .as_text()
+                .map(|t| t.text.clone())
+                .unwrap_or_default();
+            assert!(
+                text.contains("## clean"),
+                "engine={} must report the documented clean marker: {:?}",
+                engine,
+                text
+            );
+        }
+
+        // A dirty repository keeps the standard `XY<space>PATH` line on every
+        // engine (the clean-repo mapping must not swallow real output).
+        std::fs::write(temp.path().join("b.txt"), "untracked\n").unwrap();
+        for engine in ["libgit2", "system"] {
+            let params = GitOpsParams {
+                repo_path: Some(repo_path.clone()),
+                action: "status".to_string(),
+                engine: Some(engine.to_string()),
+                format: Some("porcelain".to_string()),
+                ..Default::default()
+            };
+            let result = git_ops(Parameters(params), temp.path(), GitGates::default())
+                .await
+                .unwrap();
+            let text = result.content[0]
+                .as_text()
+                .map(|t| t.text.clone())
+                .unwrap_or_default();
+            assert!(
+                text.contains("?? b.txt"),
+                "engine={} must list the untracked file: {:?}",
+                engine,
+                text
+            );
+            assert!(!text.contains("## clean"), "engine={}: {}", engine, text);
+        }
     }
 
     #[test]

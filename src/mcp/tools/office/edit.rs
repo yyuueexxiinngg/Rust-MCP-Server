@@ -1422,7 +1422,7 @@ fn ensure_no_formulas(wb: &mut XlsxWorkbook) -> Result<(), String> {
                 for formula in row {
                     if !formula.is_empty() {
                         return Err(
-                            "XLSX file contains formulas. Editing may corrupt them. Use a dedicated tool or confirm explicitly."
+                            "XLSX file contains formulas. This edit rebuilds the workbook from its cell values, which would drop them, so it is not supported for workbooks with formulas. Use a dedicated XLSX tool or remove the formulas first."
                                 .to_string(),
                         );
                     }

@@ -1091,13 +1091,20 @@ fn build_insert_children(
     let Some(blocks) = op.blocks.as_deref() else {
         // D05: markdown images are embedded for real; an image that cannot be
         // embedded is reported instead of being dropped.
-        let (children, warnings) = docx_content::markdown_to_children_with_images(
-            op.markdown.as_deref().unwrap_or(""),
-            working_dir,
-        )?;
+        // F3-02: markdown lists become real `w:numPr` lists — the sink
+        // registers their definitions on the edited document.
+        let (children, warnings) = {
+            let mut numbering = docx_content::markdown_list_numbering(docx);
+            docx_content::markdown_to_children_with_images(
+                op.markdown.as_deref().unwrap_or(""),
+                working_dir,
+                &mut numbering,
+            )?
+        };
         if !warnings.is_empty() {
             return Err(warnings.join("; "));
         }
+        mark_numbering_relationship(docx, &children);
         return Ok(children);
     };
     let numbering = if docx_content::blocks_need_numbering(blocks) {
@@ -1106,13 +1113,21 @@ fn build_insert_children(
         None
     };
     let children = docx_content::blocks_to_children(blocks, working_dir, numbering.as_ref())?;
+    mark_numbering_relationship(docx, &children);
+    Ok(children)
+}
+
+/// Registers the numbering relationship when a numbered paragraph really
+/// reached the document. `docx-rs` adds it in `Docx::add_paragraph`; the edit
+/// faces splice the children into `document.children` directly, so they ask
+/// the same question here instead of leaving `word/numbering.xml` unreferenced.
+fn mark_numbering_relationship(docx: &mut docx_rs::Docx, children: &[docx_rs::DocumentChild]) {
     if children
         .iter()
         .any(|child| matches!(child, docx_rs::DocumentChild::Paragraph(para) if para.has_numbering))
     {
         docx.document_rels.has_numberings = true;
     }
-    Ok(children)
 }
 
 // ============================================================================
@@ -7194,9 +7209,12 @@ mod fullfix2a_tests {
             "before\n\n![alt]({})\n\n![ghost](missing.png)\n",
             png.to_string_lossy()
         );
-        let (children, warnings) =
-            docx_content::markdown_to_children_with_images(&markdown, dir.path())
-                .expect("markdown with images");
+        let (children, warnings) = {
+            let mut docx = docx_rs::Docx::new();
+            let mut numbering = docx_content::markdown_list_numbering(&mut docx);
+            docx_content::markdown_to_children_with_images(&markdown, dir.path(), &mut numbering)
+                .expect("markdown with images")
+        };
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("missing.png"), "{warnings:?}");
         let has_picture = children.iter().any(|child| match child {
