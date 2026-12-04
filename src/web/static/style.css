@@ -1250,4 +1250,23 @@ html[data-theme="light"] .overlay {
     .mobile-toolbar {
         display: flex;
     }
+    /* Call History Mobile Two-Row Layout */
+    #calls-modal .modal-header {
+        flex-wrap: wrap;
+        gap: 0.45rem;
+    }
+    .call-record-summary {
+        flex-wrap: wrap;
+        gap: 0.25rem 0.45rem;
+        padding: 0.5rem 0.65rem;
+    }
+    .call-record-meta {
+        margin-left: auto;
+    }
+    .call-record-preview {
+        flex: 1 0 100%;
+        order: 3;
+        margin: 0.15rem 0 0;
+        font-size: 0.78rem;
+    }
 }

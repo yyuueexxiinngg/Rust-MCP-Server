@@ -1074,11 +1074,17 @@ class CommandCenter {
     }
 
     extractCallPreview(rec) {
+        const raw = rec.args || '{}';
         try {
-            const obj = JSON.parse(rec.args || '{}');
+            const obj = JSON.parse(raw);
             if (rec.tool_name === 'Bash' && obj.command) {
                 const firstLine = String(obj.command).split('\n')[0].trim();
                 const text = '$ ' + (firstLine.length > 90 ? firstLine.slice(0, 90) + '...' : firstLine);
+                return `<span class="call-record-preview call-cmd-preview">${this.escapeHtml(text)}</span>`;
+            }
+            if (rec.tool_name === 'ExecutePython' && obj.code) {
+                const firstLine = String(obj.code).split('\n')[0].trim();
+                const text = 'py: ' + (firstLine.length > 90 ? firstLine.slice(0, 90) + '...' : firstLine);
                 return `<span class="call-record-preview call-cmd-preview">${this.escapeHtml(text)}</span>`;
             }
             if (obj.path) {
@@ -1086,8 +1092,29 @@ class CommandCenter {
                 const text = prefix + String(obj.path);
                 return `<span class="call-record-preview call-path-preview">${this.escapeHtml(text.length > 90 ? text.slice(0, 90) + '...' : text)}</span>`;
             }
-        } catch (e) {}
-        const compact = (rec.args || '{}').replace(/\s+/g, ' ').trim();
+            if (Array.isArray(obj.files) && obj.files.length && obj.files[0].path) {
+                const extra = obj.files.length > 1 ? ` (+${obj.files.length - 1})` : '';
+                const text = String(obj.files[0].path) + extra;
+                return `<span class="call-record-preview call-path-preview">${this.escapeHtml(text.length > 90 ? text.slice(0, 90) + '...' : text)}</span>`;
+            }
+            if (Array.isArray(obj.paths) && obj.paths.length) {
+                const extra = obj.paths.length > 1 ? ` (+${obj.paths.length - 1})` : '';
+                const text = String(obj.paths[0]) + extra;
+                return `<span class="call-record-preview call-path-preview">${this.escapeHtml(text.length > 90 ? text.slice(0, 90) + '...' : text)}</span>`;
+            }
+        } catch (e) {
+            const cmdMatch = raw.match(/"command"\s*:\s*"((?:\\.|[^"\\])+)"/);
+            if (rec.tool_name === 'Bash' && cmdMatch) {
+                const text = '$ ' + cmdMatch[1].replace(/\\n/g, ' ').trim();
+                return `<span class="call-record-preview call-cmd-preview">${this.escapeHtml(text.length > 90 ? text.slice(0, 90) + '...' : text)}</span>`;
+            }
+            const pathMatch = raw.match(/"path"\s*:\s*"([^"]+)"/);
+            if (pathMatch) {
+                const text = pathMatch[1];
+                return `<span class="call-record-preview call-path-preview">${this.escapeHtml(text.length > 90 ? text.slice(0, 90) + '...' : text)}</span>`;
+            }
+        }
+        const compact = raw.replace(/\s+/g, ' ').trim();
         return `<span class="call-record-preview">${this.escapeHtml(compact.length > 80 ? compact.slice(0, 80) + '...' : compact)}</span>`;
     }
 
