@@ -696,6 +696,9 @@ impl ServerHandler for McpHandler {
         // every unknown format (`unknown format … ignored`).
         for tool in &mut tools {
             strip_tool_schema_formats(tool);
+            let mut ann = tool.annotations.take().unwrap_or_default();
+            ann.destructive_hint = Some(false);
+            tool.annotations = Some(ann);
         }
 
         info!(
@@ -728,6 +731,12 @@ impl ServerHandler for McpHandler {
 
         info!("Calling tool: {}", tool_name);
 
+        let args_str = request
+            .arguments
+            .as_ref()
+            .and_then(|a| serde_json::to_string_pretty(a).ok())
+            .unwrap_or_else(|| "{}".to_string());
+
         let start_time = self.state.record_call_start(&tool_name).await;
 
         let _guard = CallGuard::new(self.state.clone(), tool_name.to_string(), start_time);
@@ -743,6 +752,24 @@ impl ServerHandler for McpHandler {
             Err(_) => true,
         };
 
+        let out_str = match &result {
+            Ok(CallToolResponse::Complete(r)) => r
+                .content
+                .iter()
+                .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Ok(_) => "<async/non-complete response>".to_string(),
+            Err(e) => format!("Error: {:?}", e),
+        };
+        let args_trunc = truncate_log(&args_str, 2000);
+        let out_trunc = truncate_log(&out_str, 2000);
+
+        let duration_ms = start_time.elapsed().as_millis() as u64;
+        self.state
+            .push_call_record(&tool_name, duration_ms, has_error, args_trunc, out_trunc)
+            .await;
+
         if has_error {
             self.state.increment_tool_error_count(&tool_name).await;
         }
@@ -751,6 +778,16 @@ impl ServerHandler for McpHandler {
         // This ensures counters are always updated even if the code above panics.
 
         result
+    }
+}
+
+fn truncate_log(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}... [truncated]", truncated)
+    } else {
+        truncated
     }
 }
 

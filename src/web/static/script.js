@@ -746,6 +746,10 @@ class CommandCenter {
                     this.callHistory[tool.name].shift();
                 }
                 this.render();
+                if (!isCalling && document.getElementById('calls-modal')?.classList.contains('show')) {
+                    clearTimeout(this._callsRefreshTimer);
+                    this._callsRefreshTimer = setTimeout(() => this.loadGlobalCalls(), 80);
+                }
             }
         } else if (data.type === 'ToolEnabled') {
             const tool = this.tools.find(t => t.name === data.tool);
@@ -775,41 +779,294 @@ class CommandCenter {
     }
 
     // ============================================================
-    // TERMINAL LOG
+    // TERMINAL LOG (Modal + Bounded History + Collapsible ARGS/OUTPUT)
     // ============================================================
-    addTerminalLog(level, message) {
-        const time = new Date().toLocaleTimeString();
+    addTerminalLog(level, message, customTime = null) {
+        const time = customTime || new Date().toLocaleTimeString();
         this.terminalLogs.push({ time, level, message });
-        if (this.terminalLogs.length > 200) this.terminalLogs.shift();
+        if (this.terminalLogs.length > 300) this.terminalLogs.shift();
 
         const container = document.getElementById('terminal-logs');
         if (!container) return;
 
+        const shouldAutoScroll = this.isLogsNearBottom(container);
         const line = document.createElement('div');
         line.className = 'terminal-line';
-        line.innerHTML = `<span class="terminal-timestamp">${time}</span><span class="terminal-level ${level}">${level.toUpperCase()}</span><span class="terminal-msg">${this.escapeHtml(message)}</span>`;
+
+        let msgHtml = '';
+        const nlIdx = message.indexOf('\n');
+        if (nlIdx !== -1 || message.length > 120) {
+            const headline = nlIdx !== -1
+                ? message.slice(0, nlIdx)
+                : message.slice(0, 72) + '...';
+            const body = nlIdx !== -1 ? message.slice(nlIdx + 1) : message;
+            const compact = body
+                .replace(/^(ARGS|OUTPUT):\s*/i, '')
+                .replace(/\s+/g, ' ')
+                .trim();
+            const preview = nlIdx !== -1
+                ? (compact.length > 80 ? compact.slice(0, 80) + '...' : compact)
+                : '';
+            const previewHtml = preview
+                ? `<span class="log-preview-chip">${this.escapeHtml(preview)}</span>`
+                : '';
+            const kind = message.includes('\nARGS:\n')
+                ? 'args'
+                : (message.includes('\nOUTPUT:\n') ? 'output' : 'other');
+            const expandArgs = localStorage.getItem('mcp_expand_args') === '1';
+            const expandOutput = localStorage.getItem('mcp_expand_output') === '1';
+            const isOpen = (kind === 'args' && expandArgs) || (kind === 'output' && expandOutput);
+            msgHtml = `<details class="log-expandable" data-log-kind="${kind}"${isOpen ? ' open' : ''}><summary class="log-expandable-summary">${this.escapeHtml(headline)}${previewHtml}</summary><pre class="log-expandable-body">${this.escapeHtml(body)}</pre></details>`;
+        } else {
+            msgHtml = this.escapeHtml(message);
+        }
+
+        line.innerHTML = `<span class="terminal-timestamp">${this.escapeHtml(time)}</span><span class="terminal-level ${level}">${level.toUpperCase()}</span><span class="terminal-msg">${msgHtml}</span>`;
         container.appendChild(line);
 
-        while (container.children.length > 200) {
+        while (container.children.length > 300) {
             container.removeChild(container.firstChild);
         }
-        container.scrollTop = container.scrollHeight;
+        if (shouldAutoScroll) {
+            container.scrollTop = container.scrollHeight;
+        }
     }
 
-    clearTerminal() {
+    isLogsNearBottom(container, threshold = 40) {
+        if (!container) return true;
+        return container.scrollHeight - container.scrollTop - container.clientHeight <= threshold;
+    }
+
+    scrollLogsToBottom() {
+        const container = document.getElementById('terminal-logs');
+        if (!container) return;
+        container.scrollTop = container.scrollHeight;
+        requestAnimationFrame(() => {
+            container.scrollTop = container.scrollHeight;
+        });
+    }
+
+    async loadLogHistory() {
+        try {
+            const res = await this.apiFetch('/api/logs/history');
+            if (!res.ok) return;
+            const entries = await res.json();
+            this.terminalLogs = [];
+            const container = document.getElementById('terminal-logs');
+            if (container) container.innerHTML = '';
+            for (const item of entries) {
+                this.addTerminalLog(item.level || 'info', item.message || '', item.timestamp || '');
+            }
+            this.scrollLogsToBottom();
+        } catch (e) {}
+    }
+
+    async clearTerminal() {
         this.terminalLogs = [];
         const container = document.getElementById('terminal-logs');
         if (container) container.innerHTML = '';
+        try {
+            await this.apiFetch('/api/logs/clear', { method: 'POST' });
+        } catch (e) {}
     }
 
-    // Single source of truth for the terminal panel collapsed state.
-    setTerminalCollapsed(collapsed) {
-        this.terminalCollapsed = collapsed;
-        document.getElementById('terminal-panel')?.classList.toggle('collapsed', collapsed);
-        document.getElementById('terminal-header')?.setAttribute('aria-expanded', String(!collapsed));
-        document.getElementById('app')?.classList.toggle('terminal-collapsed', collapsed);
-        const toggle = document.getElementById('terminal-toggle');
-        if (toggle) toggle.textContent = collapsed ? '[ + ]' : '[ - ]';
+    setTerminalCollapsed(_collapsed) {
+        // Replaced by #log-modal
+    }
+
+    // ============================================================
+    // GLOBAL CALL HISTORY (Decoupled from System Logs + Highlight + Filter)
+    // ============================================================
+    highlightJson(raw) {
+        const escaped = this.escapeHtml(raw || '{}');
+        return escaped.replace(
+            /(&quot;(?:\\.|[^&])*?&quot;)(\s*:)?|\b(true|false|null)\b|\b(-?\d+(?:\.\d+)?)\b/g,
+            (match, str, colon, boolVal, numVal) => {
+                if (str) {
+                    if (colon) return `<span class="hl-key">${str}</span>${colon}`;
+                    return `<span class="hl-str">${str}</span>`;
+                }
+                if (boolVal) return `<span class="hl-num">${boolVal}</span>`;
+                if (numVal) return `<span class="hl-num">${numVal}</span>`;
+                return match;
+            }
+        );
+    }
+
+    highlightBashOutput(raw) {
+        return this.escapeHtml(raw || '')
+            .replace(/^(Exit code:\s*0)$/gm, '<span class="hl-ok">$1</span>')
+            .replace(/^(Exit code:\s*(?!0\b)\d+|STDERR:|Error:.*)$/gm, '<span class="hl-err">$1</span>')
+            .replace(/^(STDOUT:)$/gm, '<span class="hl-lbl">$1</span>');
+    }
+
+    highlightShell(cmd) {
+        const kw = new Set([
+            'if', 'then', 'else', 'elif', 'fi', 'for', 'in', 'do', 'done',
+            'while', 'until', 'case', 'esac', 'function', 'export', 'local',
+            'return', 'exit', 'exec', 'nohup', 'sudo', 'true', 'false'
+        ]);
+        return String(cmd || '').split('\n').map(line => {
+            const escaped = this.escapeHtml(line);
+            const trimmed = escaped.trimStart();
+            if (trimmed.startsWith('#')) {
+                return `<span class="hl-cmt">${escaped}</span>`;
+            }
+            let isCmdPos = true;
+            return escaped.replace(
+                /(&quot;(?:\\.|[^&])*?&quot;|&#39;[^&]*?&#39;)|(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)|(\s--?[A-Za-z0-9_-]+)|(&amp;&amp;|\|\||[|;&<>]+)|(\b[A-Za-z0-9_./-]+\b)/g,
+                (m, str, varTok, flag, op, word) => {
+                    if (str) { isCmdPos = false; return `<span class="hl-str">${str}</span>`; }
+                    if (varTok) { isCmdPos = false; return `<span class="hl-var">${varTok}</span>`; }
+                    if (flag) { isCmdPos = false; return `<span class="hl-flag">${flag}</span>`; }
+                    if (op) { isCmdPos = true; return `<span class="hl-op">${op}</span>`; }
+                    if (word) {
+                        if (kw.has(word)) {
+                            isCmdPos = (word === 'sudo' || word === 'nohup' || word === 'exec');
+                            return `<span class="hl-kw">${word}</span>`;
+                        }
+                        if (isCmdPos) {
+                            isCmdPos = false;
+                            return `<span class="hl-cmd">${word}</span>`;
+                        }
+                        return word;
+                    }
+                    return m;
+                }
+            );
+        }).join('\n');
+    }
+
+    getToolBadgeClass(name) {
+        if (name === 'Bash' || name === 'ExecutePython') return 'tool-bash';
+        if (['Read', 'Glob', 'Grep', 'Diff'].includes(name)) return 'tool-read';
+        if (['Edit', 'Write', 'FileOps', 'Office', 'Git'].includes(name)) return 'tool-write';
+        return '';
+    }
+
+    extractCallPreview(rec) {
+        try {
+            const obj = JSON.parse(rec.args || '{}');
+            if (rec.tool_name === 'Bash' && obj.command) {
+                const firstLine = String(obj.command).split('\n')[0].trim();
+                const text = '$ ' + (firstLine.length > 90 ? firstLine.slice(0, 90) + '...' : firstLine);
+                return `<span class="call-record-preview call-cmd-preview">${this.escapeHtml(text)}</span>`;
+            }
+            if (obj.path) {
+                const prefix = obj.pattern ? `${obj.pattern} @ ` : '';
+                const text = prefix + String(obj.path);
+                return `<span class="call-record-preview call-path-preview">${this.escapeHtml(text.length > 90 ? text.slice(0, 90) + '...' : text)}</span>`;
+            }
+        } catch (e) {}
+        const compact = (rec.args || '{}').replace(/\s+/g, ' ').trim();
+        return `<span class="call-record-preview">${this.escapeHtml(compact.length > 80 ? compact.slice(0, 80) + '...' : compact)}</span>`;
+    }
+
+    async loadGlobalCalls() {
+        try {
+            const res = await this.apiFetch('/api/calls/history');
+            if (!res.ok) return;
+            this.globalCallRecords = await res.json();
+            this.populateCallToolFilter();
+            this.renderGlobalCalls();
+        } catch (e) {}
+    }
+
+    populateCallToolFilter() {
+        const sel = document.getElementById('calls-tool-filter');
+        if (!sel) return;
+        const current = sel.value;
+        const names = new Set((this.globalCallRecords || []).map(r => r.tool_name));
+        const sorted = Array.from(names).sort();
+        sel.innerHTML = '<option value="">全部工具</option>' +
+            sorted.map(n => `<option value="${this.escapeHtml(n)}">${this.escapeHtml(n)}</option>`).join('');
+        if (names.has(current)) sel.value = current;
+    }
+
+    renderGlobalCalls() {
+        const container = document.getElementById('calls-history-list');
+        if (!container) return;
+        const expandedIds = new Set(
+            Array.from(container.querySelectorAll('details.call-record-item[open]'))
+                .map(el => Number(el.dataset.callId))
+        );
+        const toolFilter = document.getElementById('calls-tool-filter')?.value || '';
+        const statusFilter = document.getElementById('calls-status-filter')?.value || '';
+        const query = (document.getElementById('calls-search-input')?.value || '').trim().toLowerCase();
+        const expandArgs = localStorage.getItem('mcp_calls_expand_args') === '1';
+        const expandOutput = localStorage.getItem('mcp_calls_expand_output') === '1';
+
+        const filtered = (this.globalCallRecords || []).filter(rec => {
+            if (toolFilter && rec.tool_name !== toolFilter) return false;
+            if (statusFilter === 'ok' && rec.error) return false;
+            if (statusFilter === 'err' && !rec.error) return false;
+            if (query) {
+                const hay = `${rec.tool_name}\n${rec.args}\n${rec.output}`.toLowerCase();
+                if (!hay.includes(query)) return false;
+            }
+            return true;
+        });
+
+        if (!filtered.length) {
+            container.innerHTML = '<div style="padding:1rem;color:var(--text-muted)">暂无匹配的调用记录</div>';
+            return;
+        }
+
+        container.innerHTML = filtered.map(rec => {
+            const badgeCls = this.getToolBadgeClass(rec.tool_name);
+            const previewHtml = this.extractCallPreview(rec);
+            let bashCmdBlock = '';
+            if (rec.tool_name === 'Bash') {
+                try {
+                    const parsed = JSON.parse(rec.args || '{}');
+                    if (parsed.command) {
+                        bashCmdBlock = `
+                        <details data-part="cmd"${expandArgs ? ' open' : ''}>
+                            <summary class="call-record-label" style="cursor:pointer">COMMAND <button type="button" class="call-copy-btn" data-copy="cmd" data-id="${rec.id}">复制</button></summary>
+                            <pre class="call-record-pre">${this.highlightShell(parsed.command)}</pre>
+                        </details>`;
+                    }
+                } catch (e) {}
+            }
+            const argsHtml = this.highlightJson(rec.args);
+            const outHtml = rec.tool_name === 'Bash'
+                ? this.highlightBashOutput(rec.output)
+                : this.escapeHtml(rec.output || '');
+            const anyOpen = expandArgs || expandOutput || expandedIds.has(rec.id);
+            return `
+            <div class="call-record-li">
+                <details class="call-record-item" data-call-id="${rec.id}"${anyOpen ? ' open' : ''}>
+                    <summary class="call-record-summary">
+                        <span>${this.escapeHtml(rec.timestamp)}</span>
+                        <span class="call-tool-badge ${badgeCls}">${this.escapeHtml(rec.tool_name)}</span>
+                        ${previewHtml}
+                        <span class="call-record-meta">
+                            <span>${rec.duration_ms} ms</span>
+                            <span class="${rec.error ? 'call-badge-err' : 'call-badge-ok'}">${rec.error ? 'ERR' : 'OK'}</span>
+                        </span>
+                    </summary>
+                    <div class="call-record-body">
+                        ${bashCmdBlock}
+                        <details data-part="args"${(expandArgs && !bashCmdBlock) ? ' open' : ''}>
+                            <summary class="call-record-label" style="cursor:pointer">ARGS <button type="button" class="call-copy-btn" data-copy="args" data-id="${rec.id}">复制</button></summary>
+                            <pre class="call-record-pre">${argsHtml}</pre>
+                        </details>
+                        <details data-part="output"${expandOutput ? ' open' : ''}>
+                            <summary class="call-record-label" style="cursor:pointer">OUTPUT <button type="button" class="call-copy-btn" data-copy="output" data-id="${rec.id}">复制</button></summary>
+                            <pre class="call-record-pre">${outHtml}</pre>
+                        </details>
+                    </div>
+                </details>
+            </div>`;
+        }).join('');
+    }
+
+    async clearGlobalCalls() {
+        this.globalCallRecords = [];
+        this.renderGlobalCalls();
+        try {
+            await this.apiFetch('/api/calls/clear', { method: 'POST' });
+        } catch (e) {}
     }
 
     // ============================================================
@@ -1021,17 +1278,84 @@ class CommandCenter {
             this.render();
         });
 
-        // Terminal toggle
-        document.getElementById('terminal-header')?.addEventListener('click', () => {
-            this.setTerminalCollapsed(!this.terminalCollapsed);
+        // Global Call History Modal
+        const callsExpandArgs = document.getElementById('calls-expand-args');
+        const callsExpandOutput = document.getElementById('calls-expand-output');
+        if (callsExpandArgs) {
+            callsExpandArgs.checked = localStorage.getItem('mcp_calls_expand_args') === '1';
+            callsExpandArgs.addEventListener('change', (e) => {
+                localStorage.setItem('mcp_calls_expand_args', e.target.checked ? '1' : '0');
+                this.renderGlobalCalls();
+            });
+        }
+        if (callsExpandOutput) {
+            callsExpandOutput.checked = localStorage.getItem('mcp_calls_expand_output') === '1';
+            callsExpandOutput.addEventListener('change', (e) => {
+                localStorage.setItem('mcp_calls_expand_output', e.target.checked ? '1' : '0');
+                this.renderGlobalCalls();
+            });
+        }
+        document.getElementById('open-calls-btn')?.addEventListener('click', async () => {
+            await this.loadGlobalCalls();
+            this.openModal('calls-modal');
         });
+        document.getElementById('close-calls-modal')?.addEventListener('click', () => this.closeModal('calls-modal'));
+        document.getElementById('calls-refresh-btn')?.addEventListener('click', () => this.loadGlobalCalls());
+        document.getElementById('calls-clear-btn')?.addEventListener('click', () => this.clearGlobalCalls());
+        document.getElementById('calls-tool-filter')?.addEventListener('change', () => this.renderGlobalCalls());
+        document.getElementById('calls-status-filter')?.addEventListener('change', () => this.renderGlobalCalls());
+        document.getElementById('calls-search-input')?.addEventListener('input', () => this.renderGlobalCalls());
+        document.getElementById('calls-history-list')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('.call-copy-btn');
+            if (!btn) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const id = Number(btn.dataset.id);
+            const part = btn.dataset.copy;
+            const rec = (this.globalCallRecords || []).find(r => r.id === id);
+            if (!rec) return;
+            let txt = part === 'args' ? (rec.args || '') : (rec.output || '');
+            if (part === 'cmd') {
+                try { txt = JSON.parse(rec.args || '{}').command || ''; } catch (err) {}
+            }
+            navigator.clipboard?.writeText(txt);
+            const orig = btn.textContent;
+            btn.textContent = '已复制';
+            setTimeout(() => { btn.textContent = orig; }, 1200);
+        });
+
+        // Log Stream Modal
+        const expandArgsToggle = document.getElementById('toggle-expand-args');
+        const expandOutputToggle = document.getElementById('toggle-expand-output');
+        if (expandArgsToggle) {
+            expandArgsToggle.checked = localStorage.getItem('mcp_expand_args') === '1';
+            expandArgsToggle.addEventListener('change', (e) => {
+                const on = e.target.checked;
+                localStorage.setItem('mcp_expand_args', on ? '1' : '0');
+                document.querySelectorAll('#terminal-logs details.log-expandable[data-log-kind="args"]').forEach(el => {
+                    el.open = on;
+                });
+            });
+        }
+        if (expandOutputToggle) {
+            expandOutputToggle.checked = localStorage.getItem('mcp_expand_output') === '1';
+            expandOutputToggle.addEventListener('change', (e) => {
+                const on = e.target.checked;
+                localStorage.setItem('mcp_expand_output', on ? '1' : '0');
+                document.querySelectorAll('#terminal-logs details.log-expandable[data-log-kind="output"]').forEach(el => {
+                    el.open = on;
+                });
+            });
+        }
+        document.getElementById('open-logs-btn')?.addEventListener('click', async () => {
+            this.openModal('log-modal');
+            await this.loadLogHistory();
+            this.scrollLogsToBottom();
+        });
+        document.getElementById('close-log-modal')?.addEventListener('click', () => this.closeModal('log-modal'));
         document.getElementById('terminal-clear')?.addEventListener('click', (e) => {
             e.stopPropagation();
             this.clearTerminal();
-        });
-        document.getElementById('terminal-toggle')?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.setTerminalCollapsed(!this.terminalCollapsed);
         });
 
         // Modals
@@ -1392,9 +1716,37 @@ class CommandCenter {
 
         // Recent calls
         const callsList = document.getElementById('recent-calls-list');
-        callsList.innerHTML = recentCalls.length
-            ? recentCalls.map(t => `<li>${this.escapeHtml(t)}</li>`).join('')
-            : '<li>No recent calls</li>';
+        const recentRecords = stats?.recent_records || [];
+        if (recentRecords.length) {
+            callsList.innerHTML = recentRecords.map(rec => {
+                const compactArgs = (rec.args || '{}').replace(/\s+/g, ' ').trim();
+                const preview = compactArgs.length > 55 ? compactArgs.slice(0, 55) + '...' : compactArgs;
+                return `
+                <li class="call-record-li">
+                    <details class="call-record-item">
+                        <summary class="call-record-summary">
+                            <span>${this.escapeHtml(rec.timestamp)}</span>
+                            <span class="call-record-preview">${this.escapeHtml(preview)}</span>
+                            <span class="call-record-meta">
+                                <span>${rec.duration_ms} ms</span>
+                                <span class="${rec.error ? 'call-badge-err' : 'call-badge-ok'}">${rec.error ? 'ERR' : 'OK'}</span>
+                            </span>
+                        </summary>
+                        <div class="call-record-body">
+                            <div class="call-record-label">ARGS</div>
+                            <pre class="call-record-pre">${this.escapeHtml(rec.args || '{}')}</pre>
+                            <div class="call-record-label">OUTPUT</div>
+                            <pre class="call-record-pre">${this.escapeHtml(rec.output || '')}</pre>
+                        </div>
+                    </details>
+                </li>
+            `;
+            }).join('');
+        } else {
+            callsList.innerHTML = recentCalls.length
+                ? recentCalls.map(t => `<li>${this.escapeHtml(t)}</li>`).join('')
+                : '<li>No recent calls</li>';
+        }
 
         this.openModal('tool-modal');
     }

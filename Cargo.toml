@@ -122,6 +122,7 @@ pdfium-render = { version = "0.9", default-features = false, features = ["image_
 subsetter = { version = "0.2.6", default-features = false }
 ttf-parser = "0.25.1"
 pdfrs = { version = "0.1.10", default-features = false }
+libc = "0.2.191"
 
 [build-dependencies]
 winresource = "0.1"

@@ -215,7 +215,7 @@ async fn main() -> anyhow::Result<()> {
     web_cancel.cancel();
     mcp_cancel.cancel();
 
-    let shutdown_timeout = tokio::time::Duration::from_secs(5);
+    let shutdown_timeout = tokio::time::Duration::from_millis(300);
     if let Some(mut web_handle) = web_handle {
         match tokio::time::timeout(shutdown_timeout, &mut web_handle).await {
             Ok(Ok(())) => info!("WebUI server shut down gracefully"),
@@ -248,7 +248,7 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(1);
     }
 
-    Ok(())
+    std::process::exit(0);
 }
 
 /// Initialize logging with the specified level.

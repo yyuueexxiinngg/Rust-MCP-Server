@@ -1238,15 +1238,7 @@ pub async fn execute_command(
 
         #[cfg(unix)]
         {
-            use tokio::process::unix::CommandExt;
-            unsafe {
-                cmd.unsafe_pre_exec(|| {
-                    if libc::setpgid(0, 0) != 0 {
-                        warn!("Failed to create new process group via setpgid");
-                    }
-                    Ok(())
-                });
-            }
+            cmd.process_group(0);
         }
 
         let mut child = cmd
@@ -1339,15 +1331,7 @@ pub async fn execute_command(
 
     #[cfg(unix)]
     {
-        use tokio::process::unix::CommandExt;
-        unsafe {
-            cmd.unsafe_pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    warn!("Failed to create new process group via setpgid");
-                }
-                Ok(())
-            });
-        }
+        cmd.process_group(0);
     }
 
     // A1: a timeout no longer kills the process. The child is handed back and

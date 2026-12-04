@@ -67,6 +67,8 @@
                         <span class="slider"></span>
                     </label>
                 </div>
+                <button class="btn btn-secondary btn-sm" id="open-calls-btn" title="全局调用记录" aria-label="打开全局调用记录">调用记录</button>
+                <button class="btn btn-secondary btn-sm" id="open-logs-btn" title="系统日志流" aria-label="打开系统日志流">日志流</button>
                 <button class="about-btn" id="about-btn" title="关于" aria-label="关于">
                     <svg viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
                 </button>
@@ -142,19 +144,54 @@
             </div>
         </main>
 
-        <!-- Terminal Panel -->
-        <div class="terminal-panel collapsed" id="terminal-panel" role="region" aria-label="系统日志流">
-            <div class="terminal-header" id="terminal-header" role="button" aria-expanded="false" aria-controls="terminal-logs">
-                <div class="terminal-title">
-                    <span class="terminal-dot" aria-hidden="true"></span>
-                    <span id="terminal-title-text">系统日志流</span>
+        <!-- Global Call History Modal (decoupled from system logs) -->
+        <div class="modal" id="calls-modal" role="dialog" aria-modal="true" aria-labelledby="calls-modal-title">
+            <div class="modal-content log-modal-content">
+                <div class="modal-header">
+                    <div class="terminal-title">
+                        <span class="terminal-dot" aria-hidden="true"></span>
+                        <h3 id="calls-modal-title">调用记录（最新 100 条）</h3>
+                    </div>
+                    <div class="terminal-controls">
+                        <label class="log-toggle-label"><input type="checkbox" id="calls-expand-args"> <span>展开入参</span></label>
+                        <label class="log-toggle-label"><input type="checkbox" id="calls-expand-output"> <span>展开出参</span></label>
+                        <button class="terminal-btn" id="calls-refresh-btn" aria-label="刷新调用记录">刷新</button>
+                        <button class="terminal-btn" id="calls-clear-btn" aria-label="清空调用记录">CLEAR</button>
+                        <button class="close-btn" id="close-calls-modal" aria-label="关闭调用记录">&times;</button>
+                    </div>
                 </div>
-                <div class="terminal-controls">
-                    <button class="terminal-btn" id="terminal-clear" aria-label="清空日志">CLEAR</button>
-                    <button class="terminal-btn" id="terminal-toggle" aria-label="收起/展开面板">[ + ]</button>
+                <div class="calls-filter-bar">
+                    <select id="calls-tool-filter" class="calls-select" aria-label="按工具筛选">
+                        <option value="">全部工具</option>
+                    </select>
+                    <select id="calls-status-filter" class="calls-select" aria-label="按状态筛选">
+                        <option value="">全部状态</option>
+                        <option value="ok">仅成功 (OK)</option>
+                        <option value="err">仅失败 (ERR)</option>
+                    </select>
+                    <input type="text" id="calls-search-input" class="calls-search-input" placeholder="搜索命令、路径、入参或出参..." aria-label="搜索调用记录">
                 </div>
+                <div class="terminal-body log-modal-body" id="calls-history-list"></div>
             </div>
-            <div class="terminal-body" id="terminal-logs"></div>
+        </div>
+
+        <!-- Log Stream Modal (replaces bottom sticky bar to avoid accidental clicks) -->
+        <div class="modal" id="log-modal" role="dialog" aria-modal="true" aria-labelledby="terminal-title-text">
+            <div class="modal-content log-modal-content">
+                <div class="modal-header">
+                    <div class="terminal-title">
+                        <span class="terminal-dot" aria-hidden="true"></span>
+                        <h3 id="terminal-title-text">系统日志流</h3>
+                    </div>
+                    <div class="terminal-controls">
+                        <label class="log-toggle-label"><input type="checkbox" id="toggle-expand-args"> <span>展开入参</span></label>
+                        <label class="log-toggle-label"><input type="checkbox" id="toggle-expand-output"> <span>展开出参</span></label>
+                        <button class="terminal-btn" id="terminal-clear" aria-label="清空日志">CLEAR</button>
+                        <button class="close-btn" id="close-log-modal" aria-label="关闭日志">&times;</button>
+                    </div>
+                </div>
+                <div class="terminal-body log-modal-body" id="terminal-logs"></div>
+            </div>
         </div>
 
         <!-- Footer -->

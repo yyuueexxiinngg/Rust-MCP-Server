@@ -135,6 +135,7 @@ pub struct ToolStatsResponse {
     pub recent_calls_15min: usize,
     pub stats_history: Vec<usize>,
     pub recent_call_times: Vec<String>,
+    pub recent_records: Vec<crate::mcp::state::ToolCallRecord>,
     pub avg_duration_ms: f64,
     pub error_rate: f64,
 }
@@ -247,6 +248,7 @@ pub async fn get_tool_stats(
     let recent_calls_15min = status.get_recent_calls_count(15).await;
     let stats_history = status.get_stats(120, 5).await; // 120 minutes, 5 minute intervals
     let recent_call_times = status.get_recent_call_times(10).await;
+    let recent_records: Vec<_> = status.recent_records.read().await.iter().cloned().collect();
 
     let avg_duration_ms = {
         let durations = status.call_durations.read().await;
@@ -269,9 +271,40 @@ pub async fn get_tool_stats(
         recent_calls_15min,
         stats_history,
         recent_call_times,
+        recent_records,
         avg_duration_ms,
         error_rate,
     }))
+}
+
+/// Return bounded in-memory log history for WebUI
+pub async fn get_log_history_handler(
+    _auth: RequireAuth,
+) -> Json<Vec<crate::web::log_bridge::LogHistoryEntry>> {
+    Json(crate::web::log_bridge::get_log_history())
+}
+
+/// Clear bounded in-memory log history
+pub async fn clear_log_history_handler(_auth: RequireAuth) -> Json<serde_json::Value> {
+    crate::web::log_bridge::clear_log_history();
+    Json(serde_json::json!({ "success": true }))
+}
+
+/// Return global cross-tool call records (latest 100)
+pub async fn get_calls_history_handler(
+    State(state): State<Arc<ServerState>>,
+    _auth: RequireAuth,
+) -> Json<Vec<crate::mcp::state::GlobalToolCallRecord>> {
+    Json(state.get_global_call_records().await)
+}
+
+/// Clear global cross-tool call records
+pub async fn clear_calls_history_handler(
+    State(state): State<Arc<ServerState>>,
+    _auth: RequireAuth,
+) -> Json<serde_json::Value> {
+    state.clear_global_call_records().await;
+    Json(serde_json::json!({ "success": true }))
 }
 
 /// Enable or disable a tool

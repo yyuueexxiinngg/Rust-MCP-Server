@@ -5,14 +5,78 @@
 //! `/api/v1/events`, so the WebUI terminal panel shows real server logs.
 
 use crate::mcp::state::StatusUpdate;
+use serde::Serialize;
+use std::collections::VecDeque;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::broadcast;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
 
 /// Maximum number of characters kept per forwarded log message.
-pub const MAX_MESSAGE_CHARS: usize = 512;
+pub const MAX_MESSAGE_CHARS: usize = 2500;
+
+/// Maximum number of log entries retained in memory for WebUI history loading.
+pub const MAX_LOG_HISTORY_ENTRIES: usize = 300;
+
+/// Maximum total byte budget (~1 MB) retained in memory for WebUI log history.
+pub const MAX_LOG_HISTORY_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogHistoryEntry {
+    pub timestamp: String,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct LogHistory {
+    entries: VecDeque<LogHistoryEntry>,
+    total_bytes: usize,
+}
+
+static LOG_HISTORY: OnceLock<Mutex<LogHistory>> = OnceLock::new();
+
+fn log_history_store() -> &'static Mutex<LogHistory> {
+    LOG_HISTORY.get_or_init(|| Mutex::new(LogHistory::default()))
+}
+
+fn push_log_history(level: &str, message: &str) {
+    let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+    let entry_bytes = timestamp.len() + level.len() + message.len();
+    if let Ok(mut guard) = log_history_store().lock() {
+        guard.total_bytes += entry_bytes;
+        guard.entries.push_back(LogHistoryEntry {
+            timestamp,
+            level: level.to_string(),
+            message: message.to_string(),
+        });
+        while guard.entries.len() > MAX_LOG_HISTORY_ENTRIES
+            || (guard.total_bytes > MAX_LOG_HISTORY_BYTES && guard.entries.len() > 1)
+        {
+            if let Some(old) = guard.entries.pop_front() {
+                let old_bytes = old.timestamp.len() + old.level.len() + old.message.len();
+                guard.total_bytes = guard.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+    }
+}
+
+pub fn get_log_history() -> Vec<LogHistoryEntry> {
+    if let Ok(guard) = log_history_store().lock() {
+        guard.entries.iter().cloned().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn clear_log_history() {
+    if let Ok(mut guard) = log_history_store().lock() {
+        guard.entries.clear();
+        guard.total_bytes = 0;
+    }
+}
 
 /// `tracing` target prefix of this crate (`rust_mcp_server::…`).
 const TARGET_PREFIX: &str = "rust_mcp_server";
@@ -34,6 +98,13 @@ impl<S: Subscriber> Layer<S> for SseLogLayer {
         let metadata = event.metadata();
         let message = event_message(event);
         if let Some(update) = event_to_log(metadata.target(), *metadata.level(), &message) {
+            if let StatusUpdate::Log {
+                ref level,
+                ref message,
+            } = update
+            {
+                push_log_history(level, message);
+            }
             // A channel without receivers (or with lagging ones) must never
             // block or panic the emitting thread. `send` itself does not log,
             // so there is no recursion back into this layer.

@@ -1356,7 +1356,7 @@ fn build_chart(
         axis_titles,
         series_colors,
     };
-    Ok((builder.build(), plan))
+    Ok((builder.build().map_err(|e| e.to_string())?, plan))
 }
 
 /// Parses the `legend` chart parameter. `None` (omitted/empty) keeps the

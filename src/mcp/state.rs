@@ -12,6 +12,28 @@ use tokio::sync::{broadcast, RwLock, Semaphore};
 use tracing::info;
 use tracing_subscriber::{reload, EnvFilter, Registry};
 
+/// Detailed record of a single tool invocation
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallRecord {
+    pub timestamp: String,
+    pub duration_ms: u64,
+    pub error: bool,
+    pub args: String,
+    pub output: String,
+}
+
+/// Global cross-tool call record (latest 100 entries in memory)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalToolCallRecord {
+    pub id: u64,
+    pub timestamp: String,
+    pub tool_name: String,
+    pub duration_ms: u64,
+    pub error: bool,
+    pub args: String,
+    pub output: String,
+}
+
 /// Status of a single tool
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolStatus {
@@ -33,6 +55,9 @@ pub struct ToolStatus {
     /// Recent call durations in milliseconds (for avg duration)
     #[serde(skip)]
     pub call_durations: Arc<RwLock<VecDeque<u64>>>,
+    /// Recent call records with input args and output (latest 20)
+    #[serde(skip)]
+    pub recent_records: Arc<RwLock<VecDeque<ToolCallRecord>>>,
     /// Number of failed calls
     pub error_count: u64,
     /// Tool name
@@ -65,6 +90,7 @@ impl ToolStatus {
             last_call_end: Arc::new(RwLock::new(None)),
             recent_calls: Arc::new(RwLock::new(VecDeque::with_capacity(1000))),
             call_durations: Arc::new(RwLock::new(VecDeque::with_capacity(100))),
+            recent_records: Arc::new(RwLock::new(VecDeque::with_capacity(20))),
             error_count: 0,
             name: name.into(),
             description: description.into(),
@@ -354,6 +380,10 @@ pub struct ServerState {
     cached_webui_token: tokio::sync::RwLock<Option<Arc<str>>>,
     /// Cached allowed_hosts to avoid repeated Networks::new_with_refreshed_list() calls
     allowed_hosts_cache: RwLock<Option<Vec<String>>>,
+    /// Global cross-tool call history (latest 100 entries)
+    pub(crate) global_records: Arc<RwLock<VecDeque<GlobalToolCallRecord>>>,
+    /// Monotonic ID for global call records
+    global_record_next_id: AtomicU64,
 }
 
 impl ServerState {
@@ -416,6 +446,8 @@ impl ServerState {
                     config.webui_token.as_ref().map(|s| Arc::from(s.as_str())),
                 ),
                 allowed_hosts_cache: RwLock::new(None),
+                global_records: Arc::new(RwLock::new(VecDeque::with_capacity(100))),
+                global_record_next_id: AtomicU64::new(1),
             }
         })
     }
@@ -597,6 +629,57 @@ impl ServerState {
 
     /// Synchronous fallback for recording call end when the async runtime is unavailable.
     /// Updates counters and tool status without broadcasting.
+    /// Record detailed call input/output (keeps latest 20 per tool and 100 globally)
+    pub async fn push_call_record(
+        &self,
+        tool_name: &str,
+        duration_ms: u64,
+        error: bool,
+        args: String,
+        output: String,
+    ) {
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let records_arc = self
+            .tool_status
+            .get(tool_name)
+            .map(|s| s.recent_records.clone());
+        if let Some(records_arc) = records_arc {
+            let mut records = records_arc.write().await;
+            records.push_front(ToolCallRecord {
+                timestamp: timestamp.clone(),
+                duration_ms,
+                error,
+                args: args.clone(),
+                output: output.clone(),
+            });
+            while records.len() > 20 {
+                records.pop_back();
+            }
+        }
+        let id = self.global_record_next_id.fetch_add(1, Ordering::SeqCst);
+        let mut global = self.global_records.write().await;
+        global.push_front(GlobalToolCallRecord {
+            id,
+            timestamp,
+            tool_name: tool_name.to_string(),
+            duration_ms,
+            error,
+            args,
+            output,
+        });
+        while global.len() > 100 {
+            global.pop_back();
+        }
+    }
+
+    pub async fn get_global_call_records(&self) -> Vec<GlobalToolCallRecord> {
+        self.global_records.read().await.iter().cloned().collect()
+    }
+
+    pub async fn clear_global_call_records(&self) {
+        self.global_records.write().await.clear();
+    }
+
     pub fn record_call_end_sync(&self, tool_name: &str, start_time: Instant) {
         self.drain_deficit_and_decrement_calls();
 
