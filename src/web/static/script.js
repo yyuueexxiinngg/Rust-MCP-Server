@@ -917,7 +917,89 @@ class CommandCenter {
     }
 
     highlightShell(cmd) {
-        if (window.hljs) return this.highlightWithHljs(cmd || '', 'bash');
+        if (window.hljs) {
+            try {
+                const html = this.highlightWithHljs(cmd || '', 'bash');
+                const tmp = document.createElement('div');
+                tmp.innerHTML = html;
+                let isCmdPos = true;
+                const keepCmdKw = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', 'sudo', 'nohup', 'exec', 'time', 'env']);
+                const walk = (node) => {
+                    const children = Array.from(node.childNodes);
+                    for (const child of children) {
+                        if (child.nodeType === 1) {
+                            const cls = child.className || '';
+                            if (cls.includes('hljs-built_in') || cls.includes('hljs-keyword')) {
+                                const txt = child.textContent.trim();
+                                isCmdPos = keepCmdKw.has(txt);
+                            } else if (cls.includes('hljs-string') || cls.includes('hljs-number') || cls.includes('hljs-variable')) {
+                                isCmdPos = false;
+                            }
+                            continue;
+                        }
+                        if (child.nodeType !== 3) continue;
+                        const text = child.nodeValue || '';
+                        if (!text) continue;
+                        const frag = document.createDocumentFragment();
+                        const re = /(&&|\|\||>>|<<|[|;&<>()\n])|(--?[A-Za-z0-9_.-]+)|([^\s;&|<>()]+)/g;
+                        let lastIdx = 0;
+                        let m;
+                        while ((m = re.exec(text)) !== null) {
+                            if (m.index > lastIdx) {
+                                frag.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
+                            }
+                            const [tok, op, flag, word] = m;
+                            if (op) {
+                                if (op === '\n') {
+                                    frag.appendChild(document.createTextNode('\n'));
+                                } else {
+                                    const sp = document.createElement('span');
+                                    sp.className = 'hl-op';
+                                    sp.textContent = op;
+                                    frag.appendChild(sp);
+                                }
+                                isCmdPos = (op !== ')');
+                            } else if (flag) {
+                                const sp = document.createElement('span');
+                                sp.className = 'hl-flag';
+                                sp.textContent = flag;
+                                frag.appendChild(sp);
+                                isCmdPos = false;
+                            } else if (word) {
+                                if (isCmdPos && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+                                    const eqIdx = word.indexOf('=');
+                                    const vSp = document.createElement('span');
+                                    vSp.className = 'hl-var';
+                                    vSp.textContent = word.slice(0, eqIdx);
+                                    frag.appendChild(vSp);
+                                    frag.appendChild(document.createTextNode(word.slice(eqIdx)));
+                                } else if (isCmdPos) {
+                                    const sp = document.createElement('span');
+                                    sp.className = 'hl-cmd';
+                                    sp.textContent = word;
+                                    frag.appendChild(sp);
+                                    isCmdPos = keepCmdKw.has(word);
+                                } else if (/^(~\/|\/|\.\/|\.\.\/)/.test(word)) {
+                                    const sp = document.createElement('span');
+                                    sp.className = 'hl-path';
+                                    sp.textContent = word;
+                                    frag.appendChild(sp);
+                                } else {
+                                    frag.appendChild(document.createTextNode(word));
+                                }
+                            }
+                            lastIdx = re.lastIndex;
+                        }
+                        if (lastIdx < text.length) {
+                            frag.appendChild(document.createTextNode(text.slice(lastIdx)));
+                        }
+                        node.replaceChild(frag, child);
+                    }
+                };
+                walk(tmp);
+                return tmp.innerHTML;
+            } catch (e) {}
+        }
         const kw = new Set([
             'if', 'then', 'else', 'elif', 'fi', 'for', 'in', 'do', 'done',
             'while', 'until', 'case', 'esac', 'function', 'export', 'local',

@@ -788,9 +788,13 @@ html[data-theme="light"] .calls-filter-bar { background: rgba(241, 245, 249, 0.9
 .hl-var { color: #f472b6; }
 .hl-op { color: #94a3b8; font-weight: 600; }
 .hl-cmt { color: #64748b; font-style: italic; }
+.hl-path { text-decoration: underline; text-decoration-color: rgba(148, 163, 184, 0.45); text-underline-offset: 2px; }
 html[data-theme="light"] .hl-key { color: #0284c7; }
 html[data-theme="light"] .hl-str { color: #059669; }
 html[data-theme="light"] .hl-num { color: #d97706; }
+html[data-theme="light"] .hl-cmd { color: #0284c7; font-weight: 600; }
+html[data-theme="light"] .hl-flag { color: #d97706; }
+html[data-theme="light"] .hl-op { color: #64748b; font-weight: 600; }
 /* highlight.js theme tokens (dark & light) */
 .hljs { background: transparent; color: var(--text-secondary); }
 .hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section { color: #c084fc; font-weight: 600; }
