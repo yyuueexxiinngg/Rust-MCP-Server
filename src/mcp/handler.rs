@@ -762,12 +762,9 @@ impl ServerHandler for McpHandler {
             Ok(_) => "<async/non-complete response>".to_string(),
             Err(e) => format!("Error: {:?}", e),
         };
-        let args_trunc = truncate_log(&args_str, 2000);
-        let out_trunc = truncate_log(&out_str, 2000);
-
         let duration_ms = start_time.elapsed().as_millis() as u64;
         self.state
-            .push_call_record(&tool_name, duration_ms, has_error, args_trunc, out_trunc)
+            .push_call_record(&tool_name, duration_ms, has_error, args_str, out_str)
             .await;
 
         if has_error {

@@ -32,6 +32,18 @@ pub struct GlobalToolCallRecord {
     pub error: bool,
     pub args: String,
     pub output: String,
+    #[serde(default)]
+    pub args_truncated: bool,
+    #[serde(default)]
+    pub output_truncated: bool,
+    #[serde(default)]
+    pub args_len: usize,
+    #[serde(default)]
+    pub output_len: usize,
+    #[serde(skip)]
+    pub args_full: String,
+    #[serde(skip)]
+    pub output_full: String,
 }
 
 /// Status of a single tool
@@ -635,9 +647,25 @@ impl ServerState {
         tool_name: &str,
         duration_ms: u64,
         error: bool,
-        args: String,
-        output: String,
+        args_full: String,
+        output_full: String,
     ) {
+        fn clip_str(s: &str, max_chars: usize) -> (String, bool, usize) {
+            let total = s.chars().count();
+            if total <= max_chars {
+                (s.to_string(), false, total)
+            } else {
+                let mut clipped: String = s.chars().take(max_chars).collect();
+                clipped.push_str(&format!("\n... [truncated, total {} chars]", total));
+                (clipped, true, total)
+            }
+        }
+
+        let (args_preview, args_truncated, args_len) = clip_str(&args_full, 2000);
+        let (output_preview, output_truncated, output_len) = clip_str(&output_full, 2000);
+        let (args_stored, _, _) = clip_str(&args_full, 200_000);
+        let (output_stored, _, _) = clip_str(&output_full, 200_000);
+
         let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let records_arc = self
             .tool_status
@@ -649,8 +677,8 @@ impl ServerState {
                 timestamp: timestamp.clone(),
                 duration_ms,
                 error,
-                args: args.clone(),
-                output: output.clone(),
+                args: args_preview.clone(),
+                output: output_preview.clone(),
             });
             while records.len() > 20 {
                 records.pop_back();
@@ -664,12 +692,27 @@ impl ServerState {
             tool_name: tool_name.to_string(),
             duration_ms,
             error,
-            args,
-            output,
+            args: args_preview,
+            output: output_preview,
+            args_truncated,
+            output_truncated,
+            args_len,
+            output_len,
+            args_full: args_stored,
+            output_full: output_stored,
         });
         while global.len() > 100 {
             global.pop_back();
         }
+    }
+
+    pub async fn get_global_call_full(&self, id: u64) -> Option<(String, String)> {
+        self.global_records
+            .read()
+            .await
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| (r.args_full.clone(), r.output_full.clone()))
     }
 
     pub async fn get_global_call_records(&self) -> Vec<GlobalToolCallRecord> {

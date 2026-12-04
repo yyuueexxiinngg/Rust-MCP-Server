@@ -877,7 +877,23 @@ class CommandCenter {
     // ============================================================
     // GLOBAL CALL HISTORY (Decoupled from System Logs + Highlight + Filter)
     // ============================================================
+    highlightWithHljs(raw, lang) {
+        const text = String(raw || '');
+        if (window.hljs) {
+            try {
+                if (lang && lang !== 'auto' && window.hljs.getLanguage(lang)) {
+                    return window.hljs.highlight(text, { language: lang, ignoreIllegals: true }).value;
+                }
+                if (lang === 'auto') {
+                    return window.hljs.highlightAuto(text).value;
+                }
+            } catch (e) {}
+        }
+        return this.escapeHtml(text);
+    }
+
     highlightJson(raw) {
+        if (window.hljs) return this.highlightWithHljs(raw || '{}', 'json');
         const escaped = this.escapeHtml(raw || '{}');
         return escaped.replace(
             /(&quot;(?:\\.|[^&])*?&quot;)(\s*:)?|\b(true|false|null)\b|\b(-?\d+(?:\.\d+)?)\b/g,
@@ -901,6 +917,7 @@ class CommandCenter {
     }
 
     highlightShell(cmd) {
+        if (window.hljs) return this.highlightWithHljs(cmd || '', 'bash');
         const kw = new Set([
             'if', 'then', 'else', 'elif', 'fi', 'for', 'in', 'do', 'done',
             'while', 'until', 'case', 'esac', 'function', 'export', 'local',
@@ -935,6 +952,36 @@ class CommandCenter {
                 }
             );
         }).join('\n');
+    }
+
+    detectLangByPath(filePath) {
+        const ext = String(filePath || '').split('.').pop().toLowerCase();
+        const map = {
+            rs: 'rust', py: 'python', js: 'javascript', mjs: 'javascript', cjs: 'javascript',
+            ts: 'typescript', tsx: 'typescript', jsx: 'javascript', json: 'json',
+            yaml: 'yaml', yml: 'yaml', toml: 'ini', ini: 'ini', conf: 'ini',
+            html: 'xml', htm: 'xml', xml: 'xml', svg: 'xml', css: 'css', scss: 'scss',
+            md: 'markdown', sh: 'bash', bash: 'bash', zsh: 'bash', sql: 'sql',
+            go: 'go', java: 'java', c: 'c', h: 'c', cpp: 'cpp', hpp: 'cpp',
+            diff: 'diff', patch: 'diff'
+        };
+        return map[ext] || '';
+    }
+
+    highlightOutput(rec, parsedArgs) {
+        const out = String(rec.output || '');
+        if (!out) return '';
+        if (rec.tool_name === 'Bash') return this.highlightBashOutput(out);
+        if (rec.tool_name === 'Diff') return this.highlightWithHljs(out, 'diff');
+        const trimmed = out.trimStart();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            return this.highlightWithHljs(out, 'json');
+        }
+        if (rec.tool_name === 'Read' && parsedArgs && parsedArgs.path) {
+            const lang = this.detectLangByPath(parsedArgs.path);
+            if (lang) return this.highlightWithHljs(out, lang);
+        }
+        return this.escapeHtml(out);
     }
 
     getToolBadgeClass(name) {
@@ -1012,27 +1059,39 @@ class CommandCenter {
             return;
         }
 
+        this.fullCallCache = this.fullCallCache || {};
+        this.expandedFullIds = this.expandedFullIds || new Set();
+
         container.innerHTML = filtered.map(rec => {
+            const isFullExpanded = this.expandedFullIds.has(rec.id) && !!this.fullCallCache[rec.id];
+            const activeRec = isFullExpanded
+                ? { ...rec, args: this.fullCallCache[rec.id].args, output: this.fullCallCache[rec.id].output }
+                : rec;
             const badgeCls = this.getToolBadgeClass(rec.tool_name);
             const previewHtml = this.extractCallPreview(rec);
+            const preCls = isFullExpanded ? 'call-record-pre expanded-full' : 'call-record-pre';
+            const mkExpandBtn = (isTrunc, totalLen) => (isTrunc || isFullExpanded)
+                ? `<button type="button" class="call-expand-btn" data-expand-full="${rec.id}">${isFullExpanded ? '收起完整' : `展开完整 (${totalLen} 字)`}</button>`
+                : '';
+            let parsedArgs = null;
+            try { parsedArgs = JSON.parse(activeRec.args || '{}'); } catch (e) {}
             let bashCmdBlock = '';
-            if (rec.tool_name === 'Bash') {
-                try {
-                    const parsed = JSON.parse(rec.args || '{}');
-                    if (parsed.command) {
-                        bashCmdBlock = `
+            if (rec.tool_name === 'Bash' && parsedArgs && parsedArgs.command) {
+                bashCmdBlock = `
                         <details data-part="cmd"${expandArgs ? ' open' : ''}>
-                            <summary class="call-record-label" style="cursor:pointer">COMMAND <button type="button" class="call-copy-btn" data-copy="cmd" data-id="${rec.id}">复制</button></summary>
-                            <pre class="call-record-pre">${this.highlightShell(parsed.command)}</pre>
+                            <summary class="call-record-label" style="cursor:pointer">COMMAND <button type="button" class="call-copy-btn" data-copy="cmd" data-id="${rec.id}">复制</button>${mkExpandBtn(rec.args_truncated, rec.args_len)}</summary>
+                            <pre class="${preCls} hljs">${this.highlightShell(parsedArgs.command)}</pre>
                         </details>`;
-                    }
-                } catch (e) {}
+            } else if (rec.tool_name === 'ExecutePython' && parsedArgs && parsedArgs.code) {
+                bashCmdBlock = `
+                        <details data-part="cmd"${expandArgs ? ' open' : ''}>
+                            <summary class="call-record-label" style="cursor:pointer">PYTHON <button type="button" class="call-copy-btn" data-copy="cmd" data-id="${rec.id}">复制</button>${mkExpandBtn(rec.args_truncated, rec.args_len)}</summary>
+                            <pre class="${preCls} hljs">${this.highlightWithHljs(parsedArgs.code, 'python')}</pre>
+                        </details>`;
             }
-            const argsHtml = this.highlightJson(rec.args);
-            const outHtml = rec.tool_name === 'Bash'
-                ? this.highlightBashOutput(rec.output)
-                : this.escapeHtml(rec.output || '');
-            const anyOpen = expandArgs || expandOutput || expandedIds.has(rec.id);
+            const argsHtml = this.highlightJson(activeRec.args);
+            const outHtml = this.highlightOutput(activeRec, parsedArgs);
+            const anyOpen = expandArgs || expandOutput || expandedIds.has(rec.id) || isFullExpanded;
             return `
             <div class="call-record-li">
                 <details class="call-record-item" data-call-id="${rec.id}"${anyOpen ? ' open' : ''}>
@@ -1048,12 +1107,12 @@ class CommandCenter {
                     <div class="call-record-body">
                         ${bashCmdBlock}
                         <details data-part="args"${(expandArgs && !bashCmdBlock) ? ' open' : ''}>
-                            <summary class="call-record-label" style="cursor:pointer">ARGS <button type="button" class="call-copy-btn" data-copy="args" data-id="${rec.id}">复制</button></summary>
-                            <pre class="call-record-pre">${argsHtml}</pre>
+                            <summary class="call-record-label" style="cursor:pointer">ARGS <button type="button" class="call-copy-btn" data-copy="args" data-id="${rec.id}">复制</button>${mkExpandBtn(rec.args_truncated, rec.args_len)}</summary>
+                            <pre class="${preCls}">${argsHtml}</pre>
                         </details>
                         <details data-part="output"${expandOutput ? ' open' : ''}>
-                            <summary class="call-record-label" style="cursor:pointer">OUTPUT <button type="button" class="call-copy-btn" data-copy="output" data-id="${rec.id}">复制</button></summary>
-                            <pre class="call-record-pre">${outHtml}</pre>
+                            <summary class="call-record-label" style="cursor:pointer">OUTPUT <button type="button" class="call-copy-btn" data-copy="output" data-id="${rec.id}">复制</button>${mkExpandBtn(rec.output_truncated, rec.output_len)}</summary>
+                            <pre class="${preCls}">${outHtml}</pre>
                         </details>
                     </div>
                 </details>
@@ -1305,7 +1364,34 @@ class CommandCenter {
         document.getElementById('calls-tool-filter')?.addEventListener('change', () => this.renderGlobalCalls());
         document.getElementById('calls-status-filter')?.addEventListener('change', () => this.renderGlobalCalls());
         document.getElementById('calls-search-input')?.addEventListener('input', () => this.renderGlobalCalls());
-        document.getElementById('calls-history-list')?.addEventListener('click', (e) => {
+        document.getElementById('calls-history-list')?.addEventListener('click', async (e) => {
+            const expandBtn = e.target.closest('.call-expand-btn');
+            if (expandBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                const id = Number(expandBtn.dataset.expandFull);
+                this.expandedFullIds = this.expandedFullIds || new Set();
+                this.fullCallCache = this.fullCallCache || {};
+                if (this.expandedFullIds.has(id)) {
+                    this.expandedFullIds.delete(id);
+                    this.renderGlobalCalls();
+                    return;
+                }
+                if (!this.fullCallCache[id]) {
+                    expandBtn.textContent = '加载中...';
+                    expandBtn.disabled = true;
+                    try {
+                        const res = await this.apiFetch(`/api/calls/${id}/full`);
+                        if (res.ok) {
+                            const data = await res.json();
+                            this.fullCallCache[id] = { args: data.args || '', output: data.output || '' };
+                        }
+                    } catch (err) {}
+                }
+                this.expandedFullIds.add(id);
+                this.renderGlobalCalls();
+                return;
+            }
             const btn = e.target.closest('.call-copy-btn');
             if (!btn) return;
             e.preventDefault();
@@ -1314,9 +1400,12 @@ class CommandCenter {
             const part = btn.dataset.copy;
             const rec = (this.globalCallRecords || []).find(r => r.id === id);
             if (!rec) return;
-            let txt = part === 'args' ? (rec.args || '') : (rec.output || '');
+            const cached = this.fullCallCache?.[id];
+            const srcArgs = cached ? cached.args : (rec.args || '');
+            const srcOut = cached ? cached.output : (rec.output || '');
+            let txt = part === 'args' ? srcArgs : srcOut;
             if (part === 'cmd') {
-                try { txt = JSON.parse(rec.args || '{}').command || ''; } catch (err) {}
+                try { const p = JSON.parse(srcArgs || '{}'); txt = p.command || p.code || ''; } catch (err) {}
             }
             navigator.clipboard?.writeText(txt);
             const orig = btn.textContent;

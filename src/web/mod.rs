@@ -74,6 +74,7 @@ pub fn create_router(state: Arc<ServerState>) -> Router {
         .route("/logs/history", get(handlers::get_log_history_handler))
         .route("/logs/clear", post(handlers::clear_log_history_handler))
         .route("/calls/history", get(handlers::get_calls_history_handler))
+        .route("/calls/{id}/full", get(handlers::get_call_full_handler))
         .route("/calls/clear", post(handlers::clear_calls_history_handler))
         .route("/tool/{name}/enable", post(handlers::enable_tool))
         .route("/tools/batch-enable", post(handlers::batch_enable_tools))

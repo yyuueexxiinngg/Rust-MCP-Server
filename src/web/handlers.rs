@@ -298,6 +298,24 @@ pub async fn get_calls_history_handler(
     Json(state.get_global_call_records().await)
 }
 
+/// Return full (untruncated) args and output for a specific call record
+pub async fn get_call_full_handler(
+    State(state): State<Arc<ServerState>>,
+    _auth: RequireAuth,
+    Path(id): Path<u64>,
+) -> impl IntoResponse {
+    match state.get_global_call_full(id).await {
+        Some((args, output)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "id": id, "args": args, "output": output })),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Call record not found" })),
+        ),
+    }
+}
+
 /// Clear global cross-tool call records
 pub async fn clear_calls_history_handler(
     State(state): State<Arc<ServerState>>,
