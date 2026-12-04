@@ -183,7 +183,7 @@ class CommandCenter {
         this.pythonFsAccessEnabled = false;
         this.presets = [];
         this.currentPreset = null;
-        this.canvasAccentColor = '0, 240, 255';
+        this.canvasAccentColor = '157, 160, 168';
         this._canvasResizeHandler = null;
         this._mediaQueryList = null;
         this._mediaQueryListener = null;
@@ -471,7 +471,7 @@ class CommandCenter {
 
     updateCanvasAccentColor() {
         const style = getComputedStyle(document.documentElement);
-        this.canvasAccentColor = style.getPropertyValue('--canvas-accent').trim() || '0, 240, 255';
+        this.canvasAccentColor = style.getPropertyValue('--canvas-accent').trim() || '157, 160, 168';
     }
 
     initResponsive() {
@@ -544,9 +544,9 @@ class CommandCenter {
                 const accent = this.canvasAccentColor;
                 ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-                // Perspective grid
-                gridOffset = (gridOffset + 0.3) % 40;
-                ctx.strokeStyle = `rgba(${accent}, 0.04)`;
+                // Subtle perspective grid
+                gridOffset = (gridOffset + 0.2) % 40;
+                ctx.strokeStyle = `rgba(${accent}, 0.015)`;
                 ctx.lineWidth = 1;
 
                 // Horizontal lines with perspective
